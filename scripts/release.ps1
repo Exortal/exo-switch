@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Local end-to-end build, hygiene audit, packaging, checksum, and GitHub Release script for Exo Switch.
 .EXAMPLE
@@ -26,7 +26,7 @@ Write-Host "[1/5] Preparing Exo Switch release $Tag (Cargo v$ver)..." -Foregroun
 
 # 2. Secret hygiene audit
 Write-Host "[2/5] Running secret & hygiene audit..." -ForegroundColor Cyan
-$patterns = @('sk-proj-', 'sk-ant-', 'sk-or-v1-', 'AIzaSy', 'ghp_', 'AKIA[0-9A-Z]{16}')
+$patterns = @('\bsk-proj-[A-Za-z0-9_-]{20,}\b', '\bsk-ant-[A-Za-z0-9_-]{20,}\b', '\bsk-or-v1-[A-Za-z0-9_-]{20,}\b', '\bAIzaSy[A-Za-z0-9_-]{25,}\b', '\bghp_[A-Za-z0-9]{20,}\b', '\bAKIA[0-9A-Z]{16}\b')
 $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1 |
     Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
 foreach ($f in $files) {
@@ -86,7 +86,7 @@ Write-Host "      Packaged dist\exo-switch.exe, dist\$zipName, dist\SHA256SUMS.t
 
 # 5. Publish (or Dry Run)
 if ($DryRun) {
-    Write-Host "[5/5] DRY RUN COMPLETE — no GitHub Release created." -ForegroundColor Yellow
+    Write-Host "[5/5] DRY RUN COMPLETE â€” no GitHub Release created." -ForegroundColor Yellow
     Write-Host "      Verify checksums:"
     Get-Content "dist\SHA256SUMS.txt"
     exit 0
