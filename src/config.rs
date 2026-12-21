@@ -1,0 +1,555 @@
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::OnceLock;
+
+pub const HOST: &str = "127.0.0.1";
+pub const PORT: u16 = 8791;
+const MAX_TRACE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB auto-rotation cap
+
+pub fn local_host() -> String {
+    std::env::var("EXO_SWITCH_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| HOST.to_string())
+}
+
+pub fn local_port() -> u16 {
+    std::env::var("EXO_SWITCH_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(PORT)
+}
+
+pub fn local_proxy_token() -> String {
+    std::env::var("EXO_PROXY_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "exo-local-key".to_string())
+}
+
+pub fn resolved_update_repo(cfg_repo: &str) -> String {
+    if let Ok(env_repo) = std::env::var("EXO_SWITCH_REPO") {
+        let trimmed = env_repo.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    cfg_repo.trim().to_string()
+}
+
+pub fn base_local_url() -> String {
+    format!("http://{}:{}", local_host(), local_port())
+}
+
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn data_dir() -> PathBuf {
+    home_dir().join("ExoProxy")
+}
+
+pub fn config_path() -> PathBuf {
+    data_dir().join("proxy_config.json")
+}
+
+pub fn usage_stats_path() -> PathBuf {
+    data_dir().join("usage_stats.json")
+}
+
+pub fn trace_log_path() -> PathBuf {
+    data_dir().join("turbo_trace.log")
+}
+
+pub fn codex_config_path() -> PathBuf {
+    home_dir().join(".codex").join("config.toml")
+}
+
+pub fn codex_backup_path() -> PathBuf {
+    data_dir().join("codex_config.backup.toml")
+}
+
+pub fn opencode_config_path() -> PathBuf {
+    home_dir().join(".config").join("opencode").join("opencode.json")
+}
+
+pub fn claude_settings_path() -> PathBuf {
+    home_dir().join(".claude").join("settings.json")
+}
+
+pub fn gemini_env_path() -> PathBuf {
+    home_dir().join(".gemini").join(".env")
+}
+
+pub fn deepseek_config_path() -> PathBuf {
+    home_dir().join(".deepseek").join("config.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderEntry {
+    pub name: String,
+    #[serde(default)]
+    pub sub: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub env_key: String,
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub fallback_model: String,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    /// "auto" (default), "responses", or "chat_completions"
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    /// Optional mirror base URLs for multi-mirror speedtest
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+}
+
+fn default_accent() -> String {
+    "#E86A33".to_string()
+}
+
+fn default_protocol() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub onboarding_seen: bool,
+    #[serde(default)]
+    pub default_provider: String,
+    #[serde(default = "default_cooldown")]
+    pub cooldown_seconds: u64,
+    #[serde(default = "default_turn_limit_max")]
+    pub turn_limit_max: usize,
+    #[serde(default = "default_turn_limit_keep")]
+    pub turn_limit_keep_recent: usize,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: usize,
+    #[serde(default = "default_wire_via_proxy")]
+    pub wire_via_proxy: bool,
+    #[serde(default = "default_restart_app")]
+    pub restart_codex_on_switch: bool,
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
+    /// When true, failover ONLY routes to backup providers carrying the exact same requested model.
+    #[serde(default = "default_true")]
+    pub strict_model_failover: bool,
+    /// Ordered list of backup provider IDs for failover.
+    #[serde(default)]
+    pub failover_queue: Vec<String>,
+    #[serde(default = "default_circuit_threshold")]
+    pub circuit_failure_threshold: u32,
+    #[serde(default = "default_circuit_cooldown")]
+    pub circuit_cooldown_seconds: u64,
+    /// Optional outbound secret/API-key redaction before sending prompts to third-party relays.
+    #[serde(default)]
+    pub privacy_filter_enabled: bool,
+    /// Optional GitHub repository slug ("owner/repo") for in-app release update checks.
+    #[serde(default)]
+    pub update_repo: String,
+    #[serde(default)]
+    pub providers: HashMap<String, ProviderEntry>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_cooldown() -> u64 {
+    60
+}
+fn default_turn_limit_max() -> usize {
+    80
+}
+fn default_turn_limit_keep() -> usize {
+    30
+}
+fn default_max_retries() -> usize {
+    10
+}
+fn default_wire_via_proxy() -> bool {
+    true
+}
+fn default_restart_app() -> bool {
+    true
+}
+fn default_circuit_threshold() -> u32 {
+    3
+}
+fn default_circuit_cooldown() -> u64 {
+    90
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            onboarding_seen: false,
+            default_provider: "omniai".to_string(),
+            cooldown_seconds: default_cooldown(),
+            turn_limit_max: default_turn_limit_max(),
+            turn_limit_keep_recent: default_turn_limit_keep(),
+            max_retries: default_max_retries(),
+            wire_via_proxy: true,
+            restart_codex_on_switch: true,
+            auto_failover: true,
+            strict_model_failover: true,
+            failover_queue: Vec::new(),
+            circuit_failure_threshold: default_circuit_threshold(),
+            circuit_cooldown_seconds: default_circuit_cooldown(),
+            privacy_filter_enabled: false,
+            update_repo: String::new(),
+            providers: HashMap::new(),
+        }
+    }
+}
+
+/// Non-blocking, 0%-idle-CPU background trace logger with automatic 2 MB rotation.
+fn trace_sender() -> &'static SyncSender<String> {
+    static TX: OnceLock<SyncSender<String>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(256);
+        let _ = std::thread::Builder::new()
+            .name("exo-trace".to_string())
+            .spawn(move || {
+                let dir = data_dir();
+                let path = trace_log_path();
+                while let Ok(line) = rx.recv() {
+                    let _ = fs::create_dir_all(&dir);
+                    if let Ok(meta) = fs::metadata(&path) {
+                        if meta.len() > MAX_TRACE_BYTES {
+                            let backup = path.with_extension("log.old");
+                            let _ = fs::rename(&path, backup);
+                        }
+                    }
+                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = f.write_all(line.as_bytes());
+                        while let Ok(extra) = rx.try_recv() {
+                            let _ = f.write_all(extra.as_bytes());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+pub fn trace_line(msg: &str) {
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let _ = trace_sender().try_send(format!("[{}] {}\n", ts, msg));
+}
+
+pub fn read_trace_tail(max_lines: usize) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(trace_log_path()) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
+    if lines.len() <= max_lines {
+        lines
+    } else {
+        lines[lines.len() - max_lines..].to_vec()
+    }
+}
+
+pub fn slugify_provider_id(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if slug.is_empty() {
+        "provider".to_string()
+    } else {
+        slug
+    }
+}
+
+pub fn normalize_base_url(url: &str) -> String {
+    let mut u = url.trim().trim_end_matches('/').to_string();
+    if u.is_empty() {
+        return String::new();
+    }
+    let low = u.to_lowercase();
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        u = format!("https://{}", u);
+    }
+    if !u.to_lowercase().ends_with("/v1") {
+        u.push_str("/v1");
+    }
+    u
+}
+
+pub fn extract_host(url: &str) -> String {
+    let stripped = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or(url.trim());
+    let host_port = stripped.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    host.to_lowercase()
+}
+
+pub fn is_real_openai_url(url: &str) -> bool {
+    let h = extract_host(url);
+    h == "api.openai.com" || h == "openai.com"
+}
+
+pub fn derive_name_from_url(url: &str) -> String {
+    let h = extract_host(url);
+    if h.is_empty() {
+        return String::new();
+    }
+    for part in h.split('.') {
+        if !part.is_empty() && !matches!(part, "api" | "sub" | "ai" | "gateway" | "www") {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                return format!("{}{}", first.to_uppercase(), chars.as_str());
+            }
+        }
+    }
+    h
+}
+
+pub fn resolve_provider_display_name(pid: &str, entry: Option<&ProviderEntry>) -> String {
+    if let Some(e) = entry {
+        let raw_name = e.name.trim();
+        let base_url = e.base_url.trim();
+        if (raw_name.is_empty() || raw_name.eq_ignore_ascii_case("openai"))
+            && !base_url.is_empty()
+            && !is_real_openai_url(base_url)
+        {
+            let derived = derive_name_from_url(base_url);
+            if !derived.is_empty() {
+                return derived;
+            }
+        }
+        if !raw_name.is_empty() {
+            return raw_name.to_string();
+        }
+        if !pid.is_empty() && !pid.eq_ignore_ascii_case("openai") {
+            return pid.to_string();
+        }
+        let derived = derive_name_from_url(base_url);
+        if !derived.is_empty() {
+            return derived;
+        }
+    }
+    if !pid.is_empty() {
+        pid.to_string()
+    } else {
+        "Unconfigured".to_string()
+    }
+}
+
+pub fn load_config() -> ProxyConfig {
+    let _ = fs::create_dir_all(data_dir());
+    let path = config_path();
+    let mut cfg = if path.exists() {
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let clean = raw.trim_start_matches('\u{feff}');
+                serde_json::from_str::<ProxyConfig>(clean).unwrap_or_default()
+            }
+            Err(_) => ProxyConfig::default(),
+        }
+    } else {
+        ProxyConfig::default()
+    };
+
+    // Only populate built-in presets on first initialization so deleted providers stay deleted.
+    if !cfg.initialized {
+        crate::providers::merge_builtin_providers(&mut cfg);
+        cfg.initialized = true;
+        let _ = save_config(&cfg);
+    }
+    cfg
+}
+
+/// Crash-safe atomic file writer with brief Windows AV/lock retry.
+pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
+    }
+    let tmp = path.with_extension("exo.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("write temp file failed: {}", e))?;
+    for attempt in 0..3 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 2 => {
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
+            }
+            Err(e) => {
+                // Fallback direct overwrite if Windows holds a short rename lock
+                let res = fs::write(path, content);
+                let _ = fs::remove_file(&tmp);
+                return res.map_err(|e2| format!("replace file failed: {} / {}", e, e2));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
+    let path = config_path();
+    let body = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("serialize config failed: {}", e))?;
+    atomic_write_file(&path, format!("{}\n", body).as_bytes())
+}
+
+pub fn get_user_env_var(name: &str) -> String {
+    if name.trim().is_empty() {
+        return String::new();
+    }
+    if let Ok(v) = std::env::var(name) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
+            if let Ok(val) = hkcu.get_value::<String, _>(name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn set_user_env_var(name: &str, value: &str) {
+    if name.trim().is_empty() {
+        return;
+    }
+    let clean = value.trim();
+    std::env::set_var(name, clean);
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+        use winreg::RegKey;
+        if let Ok(hkcu) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_SET_VALUE)
+        {
+            let _ = hkcu.set_value(name, &clean);
+        }
+    }
+}
+
+pub fn delete_user_env_var(name: &str) {
+    if name.trim().is_empty() {
+        return;
+    }
+    std::env::remove_var(name);
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+        use winreg::RegKey;
+        if let Ok(hkcu) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_SET_VALUE)
+        {
+            let _ = hkcu.delete_value(name);
+        }
+    }
+}
+
+pub fn is_auto_start_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        {
+            return key.get_value::<String, _>("ExoSwitch").is_ok();
+        }
+    }
+    false
+}
+
+pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .map_err(|e| format!("open Run registry key failed: {}", e))?;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("resolve current exe failed: {}", e))?;
+            let cmd = format!("\"{}\" --background", exe.to_string_lossy());
+            key.set_value("ExoSwitch", &cmd)
+                .map_err(|e| format!("write Run registry key failed: {}", e))?;
+        } else {
+            let _ = key.delete_value("ExoSwitch");
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
+pub fn resolve_active_provider<'a>(
+    cfg: &'a ProxyConfig,
+    explicit_pid: Option<&str>,
+) -> Option<(String, &'a ProviderEntry, String)> {
+    if cfg.providers.is_empty() {
+        return None;
+    }
+    if let Some(ep) = explicit_pid {
+        if let Some(e) = cfg.providers.get(ep) {
+            return Some((ep.to_string(), e, resolve_provider_display_name(ep, Some(e))));
+        }
+        for (k, e) in &cfg.providers {
+            if k.eq_ignore_ascii_case(ep) {
+                return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
+            }
+        }
+    }
+    let def_pid = cfg.default_provider.trim();
+    if !def_pid.is_empty() {
+        if let Some(e) = cfg.providers.get(def_pid) {
+            return Some((
+                def_pid.to_string(),
+                e,
+                resolve_provider_display_name(def_pid, Some(e)),
+            ));
+        }
+    }
+    for (k, e) in &cfg.providers {
+        if !e.keys.is_empty() && !e.base_url.trim().is_empty() {
+            return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
+        }
+    }
+    cfg.providers
+        .iter()
+        .next()
+        .map(|(k, e)| (k.clone(), e, resolve_provider_display_name(k, Some(e))))
+}

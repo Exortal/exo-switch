@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local binaries & packaged releases
+*.exe
+*.msi
+*.zip
+dist/
+release/
+
+# Local runtime state & secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+proxy_config.json
+usage_stats.json
+proxy_events.jsonl
+turbo_trace.log
+turbo_trace.log.old
+codex_config.backup.toml
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

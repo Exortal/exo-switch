@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check-windows:
+    name: Build & Secret Hygiene (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Security & secret hygiene check
+        shell: pwsh
+        run: |
+          $patterns = @('sk-proj-', 'sk-ant-', 'sk-or-v1-', 'AIzaSy', 'ghp_', 'AKIA[0-9A-Z]{16}')
+          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1 |
+            Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
+          $found = @()
+          foreach ($f in $files) {
+            $txt = Get-Content -Raw -LiteralPath $f.FullName -ErrorAction SilentlyContinue
+            foreach ($p in $patterns) {
+              if ($txt -match $p) { $found += "$($f.FullName) matched $p" }
+            }
+          }
+          if ($found.Count -gt 0) {
+            Write-Error ("Secret hygiene check failed:`n" + ($found -join "`n"))
+            exit 1
+          }
+          Write-Host "Secret hygiene check passed."
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check & clippy
+        run: cargo check --all-targets
+
+      - name: Cargo release build
+        run: cargo build --release

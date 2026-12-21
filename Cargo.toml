@@ -1,0 +1,33 @@
+[package]
+name = "exo-switch"
+version = "1.2.0"
+edition = "2021"
+description = "Unified Codex Provider Switcher & Max-Optimized Local AI Proxy"
+license = "MIT"
+keywords = ["codex", "proxy", "openai", "switcher", "ai"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+axum = { version = "0.7", features = ["json"] }
+bytes = "1"
+chrono = { version = "0.4", features = ["clock"] }
+dirs = "5"
+futures-util = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "process"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

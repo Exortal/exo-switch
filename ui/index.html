@@ -1,0 +1,3406 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Exo Switch — Codex & Proxy</title>
+<link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="preconnect" href="https://fonts.googleapis.com" crossorigin />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'" />
+<style>
+  :root {
+    --bg: #0D0E11;
+    --bg-sidebar: #111317;
+    --bg-surface: #15181E;
+    --bg-elev: #1B1F27;
+    --bg-hover: #222631;
+    --bg-input: #0F1115;
+    --line: rgba(255, 255, 255, 0.075);
+    --line-strong: rgba(255, 255, 255, 0.14);
+    --text: #ECEEF2;
+    --text-2: #8E95A2;
+    --text-3: #5C6370;
+    --brand: #E86A33;
+    --green: #22C55E;
+    --green-soft: rgba(34, 197, 94, 0.12);
+    --amber: #EAB308;
+    --amber-soft: rgba(234, 179, 8, 0.13);
+    --red: #EF4444;
+    --red-soft: rgba(239, 68, 68, 0.12);
+    --blue: #3B82F6;
+    --blue-soft: rgba(59, 130, 246, 0.13);
+    --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+    --mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', Consolas, monospace;
+    --tab-rgb: 232, 106, 51;
+    --tab-rgb-2: 245, 158, 11;
+    --glass-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  body[data-tab="providers"] { --tab-rgb: 232, 106, 51; --tab-rgb-2: 245, 158, 11; }
+  body[data-tab="traffic"]   { --tab-rgb: 16, 185, 129; --tab-rgb-2: 56, 189, 248; }
+  body[data-tab="tokens"]    { --tab-rgb: 245, 158, 11; --tab-rgb-2: 56, 189, 248; }
+  body[data-tab="wiring"]    { --tab-rgb: 129, 140, 248; --tab-rgb-2: 168, 85, 247; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%; overflow: hidden; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; line-height: 1.45;
+    -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  }
+
+  /* Seamless, sleek macOS-style scrollbars */
+  .scroll {
+    overflow-y: auto; scroll-behavior: smooth;
+    scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+  }
+  .scroll::-webkit-scrollbar { width: 7px; height: 7px; }
+  .scroll::-webkit-scrollbar-track { background: transparent; }
+  .scroll::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.12); border-radius: 99px;
+    border: 2px solid transparent; background-clip: content-box;
+    transition: background 0.2s var(--ease);
+  }
+  .scroll:hover::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.24); border: 2px solid transparent; background-clip: content-box; }
+  .scroll::-webkit-scrollbar-thumb:active { background: rgba(255, 255, 255, 0.36); border: 2px solid transparent; background-clip: content-box; }
+
+  body.hidden-tab .dot-live::after,
+  body.hidden-tab .scan-line::after,
+  body.hidden-tab .st-test .mdot { animation-play-state: paused !important; }
+
+  /* Apple-style Per-Tab Seamless Ambient Glow Stage (GPU-composited crossfade) */
+  .glow-stage {
+    position: fixed; inset: 0; pointer-events: none; z-index: 0; overflow: hidden;
+  }
+  .tab-glow {
+    position: absolute; inset: -14% -8% -8% -8%;
+    opacity: 0; transform: scale(0.985) translate3d(0, -6px, 0);
+    transition: opacity 0.65s var(--glass-spring), transform 0.85s var(--glass-spring);
+    will-change: opacity, transform;
+  }
+  .tab-glow.glow-providers {
+    background:
+      radial-gradient(62% 46% at 58% -4%, rgba(232, 106, 51, 0.22) 0%, rgba(245, 158, 11, 0.09) 38%, transparent 74%),
+      radial-gradient(38% 32% at 14% 10%, rgba(232, 106, 51, 0.085) 0%, transparent 70%);
+  }
+  .tab-glow.glow-traffic {
+    background:
+      radial-gradient(64% 46% at 50% -4%, rgba(16, 185, 129, 0.21) 0%, rgba(56, 189, 248, 0.10) 40%, transparent 74%),
+      radial-gradient(38% 32% at 86% 12%, rgba(56, 189, 248, 0.09) 0%, transparent 70%);
+  }
+  .tab-glow.glow-tokens {
+    background:
+      radial-gradient(64% 46% at 52% -4%, rgba(245, 158, 11, 0.21) 0%, rgba(56, 189, 248, 0.10) 40%, transparent 74%),
+      radial-gradient(38% 32% at 18% 12%, rgba(245, 158, 11, 0.09) 0%, transparent 70%);
+  }
+  .tab-glow.glow-wiring {
+    background:
+      radial-gradient(64% 46% at 46% -4%, rgba(129, 140, 248, 0.22) 0%, rgba(168, 85, 247, 0.10) 40%, transparent 74%),
+      radial-gradient(38% 32% at 82% 12%, rgba(168, 85, 247, 0.09) 0%, transparent 70%);
+  }
+  body[data-tab="providers"] .glow-providers,
+  body[data-tab="traffic"] .glow-traffic,
+  body[data-tab="tokens"] .glow-tokens,
+  body[data-tab="wiring"] .glow-wiring {
+    opacity: 1; transform: scale(1) translate3d(0, 0, 0);
+  }
+
+  /* Main App Frame */
+  .shell {
+    position: relative; z-index: 1;
+    display: grid; grid-template-rows: 50px 1fr 26px; height: 100vh;
+    transition: transform 0.28s var(--ease), filter 0.24s var(--ease);
+  }
+  body.modal-open .shell { filter: brightness(0.82); }
+
+  /* Top Bar (Apple Liquid Glass Navigation Layer) */
+  .topbar {
+    position: relative; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 0 14px;
+    background: rgba(16, 18, 23, 0.66);
+    backdrop-filter: blur(24px) saturate(175%); -webkit-backdrop-filter: blur(24px) saturate(175%);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    white-space: nowrap; user-select: none;
+  }
+  .topbar::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px;
+    pointer-events: none;
+    background: linear-gradient(90deg, transparent 6%, rgba(var(--tab-rgb), 0.42) 48%, rgba(var(--tab-rgb-2), 0.26) 66%, transparent 94%);
+    transition: background 0.55s var(--ease), opacity 0.45s var(--ease);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
+  .brand-mark {
+    width: 24px; height: 24px; border-radius: 6px;
+    background: linear-gradient(145deg, #F59E0B, var(--brand));
+    display: grid; place-items: center; font-weight: 700; font-size: 11px;
+    color: #0D0E11; letter-spacing: -0.02em;
+  }
+  .brand-name { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+  .brand-addr { font-family: var(--mono); font-size: 11px; color: var(--text-3); margin-left: 2px; }
+
+  /* Apple Liquid Glass Segmented Nav */
+  .nav-tabs {
+    position: relative; display: flex; align-items: center; gap: 2px; padding: 3px;
+    background: rgba(11, 13, 17, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 10px; flex-shrink: 0;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+  .seg-indicator {
+    position: absolute; top: 3px; bottom: 3px; left: 0; border-radius: 7px;
+    background: var(--bg-elev); border: 1px solid rgba(255, 255, 255, 0.08);
+    transition: transform 0.34s var(--glass-spring), width 0.34s var(--glass-spring), background 0.45s var(--ease), border-color 0.45s var(--ease), box-shadow 0.45s var(--ease), opacity 0.18s;
+    pointer-events: none; z-index: 0;
+  }
+  #navIndicator {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.15) 0%, rgba(var(--tab-rgb), 0.22) 60%, rgba(var(--tab-rgb), 0.13) 100%);
+    border: 1px solid rgba(var(--tab-rgb), 0.38);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+      inset 0 0 14px rgba(var(--tab-rgb), 0.16),
+      0 4px 18px -2px rgba(var(--tab-rgb), 0.36),
+      0 1px 4px rgba(0, 0, 0, 0.45);
+  }
+  .nav-tab {
+    position: relative; z-index: 1; background: transparent; border: none; color: var(--text-2);
+    font-family: var(--sans); font-size: 12.5px; font-weight: 500;
+    padding: 4.5px 12px; border-radius: 7px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+    transition: color 0.2s var(--ease), text-shadow 0.3s var(--ease);
+  }
+  .nav-tab:hover { color: var(--text); }
+  .nav-tab.active { color: #FFFFFF; text-shadow: 0 0 14px rgba(var(--tab-rgb), 0.35); }
+  .count-pill {
+    font-family: var(--mono); font-size: 10.5px; color: var(--text-2);
+    background: rgba(255, 255, 255, 0.07); padding: 0 5px; border-radius: 4.5px;
+    font-variant-numeric: tabular-nums;
+    transition: background 0.35s var(--ease), color 0.35s var(--ease);
+  }
+  .nav-tab.active .count-pill {
+    background: rgba(var(--tab-rgb), 0.22); color: #FFFFFF;
+  }
+
+  .top-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .status-btn {
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; border-radius: 6px;
+    background: transparent; border: 1px solid var(--line); color: var(--text-2);
+    font-family: var(--mono); font-size: 11.5px; cursor: pointer; white-space: nowrap;
+    transition: background 0.16s, border-color 0.16s, color 0.16s;
+  }
+  .status-btn:hover { background: var(--bg-elev); border-color: var(--line-strong); color: var(--text); }
+  .dot-live { position: relative; width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+  .dot-live.paused { background: var(--amber); }
+
+  /* Crisp Native Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 6px 13px; border-radius: 999px; font-family: var(--sans); user-select: none;
+    font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    background: var(--bg-elev); color: var(--text); border: 1px solid var(--line);
+    transition: background 0.14s var(--ease), border-color 0.14s var(--ease), transform 0.12s var(--ease), opacity 0.14s;
+  }
+  .btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--line-strong); }
+  .btn:active:not(:disabled) { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.36; cursor: not-allowed; }
+  .btn-primary {
+    background: #F1F3F7; color: #0D0E11; border-color: transparent; font-weight: 600;
+  }
+  .btn-primary:hover:not(:disabled) { background: #FFFFFF; border-color: transparent; }
+  .btn-accent {
+    background: var(--brand); color: #0D0E11; border-color: transparent; font-weight: 600;
+  }
+  .btn-accent:hover:not(:disabled) { background: #F07640; }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+  .btn-ghost:hover:not(:disabled) { background: var(--bg-elev); color: var(--text); border-color: transparent; }
+  .btn-danger { color: #F87171; border-color: rgba(239, 68, 68, 0.25); background: rgba(239, 68, 68, 0.08); }
+  .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.4); }
+  .btn-sm { padding: 5px 12px; font-size: 11.5px; border-radius: 999px; }
+
+  /* Views */
+  .views { position: relative; overflow: hidden; height: 100%; }
+  .view {
+    position: absolute; inset: 0; opacity: 0; pointer-events: none;
+    transform: translateY(4px);
+    transition: opacity 0.18s var(--ease), transform 0.2s var(--ease);
+    overflow: hidden;
+  }
+  .view.active { opacity: 1; pointer-events: auto; transform: translateY(0); }
+
+  /* VIEW 1: PROVIDERS */
+  .workspace { display: grid; grid-template-columns: 284px 1fr; height: 100%; overflow: hidden; }
+
+  .sidebar {
+    display: flex; flex-direction: column; background: rgba(16, 18, 23, 0.72);
+    border-right: 1px solid var(--line); overflow: hidden;
+  }
+  .side-head {
+    padding: 10px 10px 8px; display: flex; flex-direction: column; gap: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .search-box {
+    display: flex; align-items: center; gap: 6px; padding: 0 9px;
+    background: var(--bg-input); border: 1px solid var(--line); border-radius: 6px;
+    transition: border-color 0.16s;
+  }
+  .search-box:focus-within { border-color: rgba(255, 255, 255, 0.26); }
+  .search-box input {
+    width: 100%; background: transparent; border: none; outline: none;
+    color: var(--text); font-size: 12.5px; padding: 6px 0; font-family: var(--sans);
+  }
+  .search-box input::placeholder { color: var(--text-3); }
+  .kbd {
+    font-family: var(--mono); font-size: 10px; color: var(--text-3);
+    border: 1px solid var(--line); border-radius: 4px; padding: 0 4px;
+  }
+
+  .seg-group {
+    position: relative; display: flex; gap: 2px; background: var(--bg-input);
+    padding: 2px; border-radius: 6px; border: 1px solid var(--line);
+  }
+  .seg-group .seg-indicator { top: 2px; bottom: 2px; border-radius: 4.5px; }
+  .seg-btn {
+    position: relative; z-index: 1; flex: 1; background: transparent; border: none; color: var(--text-2);
+    font-family: var(--sans); font-size: 11.5px; font-weight: 500; padding: 4px 4px;
+    cursor: pointer; transition: color 0.14s; white-space: nowrap;
+  }
+  .seg-btn.active { color: var(--text); }
+
+  .side-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+
+  .provider-list {
+    flex: 1; padding: 6px 8px 12px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .prow {
+    position: relative; flex-shrink: 0; display: flex; flex-direction: column; gap: 2px;
+    padding: 8px 10px; border-radius: 7px; cursor: pointer;
+    border: 1px solid transparent; background: transparent;
+    contain: layout style paint;
+    transition: background 0.14s var(--ease), border-color 0.14s var(--ease);
+  }
+  .prow:hover { background: rgba(255, 255, 255, 0.035); }
+  .prow.selected {
+    background: var(--bg-elev); border-color: var(--line-strong);
+  }
+  .prow-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .prow-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .pdot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--text-3); }
+  .pdot.st-online { background: var(--green); }
+  .pdot.st-warn { background: var(--amber); }
+  .pdot.st-err { background: var(--red); }
+  .pdot.st-scan { background: var(--blue); }
+  .pdot.st-nokey { background: transparent; border: 1.5px solid var(--text-3); }
+  .prow-name { font-size: 13px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .prow.selected .prow-name { font-weight: 600; }
+  .prow-sub {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11px; color: var(--text-3); padding-left: 14px;
+  }
+  .prow-foot { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 10.5px; }
+
+  /* Subtle, clean tags */
+  .tag {
+    display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono);
+    font-size: 10px; font-weight: 500; padding: 1.5px 6px; border-radius: 4px;
+    border: 1px solid transparent; flex-shrink: 0; white-space: nowrap;
+  }
+  .t-codex { background: rgba(232, 106, 51, 0.14); color: #F59E6C; border-color: rgba(232, 106, 51, 0.28); }
+  .t-online { background: var(--green-soft); color: #4ADE80; }
+  .t-warn { background: var(--amber-soft); color: #FACC15; }
+  .t-scan { background: var(--blue-soft); color: #60A5FA; }
+  .t-err { background: var(--red-soft); color: #F87171; }
+  .t-muted { background: rgba(255, 255, 255, 0.05); color: var(--text-2); border-color: var(--line); }
+  .t-nokey { background: transparent; color: var(--text-3); border-color: var(--line); }
+
+  /* Right Inspector */
+  .inspector {
+    display: flex; flex-direction: column; height: 100%; overflow: hidden;
+    padding: 16px 20px 14px; gap: 12px; background: transparent;
+  }
+  .det-header {
+    position: relative; display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--line);
+  }
+  .scan-line {
+    position: absolute; bottom: -1px; left: 0; right: 0; height: 1.5px; opacity: 0;
+    overflow: hidden; transition: opacity 0.2s;
+  }
+  .scan-line.active { opacity: 1; }
+  .scan-line::after {
+    content: ""; position: absolute; top: 0; bottom: 0; width: 32%;
+    background: linear-gradient(90deg, transparent, var(--brand), transparent);
+    animation: sweep 1.2s ease-in-out infinite;
+  }
+  @keyframes sweep { 0% { transform: translateX(-110%); } 100% { transform: translateX(350%); } }
+
+  .det-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .det-name { font-size: 19px; font-weight: 600; letter-spacing: -0.02em; color: var(--text); }
+  .det-meta {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px;
+    font-family: var(--mono); font-size: 11px; color: var(--text-2);
+  }
+  .meta-btn {
+    background: var(--bg-surface); border: 1px solid var(--line); border-radius: 5px;
+    padding: 2px 7px; color: var(--text-2); cursor: pointer; font-family: var(--mono); font-size: 11px;
+    transition: border-color 0.14s, color 0.14s;
+  }
+  .meta-btn:hover { border-color: var(--line-strong); color: var(--text); }
+  .det-right { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex-shrink: 0; }
+  .latency-lbl { font-family: var(--mono); font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+  /* Toolbar */
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .tool-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .tool-right { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+
+  .toggle-pill {
+    display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-2);
+    cursor: pointer; user-select: none;
+  }
+  .toggle-pill:hover { color: var(--text); }
+  .switch {
+    position: relative; width: 32px; height: 18px; border-radius: 99px;
+    background: #272B35; border: 1px solid var(--line-strong);
+    transition: background 0.2s var(--ease), border-color 0.2s;
+  }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px;
+    border-radius: 50%; background: #B5BCC9;
+    transition: transform 0.22s var(--ease), background 0.16s;
+  }
+  .switch.on { background: var(--green); border-color: transparent; }
+  .switch.on::after { transform: translateX(14px); background: #FFFFFF; }
+
+  /* Seamless Inline API Key Setup Banner (shown only when provider has 0 keys) */
+  .key-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 14px; border-radius: 8px;
+    background: var(--bg-surface); border: 1px solid rgba(232, 106, 51, 0.3);
+  }
+  .key-banner.show { display: flex; }
+  .key-banner-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .key-banner-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .key-banner-sub { font-size: 11.5px; color: var(--text-2); }
+  .key-banner-form { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .key-banner-form input {
+    width: 240px; background: var(--bg-input); border: 1px solid var(--line-strong);
+    border-radius: 6px; color: var(--text); padding: 5.5px 9px;
+    font-family: var(--mono); font-size: 12px; outline: none;
+    transition: border-color 0.16s;
+  }
+  .key-banner-form input:focus { border-color: var(--brand); }
+
+  /* Status Note */
+  .diag {
+    display: flex; align-items: baseline; gap: 10px; padding: 9px 12px;
+    border-radius: 7px; background: var(--bg-surface); border: 1px solid var(--line);
+    border-left: 2.5px solid var(--text-3);
+  }
+  .diag-title { font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--text-2); flex-shrink: 0; }
+  .diag-body { font-family: var(--mono); font-size: 11.5px; color: var(--text); word-break: break-word; }
+
+  /* Models Box */
+  .models-box {
+    flex: 1; display: flex; flex-direction: column; min-height: 0;
+    background: rgba(21, 24, 30, 0.84); border: 1px solid var(--line); border-radius: 9px; overflow: hidden;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  }
+  .models-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--bg-sidebar);
+  }
+  .models-title { font-size: 12px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 6px; }
+  .models-count { font-family: var(--mono); font-size: 11px; color: var(--text-3); font-weight: 400; }
+  .models-tools { display: flex; align-items: center; gap: 5px; }
+  .models-tools input {
+    background: var(--bg-input); border: 1px solid var(--line); border-radius: 5.5px;
+    color: var(--text); font-size: 11.5px; padding: 4px 8px; width: 165px; outline: none;
+  }
+  .models-tools input:focus { border-color: var(--line-strong); }
+  .models-grid {
+    flex: 1; padding: 12px; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 6px;
+  }
+  .mchip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
+    border-radius: 6px; background: var(--bg-input); border: 1px solid var(--line);
+    font-family: var(--mono); font-size: 11.5px; color: var(--text); cursor: pointer;
+    contain: layout style paint;
+    transition: border-color 0.14s, background 0.14s;
+  }
+  .mchip:hover { border-color: var(--line-strong); background: var(--bg-elev); }
+  .mchip.selected { border-color: var(--brand); background: rgba(232, 106, 51, 0.08); }
+  .mchip.st-ok { border-color: rgba(34, 197, 94, 0.3); }
+  .mchip.st-warn { border-color: rgba(234, 179, 8, 0.34); }
+  .mchip.st-err { border-color: rgba(239, 68, 68, 0.28); }
+  .mchip.st-test { border-color: rgba(59, 130, 246, 0.4); }
+  .mdot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); flex-shrink: 0; }
+  .st-ok .mdot { background: var(--green); }
+  .st-warn .mdot { background: var(--amber); }
+  .st-err .mdot { background: var(--red); }
+  .st-test .mdot { background: var(--blue); animation: blink 0.9s infinite; }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+  .mtag { font-size: 10px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .st-ok .mtag { color: #4ADE80; }
+  .st-warn .mtag { color: #FACC15; }
+  .st-err .mtag { color: #F87171; }
+  .st-test .mtag { color: #60A5FA; }
+
+  /* VIEW 2: LIVE TRAFFIC */
+  .traffic-page {
+    padding: 16px 20px; height: 100%; display: flex; flex-direction: column; gap: 14px; overflow: hidden;
+  }
+  .kpi-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; flex-shrink: 0; }
+  @keyframes viewFadeIn {
+    from { opacity: 0; transform: translate3d(0, 5px, 0); }
+    to   { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  .view.active { animation: viewFadeIn 0.26s var(--glass-spring); }
+
+  .kpi {
+    background: linear-gradient(180deg, rgba(25, 29, 38, 0.78), rgba(18, 21, 28, 0.72));
+    border: 1px solid rgba(255, 255, 255, 0.075); border-radius: 16px;
+    padding: 13px 16px; contain: layout style paint;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.20);
+    transition: border-color 0.2s var(--ease), transform 0.2s var(--ease);
+  }
+  .kpi:hover { border-color: rgba(255, 255, 255, 0.14); }
+  .kpi-lbl { font-size: 11.5px; color: var(--text-2); font-weight: 500; }
+  .kpi-val {
+    font-size: 22px; font-weight: 600; margin-top: 4px; letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums; color: var(--text);
+  }
+
+  .panel {
+    background: linear-gradient(180deg, rgba(24, 28, 36, 0.78), rgba(17, 20, 27, 0.74));
+    border: 1px solid rgba(255, 255, 255, 0.075); border-radius: 18px;
+    display: flex; flex-direction: column; overflow: hidden; contain: layout style paint;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.075), 0 10px 30px rgba(0, 0, 0, 0.24);
+  }
+  .panel-usage { flex-shrink: 0; max-height: 205px; }
+  .panel-stream { flex: 1; min-height: 180px; }
+  .panel-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 14px; border-bottom: 1px solid var(--line); background: var(--bg-sidebar);
+    flex-shrink: 0;
+  }
+  .panel-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .panel-head h3 { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; }
+  .panel-sub { font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .panel-head-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+  .limit-select {
+    background: rgba(255, 255, 255, 0.055); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 999px;
+    color: var(--text-2); font-family: var(--sans); font-size: 11.5px; font-weight: 500; padding: 4px 12px; outline: none; cursor: pointer; color-scheme: dark;
+  }
+  .limit-select:hover { border-color: var(--line-strong); color: var(--text); }
+
+  .table-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  thead th {
+    position: sticky; top: 0; z-index: 2; background: var(--bg-surface);
+    text-align: left; padding: 7px 14px; color: var(--text-3); font-size: 11px;
+    font-weight: 500; border-bottom: 1px solid var(--line);
+  }
+  tbody td {
+    padding: 7px 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: rgba(255, 255, 255, 0.025); }
+  .swap-pill {
+    background: var(--amber-soft); color: #FACC15; padding: 1px 6px; border-radius: 4px; font-weight: 500;
+  }
+
+  /* VIEW 3: WIRING & ENGINE */
+  .page-pad { padding: 18px 22px; height: 100%; display: flex; flex-direction: column; gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .wire-card {
+    background: linear-gradient(180deg, rgba(25, 29, 38, 0.78), rgba(18, 21, 28, 0.74));
+    border: 1px solid rgba(255, 255, 255, 0.075); border-radius: 18px; padding: 17px;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+    contain: layout style paint;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 26px rgba(0, 0, 0, 0.22);
+    transition: border-color 0.2s var(--ease), transform 0.2s var(--ease);
+  }
+  .wire-card:hover { border-color: rgba(255, 255, 255, 0.14); transform: translateY(-1px); }
+  .wire-card h4 { font-size: 14px; font-weight: 600; color: var(--text); }
+  .wire-card p { font-size: 12px; color: var(--text-2); line-height: 1.5; margin-top: 5px; }
+  .wire-card code { font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--bg-input); padding: 1px 5px; border-radius: 4px; }
+  .settings-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; padding: 15px; }
+  .field label { display: block; font-size: 11.5px; color: var(--text-2); font-weight: 500; margin-bottom: 5px; }
+  .field input, .field textarea {
+    width: 100%; background: var(--bg-input); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 7px 10px; font-size: 12px; font-family: var(--mono); outline: none;
+    transition: border-color 0.14s;
+  }
+  .field input:focus, .field textarea:focus { border-color: rgba(255, 255, 255, 0.28); }
+
+  /* Drawer & Trace Modal */
+  .overlay {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.56); backdrop-filter: blur(4px);
+    z-index: 40; opacity: 0; pointer-events: none; transition: opacity 0.2s var(--ease);
+    display: flex;
+  }
+  .overlay.open { opacity: 1; pointer-events: auto; }
+  .overlay-right { justify-content: flex-end; padding: 10px; }
+  .overlay-center { align-items: center; justify-content: center; padding: 20px; }
+
+  .drawer {
+    width: min(440px, 94vw); height: 100%; background: var(--bg-sidebar);
+    border: 1px solid var(--line-strong); border-radius: 10px;
+    display: flex; flex-direction: column;
+    transform: translateX(24px); transition: transform 0.22s var(--ease);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  }
+  .overlay.open .drawer { transform: translateX(0); }
+
+  .modal {
+    width: min(780px, 94vw); height: min(520px, 84vh); background: var(--bg-sidebar);
+    border: 1px solid var(--line-strong); border-radius: 10px;
+    display: flex; flex-direction: column;
+    transform: scale(0.97) translateY(6px); transition: transform 0.2s var(--ease);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  }
+  .overlay.open .modal { transform: scale(1) translateY(0); }
+
+  .modal-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 13px 16px; border-bottom: 1px solid var(--line);
+  }
+  .modal-head h3 { font-size: 14px; font-weight: 600; color: var(--text); }
+  .modal-body { flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 11px; min-height: 0; }
+  .modal-foot {
+    padding: 11px 16px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px;
+  }
+  .trace-pre {
+    flex: 1; background: var(--bg-input); border: 1px solid var(--line); border-radius: 6px;
+    padding: 11px 13px; font-family: var(--mono); font-size: 11px; line-height: 1.55;
+    color: var(--text-2); white-space: pre-wrap; word-break: break-all; margin: 0;
+  }
+
+  .swatches { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 4px; }
+  .swatch {
+    width: 20px; height: 20px; border-radius: 50%; cursor: pointer; border: 2px solid transparent;
+    transition: transform 0.14s;
+  }
+  .swatch:hover { transform: scale(1.12); }
+  .swatch.active { border-color: #fff; }
+
+  /* Footer */
+  .footer {
+    display: flex; align-items: center; justify-content: space-between; padding: 0 14px;
+    background: rgba(16, 18, 23, 0.76); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-top: 1px solid var(--line);
+    font-size: 11px; color: var(--text-3); font-family: var(--mono);
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed; bottom: 38px; left: 50%; z-index: 60;
+    background: var(--bg-elev); border: 1px solid var(--line-strong);
+    padding: 8px 14px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--text);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    opacity: 0; transform: translate(-50%, 8px); pointer-events: none;
+    transition: opacity 0.18s var(--ease), transform 0.2s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  /* Quick-remove hover button on sidebar provider rows */
+  .prow-right { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .prow-del {
+    width: 18px; height: 18px; border-radius: 4px; border: 1px solid transparent;
+    background: transparent; color: var(--text-3); font-size: 13px; line-height: 1;
+    display: inline-grid; place-items: center; cursor: pointer;
+    opacity: 0; transition: opacity 0.14s, background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .prow:hover .prow-del, .prow.selected .prow-del { opacity: 0.78; }
+  .prow-del:hover { opacity: 1 !important; background: rgba(239, 68, 68, 0.16); color: #F87171; border-color: rgba(239, 68, 68, 0.34); }
+
+  .field select {
+    width: 100%; background: var(--bg-input); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 7px 10px; font-size: 12px; font-family: var(--mono); outline: none;
+    cursor: pointer; transition: border-color 0.14s;
+  }
+  .field select:focus { border-color: rgba(255, 255, 255, 0.28); }
+
+  .kpi-row-6 { grid-template-columns: repeat(6, 1fr); }
+  .pill-mini {
+    display: inline-flex; align-items: center; padding: 0.5px 5px; border-radius: 4px;
+    font-size: 9.5px; font-weight: 600; margin-left: 4px; vertical-align: middle;
+  }
+  .pill-fo { background: rgba(59, 130, 246, 0.16); color: #60A5FA; }
+  .pill-br { background: rgba(168, 85, 247, 0.16); color: #C084FC; }
+
+  /* Failover queue & system tools */
+  .queue-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .q-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px;
+    background: var(--bg-input); border: 1px solid var(--line-strong);
+    font-family: var(--mono); font-size: 11.5px; color: var(--text);
+  }
+  .q-idx { color: var(--brand); font-weight: 600; font-size: 10.5px; }
+  .q-btn {
+    background: transparent; border: none; color: var(--text-3); cursor: pointer;
+    font-size: 11px; padding: 0 2px; line-height: 1;
+  }
+  .q-btn:hover { color: var(--text); }
+  .q-btn.del:hover { color: #F87171; }
+
+  .sys-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 15px; border-top: 1px solid var(--line); flex-wrap: wrap;
+  }
+  .sys-row:first-child { border-top: none; }
+  .sys-info { display: flex; flex-direction: column; gap: 2px; min-width: 200px; flex: 1; }
+  .sys-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .sys-desc { font-size: 11.5px; color: var(--text-2); }
+
+  /* Tool Result Strip (Balance / Speedtest / Verify ID) */
+  .tool-strip {
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 12px; border-radius: 7px; background: rgba(21, 24, 30, 0.9);
+    border: 1px solid var(--line-strong); font-family: var(--mono); font-size: 11.5px;
+    flex-wrap: wrap;
+  }
+  .tool-strip.show { display: flex; }
+
+  /* First-Launch Interactive Guide Modal */
+  .guide-modal {
+    width: min(560px, 94vw); background: rgba(17, 19, 24, 0.96);
+    backdrop-filter: blur(26px) saturate(160%); -webkit-backdrop-filter: blur(26px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 14px;
+    display: flex; flex-direction: column; overflow: hidden;
+    transform: scale(0.96) translateY(8px); transition: transform 0.24s var(--glass-spring);
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  }
+  .overlay.open .guide-modal { transform: scale(1) translateY(0); }
+  .guide-hero {
+    padding: 20px 22px 14px;
+    background: radial-gradient(85% 110% at 50% -15%, rgba(var(--tab-rgb), 0.22) 0%, transparent 72%);
+    border-bottom: 1px solid var(--line);
+  }
+  .guide-step-kicker {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em;
+    text-transform: uppercase; color: var(--brand); margin-bottom: 5px;
+  }
+  .guide-title { font-size: 17px; font-weight: 600; color: var(--text); letter-spacing: -0.015em; }
+  .guide-sub { font-size: 12.5px; color: var(--text-2); margin-top: 4px; line-height: 1.5; }
+  .guide-body { padding: 16px 22px; display: flex; flex-direction: column; gap: 10px; }
+  .guide-item {
+    display: flex; align-items: flex-start; gap: 11px; padding: 10px 12px;
+    border-radius: 8px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--line);
+  }
+  .guide-badge {
+    width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
+    display: grid; place-items: center; font-family: var(--mono); font-size: 11px; font-weight: 600;
+    background: rgba(232, 106, 51, 0.16); color: #F59E6C; border: 1px solid rgba(232, 106, 51, 0.28);
+  }
+  .guide-item h5 { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .guide-item p { font-size: 11.5px; color: var(--text-2); margin-top: 2px; line-height: 1.45; }
+  .guide-foot {
+    padding: 12px 22px; border-top: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .guide-dots { display: flex; align-items: center; gap: 6px; }
+  .gdot {
+    width: 7px; height: 7px; border-radius: 99px; background: rgba(255, 255, 255, 0.16);
+    transition: width 0.22s var(--glass-spring), background 0.22s;
+  }
+  .gdot.active { width: 20px; background: var(--brand); }
+  .icon-btn {
+    width: 28px; height: 28px; padding: 0; border-radius: 6px;
+    font-family: var(--mono); font-weight: 600; font-size: 12px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+  }
+  @media (max-width: 1060px) {
+    .brand-addr { display: none; }
+    .kpi-row { grid-template-columns: repeat(3, 1fr); }
+  }
+  @media (max-width: 900px) {
+    .workspace { grid-template-columns: 245px 1fr; }
+    .grid-3 { grid-template-columns: 1fr; }
+    .key-banner { flex-direction: column; align-items: stretch; }
+    .key-banner-form input { width: 100%; }
+  }
+
+  /* Token & Usage Analytics View — Exo Switch Liquid Glass Edition */
+  .tokens-page {
+    padding: 18px 22px 26px; height: 100%; display: flex; flex-direction: column;
+  }
+  .tokens-inner {
+    width: 100%; max-width: 1380px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+
+  /* Top Seamless Apple Glass Control Bar */
+  .ua-toolbar {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; user-select: none;
+  }
+  .ua-bar-left, .ua-bar-right {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .ua-dd { position: relative; }
+  .ua-pill-btn {
+    display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+    padding: 7px 14px; border-radius: 999px;
+    background: linear-gradient(180deg, rgba(30, 35, 46, 0.74), rgba(20, 24, 33, 0.68));
+    border: 1px solid rgba(255, 255, 255, 0.095);
+    color: var(--text); font-size: 12.5px; font-weight: 500; cursor: pointer;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 4px 14px rgba(0, 0, 0, 0.18);
+    transition: border-color 0.2s var(--glass-spring), background 0.2s var(--glass-spring), color 0.2s, transform 0.16s var(--glass-spring);
+  }
+  .ua-pill-btn:active { transform: scale(0.97); }
+  .ua-ico { width: 13px; height: 13px; opacity: 0.78; flex-shrink: 0; }
+  .ua-pill-btn:hover { border-color: rgba(255, 255, 255, 0.20); background: rgba(36, 41, 54, 0.88); }
+  .ua-dd.open .ua-pill-btn, .ua-pill-btn.active {
+    border-color: rgba(56, 189, 248, 0.45); color: #E0F2FE;
+    background: rgba(56, 189, 248, 0.12);
+  }
+  .ua-caret { font-size: 10px; opacity: 0.65; transition: transform 0.2s var(--glass-spring); }
+  .ua-dd.open .ua-caret { transform: rotate(180deg); opacity: 1; }
+  .ua-spin { display: inline-block; transition: transform 0.3s; }
+  .ua-spinning .ua-spin { animation: uaSpin 0.8s linear infinite; }
+  @keyframes uaSpin { to { transform: rotate(360deg); } }
+
+  /* Frosted Popover (Calendar + Presets / Filter) */
+  .ua-pop {
+    position: absolute; top: calc(100% + 8px); left: 0; z-index: 60;
+    padding: 16px; border-radius: 18px;
+    background: rgba(16, 19, 27, 0.96);
+    backdrop-filter: blur(30px) saturate(185%); -webkit-backdrop-filter: blur(30px) saturate(185%);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    opacity: 0; transform: translateY(-6px) scale(0.97); pointer-events: none;
+    transition: opacity 0.18s var(--glass-spring), transform 0.22s var(--glass-spring);
+  }
+  .ua-dd.open .ua-pop { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }
+  .ua-pop-right { left: auto; right: 0; }
+
+  .ua-presets {
+    display: flex; gap: 6px; flex-wrap: wrap; padding-bottom: 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .ua-preset-btn {
+    padding: 5px 10px; border-radius: 8px; font-size: 12px; font-weight: 500;
+    background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--text-2); cursor: pointer; transition: all 0.15s var(--ease);
+  }
+  .ua-preset-btn:hover { background: rgba(255, 255, 255, 0.09); color: var(--text); }
+  .ua-preset-btn.active {
+    background: rgba(232, 106, 51, 0.20); border-color: rgba(232, 106, 51, 0.55); color: #FDBA74;
+    font-weight: 600;
+  }
+
+  .ua-cal-grid {
+    display: grid; grid-template-columns: 185px 250px; gap: 14px; margin-top: 12px;
+  }
+  .ua-range-box {
+    display: flex; flex-direction: column; gap: 10px; justify-content: space-between;
+  }
+  .ua-date-field {
+    padding: 9px 11px; border-radius: 10px;
+    background: rgba(255, 255, 255, 0.035); border: 1px solid rgba(255, 255, 255, 0.10);
+  }
+  .ua-date-field.focus { border-color: rgba(232, 106, 51, 0.55); }
+  .ua-date-lbl {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3);
+  }
+  .ua-date-input {
+    width: 100%; margin-top: 4px; background: transparent; border: 0; color: var(--text);
+    font-family: var(--mono); font-size: 12.5px; outline: none; color-scheme: dark;
+  }
+  .ua-cal {
+    padding: 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .ua-cal-head {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
+    font-size: 12.5px; font-weight: 600; color: var(--text);
+  }
+  .ua-cal-nav {
+    border: 0; background: rgba(255, 255, 255, 0.06); color: var(--text-2);
+    width: 24px; height: 24px; border-radius: 6px; cursor: pointer;
+  }
+  .ua-cal-nav:hover { background: rgba(255, 255, 255, 0.14); color: var(--text); }
+  .ua-cal-dow {
+    display: grid; grid-template-columns: repeat(7, 1fr); text-align: center;
+    font-size: 10px; color: var(--text-3); margin-bottom: 4px;
+  }
+  .ua-cal-days {
+    display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px;
+  }
+  .ua-day {
+    height: 28px; border: 0; border-radius: 6px; background: transparent;
+    color: var(--text-2); font-family: var(--mono); font-size: 11.5px; cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .ua-day:hover { background: rgba(255, 255, 255, 0.10); color: var(--text); }
+  .ua-day.muted { color: rgba(255, 255, 255, 0.22); }
+  .ua-day.in-range { background: rgba(232, 106, 51, 0.18); color: #FDBA74; }
+  .ua-day.sel { background: #E86A33; color: #FFFFFF; font-weight: 700; }
+
+  .ua-filter-pop { width: 270px; display: flex; flex-direction: column; gap: 10px; }
+  .ua-filter-lbl { font-size: 11px; font-weight: 600; color: var(--text-3); margin-bottom: 4px; }
+  .ua-filter-select {
+    width: 100%; padding: 7px 10px; border-radius: 8px;
+    background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.11);
+    color: var(--text); font-size: 12px; font-family: var(--mono); outline: none; color-scheme: dark;
+  }
+
+  /* Unified Interactive 4-Metric + Chart Liquid Glass Card */
+  .ua-card {
+    border-radius: 20px; overflow: hidden;
+    background: linear-gradient(180deg, rgba(24, 28, 38, 0.76), rgba(15, 18, 25, 0.72));
+    backdrop-filter: blur(22px) saturate(160%); -webkit-backdrop-filter: blur(22px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.085);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 18px 44px rgba(0, 0, 0, 0.28);
+  }
+  .ua-kpi-ribbon {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-bottom: 1px solid rgba(255, 255, 255, 0.075);
+  }
+  .ua-kpi-tab {
+    position: relative; border: 0; background: transparent; text-align: left;
+    padding: 16px 20px 15px; cursor: pointer;
+    border-right: 1px solid rgba(255, 255, 255, 0.055);
+    transition: background 0.18s var(--ease);
+  }
+  .ua-kpi-tab:last-child { border-right: none; }
+  .ua-kpi-tab:hover { background: rgba(255, 255, 255, 0.028); }
+  .ua-kpi-tab.active {
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.09), rgba(56, 189, 248, 0.02));
+  }
+  .ua-kpi-tab::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
+    background: transparent; transition: background 0.22s var(--glass-spring), box-shadow 0.22s;
+  }
+  .ua-kpi-tab.active[data-metric="cost"]::after     { background: #FBBF24; box-shadow: 0 0 12px rgba(251, 191, 36, 0.7); }
+  .ua-kpi-tab.active[data-metric="requests"]::after { background: #A78BFA; box-shadow: 0 0 12px rgba(167, 139, 250, 0.7); }
+  .ua-kpi-tab.active[data-metric="tokens"]::after   { background: #38BDF8; box-shadow: 0 0 12px rgba(56, 189, 248, 0.75); }
+  .ua-kpi-tab.active[data-metric="cache"]::after    { background: #34D399; box-shadow: 0 0 12px rgba(52, 211, 153, 0.7); }
+  .ua-kpi-name { font-size: 11.5px; font-weight: 500; color: var(--text-2); }
+  .ua-kpi-num {
+    font-family: var(--mono); font-size: 26px; font-weight: 700; color: var(--text);
+    margin-top: 5px; letter-spacing: -0.025em; font-variant-numeric: tabular-nums;
+  }
+  .ua-kpi-sub {
+    font-family: var(--mono); font-size: 11px; color: var(--text-3); margin-top: 3px;
+  }
+
+  /* Chart / Heatmap Stage */
+  .ua-stage { padding: 16px 20px 18px; }
+  .ua-stage-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    margin-bottom: 12px; flex-wrap: wrap;
+  }
+  .ua-stage-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+  .ua-stage-meta { font-family: var(--mono); font-size: 11.5px; color: var(--text-3); }
+
+  /* Bar Chart with Y-Axis */
+  .ua-bar-layout {
+    display: grid; grid-template-columns: 46px 1fr; gap: 10px; align-items: stretch;
+  }
+  .ua-yaxis {
+    height: 152px; display: flex; flex-direction: column; justify-content: space-between;
+    text-align: right; font-family: var(--mono); font-size: 10.5px; color: var(--text-3);
+    padding-bottom: 22px;
+  }
+  .ua-bars {
+    height: 152px; display: flex; align-items: flex-end; gap: 6px;
+    padding-bottom: 22px; position: relative;
+    background-image: linear-gradient(to top, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+    background-size: 100% 43px;
+  }
+  .ua-bcol {
+    flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column;
+    justify-content: flex-end; align-items: center; position: relative; cursor: pointer;
+  }
+  .ua-chart-bar {
+    width: 100%; max-width: 32px; border-radius: 8px 8px 3px 3px;
+    transition: height 0.38s var(--glass-spring), filter 0.18s, transform 0.2s var(--glass-spring);
+  }
+  .ua-bcol:hover .ua-chart-bar { filter: brightness(1.16); transform: scaleY(1.03); transform-origin: bottom; }
+  .ua-chart-bar.m-tokens   { background: linear-gradient(180deg, #38BDF8, #0284C7); box-shadow: 0 0 16px rgba(56, 189, 248, 0.24); }
+  .ua-chart-bar.m-cost     { background: linear-gradient(180deg, #FBBF24, #D97706); box-shadow: 0 0 16px rgba(251, 191, 36, 0.22); }
+  .ua-chart-bar.m-requests { background: linear-gradient(180deg, #A78BFA, #7C3AED); box-shadow: 0 0 16px rgba(167, 139, 250, 0.24); }
+  .ua-chart-bar.m-cache    { background: linear-gradient(180deg, #34D399, #059669); box-shadow: 0 0 16px rgba(52, 211, 153, 0.24); }
+  .ua-blbl {
+    position: absolute; bottom: -20px; font-family: var(--mono); font-size: 10px;
+    color: var(--text-3); white-space: nowrap; user-select: none;
+  }
+
+  /* 53-Week Usage Heatmap */
+  .ua-hm-wrap { overflow-x: auto; padding-bottom: 4px; }
+  .ua-hm-months {
+    display: grid; grid-template-columns: 32px repeat(53, 1fr); gap: 3px;
+    font-family: var(--mono); font-size: 10px; color: var(--text-3); margin-bottom: 5px;
+    min-width: 740px;
+  }
+  .ua-hm-body {
+    display: grid; grid-template-columns: 32px 1fr; gap: 4px; min-width: 740px;
+  }
+  .ua-hm-dows {
+    display: grid; grid-template-rows: repeat(7, 13px); gap: 3px;
+    font-family: var(--mono); font-size: 10px; color: var(--text-3); align-items: center;
+  }
+  .ua-hm-grid {
+    display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 13px);
+    grid-auto-columns: minmax(11px, 1fr); gap: 3px;
+  }
+  .ua-hm-cell {
+    border-radius: 3px; background: rgba(255, 255, 255, 0.045); cursor: pointer;
+    transition: transform 0.14s, outline-color 0.14s;
+  }
+  .ua-hm-cell:hover { transform: scale(1.25); outline: 1px solid rgba(255, 255, 255, 0.55); z-index: 2; }
+  .ua-hm-legend {
+    display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+    margin-top: 10px; font-size: 10.5px; color: var(--text-3);
+  }
+  .ua-hm-sw { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+
+  /* Bottom Tabbed Panel */
+  .ua-tabs {
+    display: flex; align-items: center; gap: 6px;
+  }
+  .ua-tab {
+    position: relative; border: 0; background: transparent; color: var(--text-2);
+    font-size: 12.5px; font-weight: 500; padding: 6px 12px; border-radius: 999px; user-select: none;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+    transition: color 0.16s, background 0.16s;
+  }
+  .ua-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.045); }
+  .ua-tab.active {
+    color: var(--text); font-weight: 600; background: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .ua-tab-cnt {
+    font-family: var(--mono); font-size: 10.5px; padding: 1px 6px; border-radius: 99px;
+    background: rgba(255, 255, 255, 0.07); color: var(--text-2);
+  }
+  .ua-src-pill {
+    font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 6px;
+    background: rgba(56, 189, 248, 0.12); color: #7DD3FC;
+    border: 1px solid rgba(56, 189, 248, 0.22);
+  }
+  .ua-src-pill.src-proxy {
+    background: rgba(232, 106, 51, 0.14); color: #FDBA74;
+    border-color: rgba(232, 106, 51, 0.28);
+  }
+  .ua-src-pill.src-claude {
+    background: rgba(168, 85, 247, 0.14); color: #D8B4FE;
+    border-color: rgba(168, 85, 247, 0.28);
+  }
+
+  @media (max-width: 960px) {
+    .ua-kpi-ribbon { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .ua-cal-grid { grid-template-columns: 1fr; }
+  }
+
+  /* Auto-Update Pill & Modal */
+  .update-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    background: rgba(255,255,255,0.045); border: 1px solid var(--border);
+    color: var(--text-2); cursor: pointer; transition: all .18s var(--ease);
+    font-family: var(--mono);
+  }
+  .update-pill:hover { background: rgba(255,255,255,0.09); color: var(--text-1); border-color: var(--border-hi); }
+  .update-pill.has-update {
+    background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45);
+    color: #fbbf24; box-shadow: 0 0 18px rgba(245, 158, 11, 0.18);
+  }
+  .update-pill .u-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+  .update-pill.has-update .u-dot { background: #fbbf24; box-shadow: 0 0 8px #fbbf24; }
+  .update-notes {
+    background: rgba(0,0,0,0.32); border: 1px solid var(--border); border-radius: 14px;
+    padding: 12px 14px; font-size: 12px; line-height: 1.55; color: var(--text-2);
+    max-height: 190px; overflow-y: auto; white-space: pre-wrap; font-family: var(--mono);
+  }
+  .update-meta-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px;
+  }
+  .update-meta-card {
+    background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 14px;
+    padding: 10px 12px;
+  }
+  .update-meta-card .um-lbl { font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; }
+  .update-meta-card .um-val { font-size: 14px; font-weight: 700; margin-top: 3px; font-family: var(--mono); color: var(--text-1); }
+
+</style>
+</head>
+<body data-tab="providers">
+<div class="glow-stage" aria-hidden="true">
+  <div class="tab-glow glow-providers"></div>
+  <div class="tab-glow glow-traffic"></div>
+  <div class="tab-glow glow-tokens"></div>
+  <div class="tab-glow glow-wiring"></div>
+</div>
+<div class="shell">
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">EX</div>
+      <span class="brand-name">Exo Switch</span>
+      <span class="brand-addr">127.0.0.1:8791</span>
+    </div>
+
+    <nav class="nav-tabs" id="navTabs">
+      <div class="seg-indicator" id="navIndicator"></div>
+      <button class="nav-tab active" data-view="providers" onclick="switchView('providers')">
+        Providers <span class="count-pill" id="navProvCount">0</span>
+      </button>
+      <button class="nav-tab" data-view="traffic" onclick="switchView('traffic')">
+        Traffic <span class="count-pill" id="navReqCount">0</span>
+      </button>
+      <button class="nav-tab" data-view="tokens" onclick="switchView('tokens')">
+        Tokens <span class="count-pill" id="navTokCount">0</span>
+      </button>
+      <button class="nav-tab" data-view="wiring" onclick="switchView('wiring')">
+        Wiring & Engine
+      </button>
+    </nav>
+
+    <div class="top-right">
+      <button class="update-pill" id="btnUpdatePill" onclick="openUpdateModal()" title="Check for GitHub Release updates">
+        <span class="u-dot"></span><span id="lblVersionPill">v1.2.0</span>
+      </button>
+      <button class="btn btn-ghost icon-btn" onclick="openGuide(0)" title="Open Quick Guide">?</button>
+      <button class="status-btn" onclick="toggleProxy()" title="Click to pause or resume local proxy">
+        <span class="dot-live" id="gwDot"></span>
+        <span id="gwText">Proxy On</span>
+      </button>
+      <button class="btn btn-primary btn-sm" onclick="openDrawer()">+ Add Provider</button>
+    </div>
+  </header>
+
+  <!-- Views -->
+  <main class="views">
+    <!-- VIEW 1: PROVIDERS -->
+    <section id="view-providers" class="view active">
+      <div class="workspace">
+        <aside class="sidebar">
+          <div class="side-head">
+            <div class="search-box">
+              <input id="txtSearch" type="text" placeholder="Search providers or models..." oninput="renderProviderList()" />
+              <span class="kbd">/</span>
+            </div>
+            <div class="seg-group" id="filterGroup">
+              <div class="seg-indicator" id="filterIndicator"></div>
+              <button class="seg-btn active" id="flt-all" onclick="setFilter('all')">All</button>
+              <button class="seg-btn" id="flt-online" onclick="setFilter('online')">Live</button>
+              <button class="seg-btn" id="flt-issues" onclick="setFilter('issues')">Issues</button>
+            </div>
+            <div class="side-actions">
+              <button class="btn btn-sm" onclick="scanAll()">Scan Catalogs</button>
+              <button class="btn btn-sm" id="btnTestAll" onclick="toggleTestAll()">Test All Live</button>
+            </div>
+          </div>
+          <div class="provider-list scroll" id="providerList"></div>
+        </aside>
+
+        <section class="inspector">
+          <div class="det-header">
+            <div class="scan-line" id="heroScanBar"></div>
+            <div>
+              <div class="det-title-row">
+                <h1 class="det-name" id="detName">Select a Provider</h1>
+                <span class="tag t-codex" id="detCodexBadge" style="display:none">Codex Active</span>
+                <span class="tag t-muted" id="detDefBadge" style="display:none">Default /v1</span>
+                <span class="tag t-muted" id="detProtoBadge" style="display:none">Auto</span>
+              </div>
+              <div class="det-meta">
+                <button class="meta-btn" id="detUrl" onclick="copyText(this.textContent)" title="Copy upstream URL">-</button>
+                <button class="meta-btn" id="detRoute" onclick="copyText('http://127.0.0.1:8791' + this.textContent)" title="Copy local proxy route">-</button>
+                <span class="meta-btn" id="detEnv" style="cursor:default">-</span>
+              </div>
+            </div>
+            <div class="det-right">
+              <span class="tag t-muted" id="detStatus">Ready</span>
+              <span class="latency-lbl" id="detLatency">Not scanned</span>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="tool-left">
+              <button class="btn btn-accent" id="btnActivate" onclick="activateSelected()">Activate</button>
+              <button class="btn" id="btnTestProvider" onclick="testSelectedProvider()">Test All Models</button>
+              <button class="btn" id="btnTestModel" disabled onclick="testSelectedModel()">Test Selected</button>
+              <button class="btn" onclick="scanSelected()">Refresh</button>
+              <button class="btn" id="btnVerifyId" onclick="verifyIdentitySelected()" title="Probe model identity & check for silent swaps or Luna spoofing">Verify ID</button>
+              <button class="btn" id="btnBalance" onclick="checkBalanceSelected()" title="Check remaining provider credits or subscription balance">Balance</button>
+              <button class="btn" id="btnSpeedtest" onclick="speedtestSelected(false)" title="Benchmark primary & mirror URLs">Speedtest</button>
+              <button class="btn" onclick="editSelected()">Edit / Keys</button>
+              <button class="btn btn-ghost" onclick="setDefaultSelected()">Set Default</button>
+              <button class="btn btn-danger" onclick="deleteSelected()">Remove</button>
+            </div>
+            <div class="tool-right">
+              <div class="toggle-pill" onclick="toggleWireMode()" title="Route Codex through local Exo Proxy or directly to upstream">
+                <div class="switch on" id="swProxy"></div>
+                <span id="lblProxyMode">Via Proxy</span>
+              </div>
+              <div class="toggle-pill" onclick="toggleRestartMode()">
+                <div class="switch on" id="swRestart"></div>
+                <span>Restart Codex</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Seamless inline API key prompt when provider has 0 keys -->
+          <div class="key-banner" id="keyBanner">
+            <div class="key-banner-info">
+              <div class="key-banner-title">API key required for <span id="keyBannerName">this provider</span></div>
+              <div class="key-banner-sub">Paste your key below to enable catalog scanning, live model testing, and proxying.</div>
+            </div>
+            <div class="key-banner-form">
+              <input id="quickKeyInput" type="password" placeholder="Paste API key (sk-...)" onkeydown="if(event.key==='Enter')saveQuickKey()" />
+              <button class="btn btn-primary btn-sm" onclick="saveQuickKey()">Save & Scan</button>
+            </div>
+          </div>
+
+          <div class="tool-strip" id="toolResultBox"></div>
+
+          <div class="diag" id="diagBox">
+            <span class="diag-title" id="diagTitle">Status</span>
+            <span class="diag-body" id="diagBody">Not scanned yet. Click Refresh or Scan Catalogs.</span>
+          </div>
+
+          <div class="models-box">
+            <div class="models-bar">
+              <div class="models-title">
+                Models <span class="models-count" id="modelsCount">(0 listed)</span>
+              </div>
+              <div class="models-tools">
+                <button class="btn btn-sm" id="mflt-all" onclick="setModelFilter('all')">All</button>
+                <button class="btn btn-sm" id="mflt-ok" onclick="setModelFilter('ok')">Live OK</button>
+                <button class="btn btn-sm" id="mflt-fail" onclick="setModelFilter('fail')">Failed</button>
+                <input id="txtModelFilter" type="text" placeholder="Filter models..." oninput="renderModels()" />
+              </div>
+            </div>
+            <div class="models-grid scroll" id="modelsGrid"></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- VIEW 2: LIVE TRAFFIC -->
+    <section id="view-traffic" class="view">
+      <div class="traffic-page">
+        <div class="kpi-row kpi-row-6">
+          <div class="kpi"><div class="kpi-lbl">Requests</div><div class="kpi-val" id="kpiReqs">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Actual Calls</div><div class="kpi-val" id="kpiCalls">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">In Progress</div><div class="kpi-val" id="kpiInProg" style="color:#60A5FA">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Tokens (In / Out)</div><div class="kpi-val" id="kpiTokens" style="font-size:17px;margin-top:7px">0 / 0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Anti-Luna Blocks</div><div class="kpi-val" id="kpiLuna" style="color:#FACC15">0</div></div>
+          <div class="kpi"><div class="kpi-lbl">Secrets Masked</div><div class="kpi-val" id="kpiSecrets" style="color:#C084FC">0</div></div>
+        </div>
+
+        <div class="panel panel-usage">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h3>Model Usage</h3>
+              <span class="panel-sub">Selected counts requests · Actual calls track real upstream model (retries & swaps reconciled)</span>
+            </div>
+            <div class="panel-head-right">
+              <span class="tag t-codex" id="kpiSyncBadge">Synced: -</span>
+              <button class="btn btn-sm" onclick="resetUsageStats()" title="Clear persisted usage telemetry">Reset Stats</button>
+              <button class="btn btn-sm" onclick="openTraceModal()">Trace Log</button>
+            </div>
+          </div>
+          <div class="table-scroll scroll">
+            <table>
+              <thead>
+                <tr><th>Provider</th><th>Model ID</th><th>Selected</th><th>Actual</th><th>Failed</th><th>Tokens (In/Out)</th><th>Avg TTFT</th><th>Last Call</th></tr>
+              </thead>
+              <tbody id="usageBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel panel-stream">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h3>Recent Requests</h3>
+              <span class="panel-sub">Amber highlights silent upstream model swaps</span>
+            </div>
+            <div class="panel-head-right">
+              <label style="font-size:11px;color:var(--text-3)">Show</label>
+              <select class="limit-select" id="actLimit" onchange="setActivityLimit(this.value)">
+                <option value="30">Last 30</option>
+                <option value="50" selected>Last 50</option>
+                <option value="100">Last 100</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-scroll scroll" id="actScroll">
+            <table>
+              <thead>
+                <tr><th>Time</th><th>Provider</th><th>Selected</th><th>Actual Model</th><th>Calls</th><th>TTFT</th><th>Tokens</th><th>Status</th><th>Duration</th></tr>
+              </thead>
+              <tbody id="actBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: WIRING & ENGINE -->
+    <!-- VIEW 2.5: TOKEN ANALYTICS -->
+    <section id="view-tokens" class="view">
+      <div class="tokens-page scroll">
+        <div class="tokens-inner">
+          <!-- Top Seamless Control Bar -->
+          <div class="ua-toolbar">
+            <div class="ua-bar-left">
+              <div class="ua-dd" id="uaRangeDd">
+                <button class="ua-pill-btn" type="button" onclick="toggleUaPop('uaRangeDd', event)">
+                  <svg class="ua-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="12" height="11" rx="2.5"/><path d="M5 1.8v2.4M11 1.8v2.4M2 6.5h12"/></svg>
+                  <span id="uaRangeLabel">Today</span>
+                  <span class="ua-caret">&#9662;</span>
+                </button>
+                <div class="ua-pop">
+                  <div class="ua-presets" id="uaPresets">
+                    <button class="ua-preset-btn active" data-range="today" type="button" onclick="selectUaRange('today')">Today</button>
+                    <button class="ua-preset-btn" data-range="24h" type="button" onclick="selectUaRange('24h')">Last 24 hours</button>
+                    <button class="ua-preset-btn" data-range="7d" type="button" onclick="selectUaRange('7d')">Last 7 days</button>
+                    <button class="ua-preset-btn" data-range="14d" type="button" onclick="selectUaRange('14d')">Last 14 days</button>
+                    <button class="ua-preset-btn" data-range="30d" type="button" onclick="selectUaRange('30d')">Last 30 days</button>
+                    <button class="ua-preset-btn" data-range="all" type="button" onclick="selectUaRange('all')">All Time</button>
+                  </div>
+                  <div class="ua-cal-grid">
+                    <div class="ua-range-box">
+                      <div>
+                        <div class="ua-date-field focus" style="margin-bottom:8px">
+                          <div class="ua-date-lbl">Start Date</div>
+                          <input class="ua-date-input" type="date" id="uaStartDate" onchange="onUaDateInputChange()" />
+                        </div>
+                        <div class="ua-date-field">
+                          <div class="ua-date-lbl">End Date</div>
+                          <input class="ua-date-input" type="date" id="uaEndDate" onchange="onUaDateInputChange()" />
+                        </div>
+                      </div>
+                      <div style="display:flex;gap:8px;justify-content:flex-end">
+                        <button class="btn btn-ghost btn-sm" type="button" onclick="closeUaPops()">Cancel</button>
+                        <button class="btn btn-primary btn-sm" type="button" onclick="applyUaCustomRange()">Apply</button>
+                      </div>
+                    </div>
+                    <div class="ua-cal">
+                      <div class="ua-cal-head">
+                        <button class="ua-cal-nav" type="button" onclick="shiftUaCal(-1)">&#8249;</button>
+                        <span id="uaCalTitle">December 2026</span>
+                        <button class="ua-cal-nav" type="button" onclick="shiftUaCal(1)">&#8250;</button>
+                      </div>
+                      <div class="ua-cal-dow"><span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span></div>
+                      <div class="ua-cal-days" id="uaCalDays"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="ua-dd" id="uaFilterDd">
+                <button class="ua-pill-btn" id="uaFilterBtn" type="button" onclick="toggleUaPop('uaFilterDd', event)">
+                  <svg class="ua-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M4.5 8h7M6.5 12h3" stroke-linecap="round"/></svg>
+                  <span id="uaFilterLabel">Provider / Model</span>
+                  <span class="ua-caret">&#9662;</span>
+                </button>
+                <div class="ua-pop ua-filter-pop">
+                  <div>
+                    <div class="ua-filter-lbl">Provider</div>
+                    <select class="ua-filter-select" id="uaProvFilter" onchange="applyUaFilters()">
+                      <option value="">All Providers</option>
+                    </select>
+                  </div>
+                  <div>
+                    <div class="ua-filter-lbl">Model</div>
+                    <select class="ua-filter-select" id="uaModelFilter" onchange="applyUaFilters()">
+                      <option value="">All Models</option>
+                    </select>
+                  </div>
+                  <div style="display:flex;justify-content:flex-end">
+                    <button class="btn btn-ghost btn-sm" type="button" onclick="clearUaFilters()">Clear Filter</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="ua-bar-right">
+              <button class="ua-pill-btn" id="uaSyncBtn" type="button" onclick="forceUaSync()" title="Rescan local Codex & Claude session logs + Exo Switch proxy logs">
+                <span class="ua-spin">&#8635;</span>
+                <span id="uaSyncLabel">Synced just now</span>
+              </button>
+              <button class="btn btn-sm" type="button" onclick="resetUsageStats()" title="Clear live Exo Switch proxy counters">Reset Proxy</button>
+            </div>
+          </div>
+
+          <!-- Unified 4-Metric Ribbon + Adaptive Chart / Heatmap Card -->
+          <div class="ua-card">
+            <div class="ua-kpi-ribbon">
+              <button class="ua-kpi-tab" data-metric="cost" type="button" onclick="setUaMetric('cost')">
+                <div class="ua-kpi-name">Est. Cost</div>
+                <div class="ua-kpi-num" id="uaKpiCost">$0.00</div>
+                <div class="ua-kpi-sub" id="uaKpiCostSub">Based on model rates</div>
+              </button>
+              <button class="ua-kpi-tab" data-metric="requests" type="button" onclick="setUaMetric('requests')">
+                <div class="ua-kpi-name">Total Requests</div>
+                <div class="ua-kpi-num" id="uaKpiReqs">0</div>
+                <div class="ua-kpi-sub" id="uaKpiReqsSub">100% success</div>
+              </button>
+              <button class="ua-kpi-tab active" data-metric="tokens" type="button" onclick="setUaMetric('tokens')">
+                <div class="ua-kpi-name">Tokens Processed</div>
+                <div class="ua-kpi-num" id="uaKpiTok">0</div>
+                <div class="ua-kpi-sub" id="uaKpiTokSub">In 0 · Out 0</div>
+              </button>
+              <button class="ua-kpi-tab" data-metric="cache" type="button" onclick="setUaMetric('cache')">
+                <div class="ua-kpi-name">Cache Hit Rate</div>
+                <div class="ua-kpi-num" id="uaKpiCache">0%</div>
+                <div class="ua-kpi-sub" id="uaKpiCacheSub">0 cached tokens</div>
+              </button>
+            </div>
+
+            <div class="ua-stage">
+              <div class="ua-stage-head">
+                <span class="ua-stage-title" id="uaStageTitle">Tokens · hourly</span>
+                <span class="ua-stage-meta" id="uaStageMeta">Loading local session &amp; proxy logs...</span>
+              </div>
+              <div id="uaVizContainer"></div>
+            </div>
+          </div>
+
+          <!-- Clean Tabbed Bottom Panel -->
+          <div class="panel" style="min-height:260px">
+            <div class="panel-head">
+              <div class="ua-tabs">
+                <button class="ua-tab active" data-uatab="logs" type="button" onclick="setUaTab('logs')">
+                  Request Logs <span class="ua-tab-cnt" id="uaCntLogs">0</span>
+                </button>
+                <button class="ua-tab" data-uatab="providers" type="button" onclick="setUaTab('providers')">
+                  Providers <span class="ua-tab-cnt" id="uaCntProvs">0</span>
+                </button>
+                <button class="ua-tab" data-uatab="models" type="button" onclick="setUaTab('models')">
+                  Models <span class="ua-tab-cnt" id="uaCntModels">0</span>
+                </button>
+              </div>
+              <div class="panel-head-right">
+                <select class="limit-select" id="uaStatusFilter" onchange="applyUaFilters()">
+                  <option value="">All Statuses</option>
+                  <option value="ok">200 OK</option>
+                  <option value="failed">Failed</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-scroll scroll" style="max-height:360px">
+              <table id="uaTable">
+                <thead id="uaThead"></thead>
+                <tbody id="uaTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-wiring" class="view">
+      <div class="page-pad scroll">
+        <div class="grid-3">
+          <div class="wire-card">
+            <div>
+              <h4>Codex Desktop</h4>
+              <p>Atomically updates <code>~/.codex/config.toml</code> with TOML validation, automatic first-time backup, and auto-compaction tuning.</p>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-primary btn-sm" onclick="wireClient('codex', true)">Wire Via Proxy</button>
+              <button class="btn btn-sm" onclick="wireClient('codex', false)">Wire Direct</button>
+              <button class="btn btn-ghost btn-sm" id="btnRestoreCodex" style="display:none" onclick="restoreCodexBackup()" title="Restore original ~/.codex/config.toml">Restore Backup</button>
+            </div>
+          </div>
+          <div class="wire-card">
+            <div>
+              <h4>OpenCode</h4>
+              <p>Configures <code>~/.config/opencode/opencode.json</code> to route through Exo Switch's local OpenAI-compatible endpoint.</p>
+            </div>
+            <div><button class="btn btn-sm" onclick="wireClient('opencode')">Wire OpenCode</button></div>
+          </div>
+          <div class="wire-card">
+            <div>
+              <h4>CLI Environment</h4>
+              <p>Writes <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code>, and <code>EXO_PROXY_KEY</code> to Windows User Environment Variables.</p>
+            </div>
+            <div><button class="btn btn-sm" onclick="wireClient('cli')">Wire CLI Env</button></div>
+          </div>
+          <div class="wire-card">
+            <div>
+              <h4>Claude Code</h4>
+              <p>Configures <code>~/.claude/settings.json</code> to point <code>ANTHROPIC_BASE_URL</code> through Exo Switch's local proxy.</p>
+            </div>
+            <div><button class="btn btn-sm" onclick="wireClient('claude')">Wire Claude Code</button></div>
+          </div>
+          <div class="wire-card">
+            <div>
+              <h4>Gemini CLI</h4>
+              <p>Writes <code>~/.gemini/.env</code> with your active Exo Switch proxy route for Gemini CLI sessions.</p>
+            </div>
+            <div><button class="btn btn-sm" onclick="wireClient('gemini')">Wire Gemini CLI</button></div>
+          </div>
+          <div class="wire-card">
+            <div>
+              <h4>DeepSeek Harness</h4>
+              <p>Configures <code>~/.deepseek/config.json</code> with Exo Switch's local endpoint and protocol bridge.</p>
+            </div>
+            <div><button class="btn btn-sm" onclick="wireClient('deepseek')">Wire DeepSeek</button></div>
+          </div>
+        </div>
+
+        <!-- Strict Model-Aware Failover & Circuit Breaker -->
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h3>Strict Model-Aware Failover & Circuit Breaker</h3>
+              <span class="panel-sub">Automatically routes around outages without ever downgrading your model</span>
+            </div>
+            <div class="panel-head-right">
+              <span class="tag t-online" id="breakerStatusBadge">All Circuits Closed</span>
+              <button class="btn btn-sm" onclick="resetBreakers()">Reset Breakers</button>
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Auto-Failover Across Backup Providers</div>
+              <div class="sys-desc">When the primary provider fails with 5xx, 429, or network timeout, automatically try healthy backups in your Failover Queue.</div>
+            </div>
+            <div class="toggle-pill" onclick="toggleBoolSetting('auto_failover')">
+              <div class="switch on" id="swAutoFailover"></div>
+              <span id="lblAutoFailover">Enabled</span>
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Strict Model Lock (No Silent Downgrades)</div>
+              <div class="sys-desc">Only fails over to backup providers that carry the exact same requested model (e.g., if only 1 provider has gpt-6.3-astra, it will NEVER shift to a worse model).</div>
+            </div>
+            <div class="toggle-pill" onclick="toggleBoolSetting('strict_model_failover')">
+              <div class="switch on" id="swStrictModel"></div>
+              <span id="lblStrictModel">Strict</span>
+            </div>
+          </div>
+          <div class="sys-row" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div class="sys-info">
+                <div class="sys-title">Failover Priority Queue</div>
+                <div class="sys-desc">Order of backup providers checked when the active provider trips or goes down. Leave empty to auto-check all keyed providers carrying the same model.</div>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center">
+                <select class="limit-select" id="addQueueSelect" style="min-width:160px"></select>
+                <button class="btn btn-sm" onclick="addToFailoverQueue()">+ Add Backup</button>
+              </div>
+            </div>
+            <div class="queue-list" id="failoverQueueList"></div>
+          </div>
+          <div class="settings-grid" style="padding-top:8px">
+            <div class="field"><label>Circuit Breaker Failure Threshold (consecutive errors)</label><input id="setBreakerThreshold" type="number" min="1" max="20" /></div>
+            <div class="field"><label>Circuit Breaker Cooldown (seconds)</label><input id="setBreakerCooldown" type="number" min="10" max="600" /></div>
+          </div>
+        </div>
+
+        <!-- Proxy Engine Settings -->
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h3>Proxy Engine Settings</h3>
+            </div>
+            <div class="panel-head-right">
+              <span class="tag t-online">Anti-Luna Shield: Active</span>
+              <span class="tag t-muted">Protocol Bridge: Auto</span>
+              <button class="btn btn-sm" onclick="openTraceModal()">View Trace Log</button>
+            </div>
+          </div>
+          <div class="settings-grid">
+            <div class="field"><label>Key Cooldown (seconds)</label><input id="setCooldown" type="number" min="5" max="600" /></div>
+            <div class="field"><label>Max Retries</label><input id="setRetries" type="number" min="1" max="50" /></div>
+            <div class="field"><label>Turn-Limit Shaping Threshold (turns)</label><input id="setTurnMax" type="number" min="10" max="500" /></div>
+            <div class="field"><label>Turns to Keep Recent</label><input id="setTurnKeep" type="number" min="4" max="200" /></div>
+          </div>
+          <div style="padding:0 15px 15px;display:flex;justify-content:flex-end">
+            <button class="btn btn-primary" onclick="saveSettings()">Save All Engine Settings</button>
+          </div>
+        </div>
+
+        <!-- Privacy, System & Backup -->
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h3>Privacy, System & Backup</h3>
+              <span class="panel-sub">Security guardrails, Windows startup, env diagnostics & shareable config</span>
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Outbound Secret & API Key Redaction</div>
+              <div class="sys-desc">Scans outgoing prompts and masks accidental <code>sk-</code>, <code>ghp_</code>, AWS keys, and JWTs before they reach third-party relays.</div>
+            </div>
+            <div class="toggle-pill" onclick="toggleBoolSetting('privacy_filter_enabled')">
+              <div class="switch" id="swPrivacy"></div>
+              <span id="lblPrivacy">Off</span>
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Start with Windows (Minimized to System Tray)</div>
+              <div class="sys-desc">Automatically launches Exo Switch silently in the background when you sign in to Windows.</div>
+            </div>
+            <div class="toggle-pill" onclick="toggleAutoStart()">
+              <div class="switch" id="swAutoStart"></div>
+              <span id="lblAutoStart">Off</span>
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Auto-Updates (GitHub Releases)</div>
+              <div class="sys-desc">Checks your GitHub repository for new releases, verifies <code>SHA256SUMS.txt</code>, and updates <code>exo-switch.exe</code> in place.</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <input id="setUpdateRepo" type="text" placeholder="owner/exo-switch" style="width:195px;padding:7px 11px;border-radius:12px;background:rgba(255,255,255,0.04);border:1px solid var(--border);color:var(--text-1);font-size:12px;font-family:var(--mono)" />
+              <button class="btn btn-sm" onclick="saveUpdateRepo()">Save</button>
+              <button class="btn btn-sm btn-primary" onclick="openUpdateModal(true)">Check Updates</button>
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Environment Conflict Scanner</div>
+              <div class="sys-desc" id="envConflictSummary">Checks Windows User env vars for stale <code>OPENAI_BASE_URL</code> or <code>ANTHROPIC_BASE_URL</code> overrides hijacking your tools.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" onclick="scanEnvConflicts()">Scan Conflicts</button>
+              <button class="btn btn-danger btn-sm" id="btnClearConflicts" style="display:none" onclick="clearEnvConflicts()">Clear Conflicts</button>
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Config Export, Import & Presets</div>
+              <div class="sys-desc">Safe Export strips all API keys by default so you can share your provider setup with friends risk-free.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" onclick="exportConfig(false)">Safe Export (No Keys)</button>
+              <button class="btn btn-sm" onclick="exportConfig(true)">Backup (With Keys)</button>
+              <button class="btn btn-sm" onclick="document.getElementById('importFileInput').click()">Import JSON</button>
+              <button class="btn btn-ghost btn-sm" onclick="restorePresets()">Restore Default Presets</button>
+              <input type="file" id="importFileInput" accept=".json" style="display:none" onchange="importConfigFile(this)" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <span id="footerStatus">Connected · Stays in system tray on close</span>
+    <span id="footerPath">~/.codex/config.toml</span>
+  </footer>
+</div>
+
+<!-- Slide-over Provider Drawer -->
+<div class="overlay overlay-right" id="drawerBg" onclick="if(event.target===this)closeDrawer()">
+  <div class="drawer">
+    <div class="modal-head">
+      <h3 id="drawerTitle">Add Provider</h3>
+      <button class="btn btn-sm btn-ghost" onclick="closeDrawer()">Esc</button>
+    </div>
+    <div class="modal-body scroll">
+      <input type="hidden" id="fId" />
+      <div class="field"><label>Provider Name</label><input id="fName" placeholder="e.g. 12ZX, ExosAI, Custom Relay" /></div>
+      <div class="field"><label>Subtitle / Note</label><input id="fSub" placeholder="e.g. api.example.com - Relay" /></div>
+      <div class="field"><label>API Base URL (auto-appends /v1)</label><input id="fUrl" placeholder="https://api.example.com/v1" /></div>
+      <div class="field"><label>Environment Variable Key Name</label><input id="fEnv" placeholder="MY_PROVIDER_API_KEY" /></div>
+      <div class="field">
+        <label>Accent Color</label>
+        <div class="swatches" id="swatchRow"></div>
+      </div>
+      <div class="field"><label>API Keys (one per line for automatic cooldown rotation)</label><textarea id="fKeys" rows="4" placeholder="sk-..."></textarea></div>
+      <div class="field"><label>Default Model (optional)</label><input id="fDefModel" placeholder="Leave blank to keep current Codex model" /></div>
+      <div class="field"><label>Fallback Model (Luna models stripped automatically)</label><input id="fFallback" placeholder="Optional fallback on 400/404" /></div>
+      <div class="field">
+        <label>Upstream Protocol Mode</label>
+        <select id="fProtocol">
+          <option value="auto">Auto (Responses + Automatic Chat-Completions Bridge)</option>
+          <option value="responses">OpenAI /v1/responses Only</option>
+          <option value="chat_completions">Force /v1/chat/completions Bridge</option>
+        </select>
+      </div>
+      <div class="field"><label>Mirror Base URLs (optional, one per line for Speedtest)</label><textarea id="fMirrors" rows="2" placeholder="https://mirror1.example.com/v1&#10;https://mirror2.example.com/v1"></textarea></div>
+      <div class="field"><label>Extra Headers (one per line as Header: Value)</label><textarea id="fHeaders" rows="3" placeholder="X-ExosAI-Client: codex"></textarea></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeDrawer()">Cancel</button>
+      <button class="btn btn-primary" onclick="saveProvider()">Save Provider</button>
+    </div>
+  </div>
+</div>
+
+<!-- Trace Log Popup Modal -->
+<div class="overlay overlay-center" id="traceBg" onclick="if(event.target===this)closeTraceModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>Engine Trace (turbo_trace.log)</h3>
+      <div style="display:flex;gap:6px">
+        <button class="btn btn-sm" onclick="refreshTrace()">Refresh</button>
+        <button class="btn btn-sm" onclick="copyText(document.getElementById('traceBox').textContent)">Copy</button>
+        <button class="btn btn-sm btn-ghost" onclick="closeTraceModal()">Close</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <pre class="trace-pre scroll" id="traceBox">Loading trace...</pre>
+    </div>
+  </div>
+</div>
+
+<!-- First-Launch Interactive Guide Modal -->
+<div class="overlay overlay-center" id="guideBg" onclick="if(event.target===this)finishGuide()">
+  <div class="guide-modal">
+    <div class="guide-hero">
+      <div class="guide-step-kicker" id="guideKicker">Step 1 of 4</div>
+      <div class="guide-title" id="guideTitle">Welcome to Exo Switch</div>
+      <div class="guide-sub" id="guideSub">Your local AI proxy, model guard, and multi-tool provider switcher.</div>
+    </div>
+    <div class="guide-body" id="guideBody"></div>
+    <div class="guide-foot">
+      <div class="guide-dots" id="guideDots"></div>
+      <div style="display:flex;gap:7px;align-items:center">
+        <button class="btn btn-ghost btn-sm" onclick="finishGuide()">Skip</button>
+        <button class="btn btn-sm" id="guidePrev" onclick="stepGuide(-1)">Back</button>
+        <button class="btn btn-primary btn-sm" id="guideNext" onclick="stepGuide(1)">Next</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- Auto-Update Modal -->
+<div class="overlay overlay-center" id="updateModal" onclick="if(event.target===this)closeUpdateModal()">
+  <div class="modal" style="max-width:560px;height:auto;max-height:86vh">
+    <div class="modal-head">
+      <div>
+        <h3 style="margin:0;font-size:16px">Exo Switch Updates</h3>
+        <div style="font-size:12px;color:var(--text-3);margin-top:2px" id="updSub">GitHub Releases · SHA-256 verified self-updater</div>
+      </div>
+      <button class="btn btn-ghost icon-btn" onclick="closeUpdateModal()">✕</button>
+    </div>
+    <div style="padding:16px 18px">
+      <div class="update-meta-grid">
+        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.2.0</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">—</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Verification</div><div class="um-val" id="updVerify" style="color:var(--green)">SHA-256</div></div>
+      </div>
+      <div id="updStatusMsg" style="font-size:13px;color:var(--text-1);margin-bottom:12px;line-height:1.45">Click Check Now to query GitHub Releases.</div>
+      <div id="updNotesWrap" style="display:none;margin-bottom:14px">
+        <div style="font-size:11px;color:var(--text-3);margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em">Release Notes</div>
+        <div class="update-notes" id="updNotes"></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <a id="updReleaseLink" href="#" target="_blank" rel="noopener" style="display:none;font-size:12px;color:var(--accent);text-decoration:none">View on GitHub ↗</a>
+        <div style="display:flex;gap:8px;margin-left:auto">
+          <button class="btn btn-sm" id="btnCheckUpd" onclick="checkForUpdates(true)">Check Now</button>
+          <button class="btn btn-sm btn-primary" id="btnApplyUpd" style="display:none" onclick="applyAppUpdate()">Download, Verify &amp; Restart</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ACCENTS = ['#E86A33','#22C55E','#38BDF8','#60A5FA','#818CF8','#A855F7','#F43F5E','#EAB308','#14B8A6'];
+let S = {
+  enabled: true, onboarding_seen: true, auto_start: false, has_codex_backup: false,
+  default_provider: '', codex_active_provider: '',
+  wire_via_proxy: true, restart_codex_on_switch: true,
+  settings: {
+    cooldown_seconds: 60, turn_limit_max: 80, turn_limit_keep_recent: 30, max_retries: 10,
+    auto_failover: true, strict_model_failover: true, failover_queue: [],
+    circuit_failure_threshold: 3, circuit_cooldown_seconds: 90, privacy_filter_enabled: false, update_repo: ''
+  },
+  breakers: [], providers: [], model_usage: [], activity: [], trace: [],
+  total_requests: 0, total_actual_calls: 0, in_progress: 0, failed_requests: 0,
+  luna_blocks: 0, secrets_redacted: 0, total_input_tokens: 0, total_output_tokens: 0, batch_running: false
+};
+let guideStep = 0;
+let guideShownOnBoot = false;
+let lastEnvConflicts = [];
+let selectedPid = '';
+let selectedModel = '';
+let filterTab = 'all';
+let modelFilter = 'all';
+let activityLimit = 50;
+let drawerAccent = '#E86A33';
+let toastTimer = null;
+let sseHadError = false;
+let renderedModelsSig = '';
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 3000);
+}
+function copyText(txt) {
+  if (!txt || txt === '-') return;
+  navigator.clipboard?.writeText(txt).then(() => toast('Copied to clipboard')).catch(() => {});
+}
+
+function positionIndicator(containerId, indicatorId, activeSelector) {
+  const wrap = document.getElementById(containerId);
+  const ind = document.getElementById(indicatorId);
+  if (!wrap || !ind) return;
+  const active = wrap.querySelector(activeSelector);
+  if (!active) { ind.style.opacity = '0'; return; }
+  ind.style.opacity = '1';
+  ind.style.width = active.offsetWidth + 'px';
+  ind.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
+}
+
+function getEffectiveBadge(p) {
+  if (!p.key_count) return { state: 'nokey', label: 'Add key', cls: 't-nokey', dot: 'st-nokey' };
+  const pr = p.probe || {};
+  if (pr.testing) return { state: 'testing', label: 'Testing', cls: 't-scan', dot: 'st-scan' };
+  const results = Object.values(pr.model_results || {});
+  if (results.length > 0) {
+    let ok = 0, swap = 0, rl = 0;
+    const tot = (pr.models && pr.models.length) ? pr.models.length : results.length;
+    for (const r of results) {
+      if (r.state === 'ok') ok++;
+      else if (r.state === 'mismatch') swap++;
+      else if (r.state === 'ratelimit') rl++;
+    }
+    const live = ok + swap;
+    if (live > 0) {
+      const warn = swap > 0 && ok === 0;
+      return { state: warn ? 'degraded' : 'online', label: `${live}/${tot} live`, cls: warn ? 't-warn' : 't-online', dot: warn ? 'st-warn' : 'st-online' };
+    }
+    if (rl > 0) return { state: 'ratelimit', label: '429 limit', cls: 't-warn', dot: 'st-warn' };
+    return { state: 'offline', label: `0/${tot} live`, cls: 't-err', dot: 'st-err' };
+  }
+  const st = pr.state || 'idle';
+  const clsMap = { online: 't-online', degraded: 't-warn', ratelimit: 't-warn', scanning: 't-scan', testing: 't-scan', nokey: 't-nokey', auth: 't-err', offline: 't-err', idle: 't-muted' };
+  const dotMap = { online: 'st-online', degraded: 'st-warn', ratelimit: 'st-warn', scanning: 'st-scan', testing: 'st-scan', nokey: 'st-nokey', auth: 'st-err', offline: 'st-err', idle: '' };
+  const lbl = pr.status_label ? pr.status_label.toLowerCase().replace(/^./, c => c.toUpperCase()) : 'Ready';
+  return { state: st, label: lbl, cls: clsMap[st] || 't-muted', dot: dotMap[st] || '' };
+}
+
+function computeProviderFooter(p) {
+  if (!p.key_count) return 'API key needed';
+  const pr = p.probe || {};
+  const mCount = (pr.models || []).length;
+  if (Object.keys(pr.model_results || {}).length > 0) {
+    const ok = Object.values(pr.model_results).filter(r => r.state === 'ok').length;
+    return `${ok}/${mCount || Object.keys(pr.model_results).length} live OK`;
+  }
+  if (mCount > 0) return `${mCount} models${pr.latency_ms ? ' · ' + pr.latency_ms + 'ms' : ''}`;
+  if (pr.state === 'scanning') return 'Scanning catalog...';
+  if (pr.state && pr.state !== 'idle') return (pr.detail || '').slice(0, 44);
+  return `${p.key_count} key${p.key_count === 1 ? '' : 's'} · ready`;
+}
+
+function switchView(name) {
+  document.body.dataset.tab = name;
+  document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.view === name));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
+  if (name === 'tokens') fetchUsageAnalytics(false);
+  requestAnimationFrame(() => positionIndicator('navTabs', 'navIndicator', '.nav-tab.active'));
+}
+
+function setFilter(f) {
+  filterTab = f;
+  ['all','online','issues'].forEach(k => document.getElementById('flt-' + k).classList.toggle('active', k === f));
+  requestAnimationFrame(() => positionIndicator('filterGroup', 'filterIndicator', '.seg-btn.active'));
+  renderProviderList();
+}
+
+function setModelFilter(f) {
+  modelFilter = f;
+  ['all','ok','fail'].forEach(k => {
+    const el = document.getElementById('mflt-' + k);
+    el.style.borderColor = (k === f) ? 'var(--line-strong)' : '';
+    el.style.color = (k === f) ? 'var(--text)' : '';
+  });
+  renderModels();
+}
+
+function setActivityLimit(v) {
+  activityLimit = Math.max(10, Math.min(100, Number(v) || 50));
+  renderTraffic();
+}
+
+function updateFilterCounts() {
+  let onlineC = 0, issuesC = 0;
+  for (const p of S.providers) {
+    const b = getEffectiveBadge(p);
+    if (b.state === 'online' || b.state === 'degraded') onlineC++;
+    else if (!['scanning','testing','idle'].includes(b.state)) issuesC++;
+  }
+  document.getElementById('flt-all').textContent = `All (${S.providers.length})`;
+  document.getElementById('flt-online').textContent = `Live (${onlineC})`;
+  document.getElementById('flt-issues').textContent = `Issues (${issuesC})`;
+}
+
+function renderAll() {
+  document.getElementById('gwDot').className = 'dot-live' + (S.enabled ? '' : ' paused');
+  document.getElementById('gwText').textContent = S.enabled ? 'Proxy On' : 'Paused';
+  document.getElementById('navProvCount').textContent = S.providers.length;
+  document.getElementById('navReqCount').textContent = S.total_requests;
+  document.getElementById('navTokCount').textContent = fmtTok((S.total_input_tokens || 0) + (S.total_output_tokens || 0));
+  document.getElementById('footerPath').textContent = S.codex_config_path || '~/.codex/config.toml';
+
+  const btnAll = document.getElementById('btnTestAll');
+  if (S.batch_running) {
+    btnAll.textContent = 'Stop Test'; btnAll.className = 'btn btn-danger btn-sm';
+  } else {
+    btnAll.textContent = 'Test All Live'; btnAll.className = 'btn btn-sm';
+  }
+
+  document.getElementById('swProxy').classList.toggle('on', !!S.wire_via_proxy);
+  document.getElementById('lblProxyMode').textContent = S.wire_via_proxy ? 'Via Proxy' : 'Direct';
+  document.getElementById('swRestart').classList.toggle('on', !!S.restart_codex_on_switch);
+
+  if (!selectedPid || !S.providers.some(p => p.id === selectedPid)) {
+    selectedPid = S.codex_active_provider || S.default_provider || (S.providers[0]?.id || '');
+  }
+
+  renderProviderList();
+  renderInspector();
+  renderTraffic();
+  renderTokens();
+  renderSettings();
+  requestAnimationFrame(() => {
+    positionIndicator('navTabs', 'navIndicator', '.nav-tab.active');
+    positionIndicator('filterGroup', 'filterIndicator', '.seg-btn.active');
+  });
+}
+
+function renderProviderList() {
+  const q = (document.getElementById('txtSearch').value || '').trim().toLowerCase();
+  updateFilterCounts();
+
+  const list = document.getElementById('providerList');
+  list.innerHTML = S.providers.filter(p => {
+    const b = getEffectiveBadge(p);
+    if (filterTab === 'online' && !['online','degraded'].includes(b.state)) return false;
+    if (filterTab === 'issues' && ['online','degraded','scanning','testing','idle'].includes(b.state)) return false;
+    if (q) {
+      const hit = p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || (p.sub||'').toLowerCase().includes(q)
+        || ((p.probe?.models)||[]).some(m => m.toLowerCase().includes(q));
+      if (!hit) return false;
+    }
+    return true;
+  }).map(p => {
+    const b = getEffectiveBadge(p);
+    const foot = computeProviderFooter(p);
+    return `
+      <div class="prow ${p.id === selectedPid ? 'selected' : ''}" data-pid="${esc(p.id)}">
+        <div class="prow-top">
+          <div class="prow-left">
+            <span class="pdot ${b.dot}"></span>
+            <span class="prow-name">${esc(p.name)}</span>
+            ${p.is_codex_active ? '<span class="tag t-codex">Codex</span>' : ''}
+          </div>
+          <div class="prow-right">
+            <span class="tag ${b.cls}">${esc(b.label)}</span>
+            <button class="prow-del" data-del-pid="${esc(p.id)}" data-del-name="${esc(p.name)}" title="Remove ${esc(p.name)}">&times;</button>
+          </div>
+        </div>
+        <div class="prow-sub">
+          <span class="prow-foot">${esc(foot)}</span>
+        </div>
+      </div>`;
+  }).join('') || `<div style="padding:18px 10px;text-align:center;color:var(--text-3);font-size:12px">No providers match.<br><button class="btn btn-sm" style="margin-top:8px" onclick="restorePresets()">Restore Default Presets</button></div>`;
+}
+
+function patchProviderRow(pid) {
+  updateFilterCounts();
+  const q = (document.getElementById('txtSearch').value || '').trim();
+  if (filterTab !== 'all' || q) { renderProviderList(); return; }
+  const p = S.providers.find(x => x.id === pid);
+  if (!p) return;
+  const list = document.getElementById('providerList');
+  const row = Array.from(list.children).find(el => el.dataset && el.dataset.pid === pid);
+  if (!row) { renderProviderList(); return; }
+  const b = getEffectiveBadge(p);
+  const dot = row.querySelector('.pdot');
+  if (dot) dot.className = 'pdot ' + b.dot;
+  const tag = row.querySelector('.prow-right > .tag');
+  if (tag) { tag.className = 'tag ' + b.cls; tag.textContent = b.label; }
+  const foot = row.querySelector('.prow-foot');
+  if (foot) foot.textContent = computeProviderFooter(p);
+}
+
+function patchModelsInPlace(p) {
+  const pr = p.probe || {};
+  const models = pr.models || [];
+  const resMap = pr.model_results || {};
+  const q = (document.getElementById('txtModelFilter').value || '').trim();
+  const sig = `${p.id}|${models.length}|${models[0] || ''}|${models[models.length - 1] || ''}`;
+  if (modelFilter !== 'all' || q || sig !== renderedModelsSig) { renderModels(); return; }
+  const okCount = Object.values(resMap).filter(r => r.state === 'ok').length;
+  document.getElementById('modelsCount').textContent = Object.keys(resMap).length > 0
+    ? `(${okCount} live OK / ${models.length} total)` : `(${models.length} listed)`;
+  const grid = document.getElementById('modelsGrid');
+  for (const chip of grid.children) {
+    const m = chip.dataset?.model;
+    if (!m) continue;
+    const mr = resMap[m];
+    const isSel = m === selectedModel;
+    let stCls = '', tag = '';
+    if (mr) {
+      if (mr.state === 'ok') { stCls = 'st-ok'; tag = `${mr.ms}ms`; }
+      else if (mr.state === 'mismatch') { stCls = 'st-warn'; tag = 'SWAP'; }
+      else if (mr.state === 'ratelimit') { stCls = 'st-warn'; tag = '429'; }
+      else if (mr.state === 'testing') { stCls = 'st-test'; tag = '...'; }
+      else { stCls = 'st-err'; tag = mr.tag || 'FAIL'; }
+    }
+    const nextCls = `mchip ${stCls} ${isSel ? 'selected' : ''}`.trim();
+    if (chip.className !== nextCls) chip.className = nextCls;
+    let tagEl = chip.querySelector('.mtag');
+    if (tag) {
+      if (!tagEl) { tagEl = document.createElement('span'); tagEl.className = 'mtag'; chip.appendChild(tagEl); }
+      if (tagEl.textContent !== tag) tagEl.textContent = tag;
+    } else if (tagEl) tagEl.remove();
+  }
+}
+
+document.getElementById('providerList').addEventListener('click', (e) => {
+  const delBtn = e.target.closest('.prow-del');
+  if (delBtn) {
+    e.stopPropagation();
+    deleteProviderById(delBtn.dataset.delPid || '', delBtn.dataset.delName || '');
+    return;
+  }
+  const row = e.target.closest('.prow');
+  if (!row) return;
+  const nextPid = row.dataset.pid || '';
+  if (nextPid === selectedPid) return;
+  selectedPid = nextPid;
+  selectedModel = '';
+  hideToolResult();
+  for (const el of document.getElementById('providerList').children) {
+    el.classList.toggle('selected', el.dataset?.pid === selectedPid);
+  }
+  renderInspector();
+});
+
+document.getElementById('modelsGrid').addEventListener('click', (e) => {
+  const chip = e.target.closest('.mchip');
+  if (!chip) return;
+  selectedModel = chip.dataset.model || '';
+  for (const el of document.getElementById('modelsGrid').children) {
+    el.classList.toggle('selected', el.dataset?.model === selectedModel);
+  }
+  document.getElementById('btnTestModel').disabled = !selectedModel;
+  renderInspector(true);
+});
+
+function renderInspector(inPlaceModels = false) {
+  const p = S.providers.find(x => x.id === selectedPid);
+  if (!p) return;
+  const pr = p.probe || {};
+  const b = getEffectiveBadge(p);
+  const busy = pr.state === 'scanning' || pr.testing;
+  document.getElementById('heroScanBar').classList.toggle('active', busy);
+
+  document.getElementById('detName').textContent = p.name;
+  document.getElementById('detCodexBadge').style.display = p.is_codex_active ? 'inline-flex' : 'none';
+  document.getElementById('detDefBadge').style.display = p.is_default ? 'inline-flex' : 'none';
+  const pb = document.getElementById('detProtoBadge');
+  if (p.protocol && p.protocol !== 'auto') {
+    pb.style.display = 'inline-flex';
+    pb.textContent = p.protocol === 'chat_completions' ? 'Chat Bridge' : 'Responses';
+  } else {
+    pb.style.display = 'none';
+  }
+  document.getElementById('btnBalance').disabled = !p.key_count;
+  document.getElementById('btnVerifyId').disabled = !p.key_count;
+  document.getElementById('detUrl').textContent = p.base_url;
+  document.getElementById('detRoute').textContent = p.route;
+  document.getElementById('detEnv').textContent = `${p.env_key || 'ENV'} · ${p.key_count} key${p.key_count===1?'':'s'}`;
+
+  const stEl = document.getElementById('detStatus');
+  stEl.textContent = b.label; stEl.className = 'tag ' + b.cls;
+  document.getElementById('detLatency').textContent = pr.latency_ms > 0
+    ? `${pr.latency_ms} ms · ${pr.checked_at || ''}`
+    : (pr.checked_at ? `Checked ${pr.checked_at}` : 'Not scanned');
+
+  document.getElementById('btnActivate').textContent = p.is_codex_active ? `Re-apply ${p.name}` : `Activate ${p.name}`;
+
+  const btnTP = document.getElementById('btnTestProvider');
+  if (pr.testing) {
+    btnTP.textContent = 'Stop Testing'; btnTP.className = 'btn btn-danger';
+  } else {
+    btnTP.textContent = 'Test All Models'; btnTP.className = 'btn';
+  }
+  btnTP.disabled = !p.key_count;
+
+  // Seamless inline key prompt when key_count == 0
+  const kb = document.getElementById('keyBanner');
+  kb.classList.toggle('show', p.key_count === 0);
+  if (p.key_count === 0) {
+    document.getElementById('keyBannerName').textContent = p.name;
+  }
+
+  const diag = document.getElementById('diagBox');
+  const dTitle = document.getElementById('diagTitle');
+  const dBody = document.getElementById('diagBody');
+  const selRes = selectedModel && pr.model_results ? pr.model_results[selectedModel] : null;
+  if (selRes) {
+    dTitle.textContent = `${selRes.model} [${selRes.tag}]`;
+    dBody.textContent = selRes.detail;
+    diag.style.borderLeftColor = selRes.state === 'ok' ? 'var(--green)' : (selRes.state === 'mismatch' || selRes.state === 'ratelimit' ? 'var(--amber)' : 'var(--red)');
+  } else if (pr.model_results && Object.keys(pr.model_results).length > 0) {
+    const vals = Object.values(pr.model_results);
+    const ok = vals.filter(r => r.state === 'ok').length;
+    const sw = vals.filter(r => r.state === 'mismatch').length;
+    const rl = vals.filter(r => r.state === 'ratelimit').length;
+    const fl = vals.filter(r => !['ok','mismatch','ratelimit','testing'].includes(r.state)).length;
+    dTitle.textContent = `Live Test${pr.checked_at ? ' · ' + pr.checked_at : ''}`;
+    dBody.textContent = `${ok} live OK, ${sw} swapped, ${rl} rate-limited, ${fl} failed.${pr.test_aborted ? ' — ' + pr.test_aborted : ''}`;
+    diag.style.borderLeftColor = ok > 0 ? 'var(--green)' : (sw > 0 || rl > 0 ? 'var(--amber)' : 'var(--red)');
+  } else if (p.key_count === 0) {
+    dTitle.textContent = 'Setup';
+    dBody.textContent = `Add an API key above or via Edit / Keys to scan models on ${p.name}.`;
+    diag.style.borderLeftColor = 'var(--brand)';
+  } else {
+    dTitle.textContent = `Catalog${pr.checked_at ? ' · ' + pr.checked_at : ''}`;
+    dBody.textContent = pr.detail || 'Not scanned yet.';
+    diag.style.borderLeftColor = 'var(--text-3)';
+  }
+
+  if (inPlaceModels) patchModelsInPlace(p); else renderModels();
+}
+
+function renderModels() {
+  const p = S.providers.find(x => x.id === selectedPid);
+  const grid = document.getElementById('modelsGrid');
+  if (!p) { grid.innerHTML = ''; return; }
+  const pr = p.probe || {};
+  const models = pr.models || [];
+  const resMap = pr.model_results || {};
+  const q = (document.getElementById('txtModelFilter').value || '').trim().toLowerCase();
+
+  const okCount = Object.values(resMap).filter(r => r.state === 'ok').length;
+  document.getElementById('modelsCount').textContent = Object.keys(resMap).length > 0
+    ? `(${okCount} live OK / ${models.length} total)`
+    : `(${models.length} listed)`;
+
+  if (models.length === 0) {
+    renderedModelsSig = '';
+    const msg = !p.key_count
+      ? 'Add your API key above to fetch and test models for this provider.'
+      : (pr.state === 'scanning' ? 'Fetching /v1/models catalog...' : 'No models listed yet. Click Refresh or Scan Catalogs.');
+    grid.innerHTML = `<div style="color:var(--text-3);font-size:12px;padding:6px">${esc(msg)}</div>`;
+    document.getElementById('btnTestModel').disabled = true;
+    return;
+  }
+  renderedModelsSig = `${p.id}|${models.length}|${models[0] || ''}|${models[models.length - 1] || ''}`;
+
+  let hasSel = false;
+  grid.innerHTML = models.filter(m => {
+    if (q && !m.toLowerCase().includes(q)) return false;
+    const mr = resMap[m];
+    if (modelFilter === 'ok' && (!mr || mr.state !== 'ok')) return false;
+    if (modelFilter === 'fail' && (!mr || mr.state === 'ok' || mr.state === 'testing')) return false;
+    return true;
+  }).map(m => {
+    const mr = resMap[m];
+    const isSel = m === selectedModel;
+    if (isSel) hasSel = true;
+    let stCls = '', tag = '';
+    if (mr) {
+      if (mr.state === 'ok') { stCls = 'st-ok'; tag = `${mr.ms}ms`; }
+      else if (mr.state === 'mismatch') { stCls = 'st-warn'; tag = 'SWAP'; }
+      else if (mr.state === 'ratelimit') { stCls = 'st-warn'; tag = '429'; }
+      else if (mr.state === 'testing') { stCls = 'st-test'; tag = '...'; }
+      else { stCls = 'st-err'; tag = mr.tag || 'FAIL'; }
+    }
+    return `
+      <div class="mchip ${stCls} ${isSel ? 'selected' : ''}" data-model="${esc(m)}">
+        <span class="mdot"></span>
+        <span>${esc(m)}</span>
+        ${tag ? `<span class="mtag">${esc(tag)}</span>` : ''}
+      </div>`;
+  }).join('');
+  document.getElementById('btnTestModel').disabled = !hasSel || !p.key_count;
+}
+
+function fmtTok(n) {
+  n = Number(n) || 0;
+  if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+  return String(n);
+}
+function fmtTokExact(n) {
+  return (Number(n) || 0).toLocaleString('en-US');
+}
+
+function renderTraffic() {
+  document.getElementById('kpiReqs').textContent = S.total_requests || 0;
+  document.getElementById('kpiCalls').textContent = S.total_actual_calls || 0;
+  document.getElementById('kpiInProg').textContent = S.in_progress || 0;
+  document.getElementById('kpiTokens').textContent = `${fmtTok(S.total_input_tokens)} / ${fmtTok(S.total_output_tokens)}`;
+  document.getElementById('kpiLuna').textContent = S.luna_blocks || 0;
+  document.getElementById('kpiSecrets').textContent = S.secrets_redacted || 0;
+  document.getElementById('kpiSyncBadge').textContent = `Codex: ${S.codex_active_provider || S.default_provider || 'none'}`;
+
+  const usage = S.model_usage || [];
+  document.getElementById('usageBody').innerHTML = usage.length === 0
+    ? `<tr><td colspan="8" style="color:var(--text-3);text-align:center;padding:18px">No model usage recorded yet.</td></tr>`
+    : usage.map(u => `
+      <tr>
+        <td>${esc(u.provider)}</td>
+        <td>${esc(u.model)}</td>
+        <td>${u.selected}</td>
+        <td>${u.actual_calls}</td>
+        <td style="color:${u.failed > 0 ? '#F87171' : 'var(--text-3)'}">${u.failed}</td>
+        <td style="color:var(--text-2)">${(u.input_tokens || u.output_tokens) ? `${fmtTok(u.input_tokens)} / ${fmtTok(u.output_tokens)}` : '-'}</td>
+        <td style="color:var(--text-2)">${u.avg_ttft_ms ? `${u.avg_ttft_ms}ms` : '-'}</td>
+        <td style="color:var(--text-2)">${esc(u.last_call || '-')}</td>
+      </tr>`).join('');
+
+  const items = (S.activity || []).slice(0, activityLimit);
+  document.getElementById('actBody').innerHTML = items.length === 0
+    ? `<tr><td colspan="9" style="color:var(--text-3);text-align:center;padding:24px">No proxied requests yet. Route Codex or CLI through http://127.0.0.1:8791</td></tr>`
+    : items.map(a => {
+      const pending = !a.status;
+      const stColor = pending ? '#FACC15' : (a.status === 200 ? '#4ADE80' : '#F87171');
+      const stText = pending ? 'PENDING' : (a.status === 200 ? '200 OK' : String(a.status));
+      const badges = (a.failover_used ? '<span class="pill-mini pill-fo">Failover</span>' : '')
+        + (a.translated ? '<span class="pill-mini pill-br">Bridged</span>' : '');
+      const tokStr = (a.input_tokens || a.output_tokens) ? `${fmtTok(a.input_tokens)}/${fmtTok(a.output_tokens)}` : '-';
+      return `
+      <tr>
+        <td style="color:var(--text-2)">${esc(a.time)}</td>
+        <td>${esc(a.provider)}${badges}</td>
+        <td>${esc(a.selected_model)}</td>
+        <td>${a.swapped ? `<span class="swap-pill">${esc(a.actual_model)}</span>` : esc(a.actual_model || (pending ? '...' : '-'))}</td>
+        <td>${a.calls}</td>
+        <td style="color:var(--text-2)">${a.ttft_ms ? `${a.ttft_ms}ms` : (pending ? '...' : '-')}</td>
+        <td style="color:var(--text-2)">${tokStr}</td>
+        <td style="color:${stColor};font-weight:600">${stText}</td>
+        <td style="color:var(--text-2)">${pending ? '...' : Number(a.duration||0).toFixed(2) + 's'}</td>
+      </tr>`;
+    }).join('');
+}
+
+const UA = {
+  range: 'today',
+  start: '',
+  end: '',
+  provider: '',
+  model: '',
+  status: '',
+  metric: 'tokens',
+  tab: 'logs',
+  data: null,
+  calYear: new Date().getFullYear(),
+  calMonth: new Date().getMonth(),
+  pickStep: 0,
+  lastFetchAt: 0,
+};
+
+function fmtTokSmart(n) {
+  n = Number(n) || 0;
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return String(Math.round(n));
+}
+
+function fmtUsd(v) {
+  v = Number(v) || 0;
+  if (v === 0) return '$0.00';
+  if (v < 0.01) return '$' + v.toFixed(4);
+  if (v >= 1000) return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return '$' + v.toFixed(2);
+}
+
+function toggleUaPop(id, ev) {
+  if (ev) ev.stopPropagation();
+  const target = document.getElementById(id);
+  const wasOpen = target && target.classList.contains('open');
+  closeUaPops();
+  if (target && !wasOpen) {
+    target.classList.add('open');
+    if (id === 'uaRangeDd') renderUaCalendar();
+  }
+}
+
+function closeUaPops() {
+  ['uaRangeDd', 'uaFilterDd'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('open');
+  });
+}
+
+document.addEventListener('click', (e) => {
+  ['uaRangeDd', 'uaFilterDd'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.classList.contains('open') && !el.contains(e.target)) el.classList.remove('open');
+  });
+});
+
+function selectUaRange(r) {
+  UA.range = r;
+  UA.pickStep = 0;
+  document.querySelectorAll('#uaPresets .ua-preset-btn').forEach(b => b.classList.toggle('active', b.dataset.range === r));
+  const labels = { today: 'Today', '24h': 'Last 24 hours', '7d': 'Last 7 days', '14d': 'Last 14 days', '30d': 'Last 30 days', all: 'All Time' };
+  document.getElementById('uaRangeLabel').textContent = labels[r] || r;
+  closeUaPops();
+  fetchUsageAnalytics(true);
+}
+
+function shiftUaCal(delta) {
+  UA.calMonth += delta;
+  if (UA.calMonth < 0) { UA.calMonth = 11; UA.calYear--; }
+  if (UA.calMonth > 11) { UA.calMonth = 0; UA.calYear++; }
+  renderUaCalendar();
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function isoDate(y, m, d) { return `${y}-${pad2(m + 1)}-${pad2(d)}`; }
+
+function renderUaCalendar() {
+  const names = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  document.getElementById('uaCalTitle').textContent = `${names[UA.calMonth]} ${UA.calYear}`;
+  const first = new Date(UA.calYear, UA.calMonth, 1);
+  const startDow = first.getDay();
+  const daysInMonth = new Date(UA.calYear, UA.calMonth + 1, 0).getDate();
+  const prevDays = new Date(UA.calYear, UA.calMonth, 0).getDate();
+  const sEl = document.getElementById('uaStartDate');
+  const eEl = document.getElementById('uaEndDate');
+  if (!UA.start && UA.data?.start_date) UA.start = UA.data.start_date;
+  if (!UA.end && UA.data?.end_date) UA.end = UA.data.end_date;
+  if (sEl) sEl.value = UA.start || '';
+  if (eEl) eEl.value = UA.end || '';
+
+  let html = '';
+  for (let i = startDow - 1; i >= 0; i--) {
+    html += `<button class="ua-day muted" type="button" disabled>${prevDays - i}</button>`;
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = isoDate(UA.calYear, UA.calMonth, d);
+    const isSel = iso === UA.start || iso === UA.end;
+    const inRng = UA.start && UA.end && iso > UA.start && iso < UA.end;
+    html += `<button class="ua-day ${isSel ? 'sel' : (inRng ? 'in-range' : '')}" type="button" onclick="pickUaDay('${iso}')">${d}</button>`;
+  }
+  document.getElementById('uaCalDays').innerHTML = html;
+}
+
+function pickUaDay(iso) {
+  if (UA.pickStep === 0 || !UA.start || iso < UA.start) {
+    UA.start = iso; UA.end = iso; UA.pickStep = 1;
+  } else {
+    UA.end = iso; UA.pickStep = 0;
+  }
+  renderUaCalendar();
+}
+
+function onUaDateInputChange() {
+  UA.start = document.getElementById('uaStartDate').value;
+  UA.end = document.getElementById('uaEndDate').value || UA.start;
+  renderUaCalendar();
+}
+
+function applyUaCustomRange() {
+  if (!UA.start) return;
+  UA.range = 'custom';
+  if (!UA.end) UA.end = UA.start;
+  document.querySelectorAll('#uaPresets .ua-preset-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('uaRangeLabel').textContent = UA.start === UA.end ? UA.start : `${UA.start} → ${UA.end}`;
+  closeUaPops();
+  fetchUsageAnalytics(true);
+}
+
+function drillUaDay(iso) {
+  UA.range = 'custom';
+  UA.start = iso;
+  UA.end = iso;
+  document.querySelectorAll('#uaPresets .ua-preset-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('uaRangeLabel').textContent = iso;
+  fetchUsageAnalytics(true);
+}
+
+function applyUaFilters() {
+  UA.provider = document.getElementById('uaProvFilter').value || '';
+  UA.model = document.getElementById('uaModelFilter').value || '';
+  UA.status = document.getElementById('uaStatusFilter').value || '';
+  const active = !!(UA.provider || UA.model);
+  document.getElementById('uaFilterBtn').classList.toggle('active', active);
+  document.getElementById('uaFilterLabel').textContent = active
+    ? [UA.provider, UA.model].filter(Boolean).join(' · ')
+    : 'Provider / Model';
+  fetchUsageAnalytics(true);
+}
+
+function clearUaFilters() {
+  UA.provider = ''; UA.model = '';
+  document.getElementById('uaProvFilter').value = '';
+  document.getElementById('uaModelFilter').value = '';
+  document.getElementById('uaFilterBtn').classList.remove('active');
+  document.getElementById('uaFilterLabel').textContent = 'Provider / Model';
+  closeUaPops();
+  fetchUsageAnalytics(true);
+}
+
+function setUaMetric(m) {
+  UA.metric = m;
+  document.querySelectorAll('.ua-kpi-tab').forEach(b => b.classList.toggle('active', b.dataset.metric === m));
+  renderUaViz();
+}
+
+function setUaTab(t) {
+  UA.tab = t;
+  document.querySelectorAll('.ua-tab').forEach(b => b.classList.toggle('active', b.dataset.uatab === t));
+  renderUaTable();
+}
+
+async function forceUaSync() {
+  const btn = document.getElementById('uaSyncBtn');
+  btn.classList.add('ua-spinning');
+  document.getElementById('uaSyncLabel').textContent = 'Syncing logs...';
+  try {
+    const r = await fetch('/_api/usage-sync', { method: 'POST' });
+    const d = await r.json();
+    toast(`Synced ${d.files_scanned || 0} log files (${fmtTokExact(d.total_events || 0)} events)`);
+  } catch {}
+  btn.classList.remove('ua-spinning');
+  await fetchUsageAnalytics(true);
+}
+
+async function fetchUsageAnalytics(force = false) {
+  const now = Date.now();
+  if (!force && now - UA.lastFetchAt < 2500) return;
+  UA.lastFetchAt = now;
+  const qs = new URLSearchParams({ range: UA.range });
+  if (UA.range === 'custom' && UA.start) {
+    qs.set('start', UA.start);
+    qs.set('end', UA.end || UA.start);
+  }
+  if (UA.provider) qs.set('provider', UA.provider);
+  if (UA.model) qs.set('model', UA.model);
+  if (UA.status) qs.set('status', UA.status);
+  try {
+    const r = await fetch('/_api/usage-analytics?' + qs.toString());
+    const d = await r.json();
+    if (d && d.ok) {
+      UA.data = d;
+      renderTokens();
+    }
+  } catch {}
+}
+
+function metricValueOf(b, metric) {
+  if (metric === 'cost') return Number(b.cost || 0);
+  if (metric === 'requests') return Number(b.requests || 0);
+  if (metric === 'cache') return Number(b.cache_hit_rate || 0);
+  return Number(b.tokens || 0);
+}
+
+function fmtMetricAxis(v, metric) {
+  if (metric === 'cost') return v >= 10 ? '$' + Math.round(v) : '$' + v.toFixed(2);
+  if (metric === 'cache') return Math.round(v) + '%';
+  return fmtTokSmart(v);
+}
+
+function renderTokens() {
+  const d = UA.data;
+  if (!d) return;
+  const s = d.summary || {};
+
+  document.getElementById('navTokCount').textContent = fmtTokSmart(s.total_tokens || 0);
+  document.getElementById('uaKpiCost').textContent = fmtUsd(s.total_cost || 0);
+  document.getElementById('uaKpiCostSub').textContent = s.avg_ttft_ms ? `Avg latency ${s.avg_ttft_ms >= 1000 ? (s.avg_ttft_ms / 1000).toFixed(1) + 's' : s.avg_ttft_ms + 'ms'}` : 'Estimated API value';
+  document.getElementById('uaKpiReqs').textContent = fmtTokExact(s.total_requests || 0);
+  document.getElementById('uaKpiReqsSub').textContent = `${s.success_rate ?? 100}% success · ${s.failed_requests || 0} failed`;
+  document.getElementById('uaKpiTok').textContent = fmtTokSmart(s.total_tokens || 0);
+  document.getElementById('uaKpiTokSub').textContent = `Fresh ${fmtTokSmart(s.fresh_input || 0)} · Out ${fmtTokSmart(s.output_tokens || 0)}`;
+  document.getElementById('uaKpiCache').textContent = `${Number(s.cache_hit_rate || 0).toFixed(1)}%`;
+  document.getElementById('uaKpiCacheSub').textContent = `${fmtTokSmart(s.cached_input || 0)} cached tokens`;
+
+  if (d.sync?.synced_at) {
+    document.getElementById('uaSyncLabel').textContent = `Synced ${d.sync.synced_at}`;
+  }
+
+  // Populate filter dropdowns without losing current selection
+  const pSel = document.getElementById('uaProvFilter');
+  const mSel = document.getElementById('uaModelFilter');
+  const provOpts = d.filter_options?.providers || [];
+  const modOpts = d.filter_options?.models || [];
+  pSel.innerHTML = '<option value="">All Providers</option>' + provOpts.map(x => `<option value="${esc(x)}" ${x === UA.provider ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  mSel.innerHTML = '<option value="">All Models</option>' + modOpts.map(x => `<option value="${esc(x)}" ${x === UA.model ? 'selected' : ''}>${esc(x)}</option>`).join('');
+
+  document.getElementById('uaCntLogs').textContent = fmtTokExact(s.total_requests || 0);
+  document.getElementById('uaCntProvs').textContent = (d.providers || []).length;
+  document.getElementById('uaCntModels').textContent = (d.models || []).length;
+
+  renderUaViz();
+  renderUaTable();
+}
+
+function renderUaViz() {
+  const d = UA.data;
+  if (!d) return;
+  const buckets = d.buckets || [];
+  const metric = UA.metric;
+  const mode = d.chart_mode || 'hourly';
+  const mTitle = { cost: 'Est. Cost', requests: 'Requests', tokens: 'Tokens', cache: 'Cache Hit Rate' }[metric] || 'Tokens';
+  const modeLbl = mode === 'heatmap' ? '53-week heatmap' : (mode === 'hourly' ? 'hourly' : 'daily');
+  document.getElementById('uaStageTitle').textContent = `${mTitle} · ${modeLbl}`;
+  document.getElementById('uaStageMeta').textContent = mode === 'heatmap'
+    ? `${d.start_date} – ${d.end_date} · ${fmtTokSmart(d.summary?.total_tokens || 0)} tokens · Click any day to inspect`
+    : `${d.start_date}${d.end_date && d.end_date !== d.start_date ? ' – ' + d.end_date : ''} · ${d.sync?.files_scanned || 0} log files synced`;
+
+  const el = document.getElementById('uaVizContainer');
+  if (mode === 'heatmap') {
+    const vals = buckets.map(b => metricValueOf(b, metric));
+    const maxV = Math.max(0.0001, ...vals);
+    const palettes = {
+      tokens:   ['rgba(255,255,255,0.045)', 'rgba(56,189,248,0.22)', 'rgba(56,189,248,0.46)', 'rgba(56,189,248,0.74)', '#38BDF8'],
+      cost:     ['rgba(255,255,255,0.045)', 'rgba(251,191,36,0.22)', 'rgba(251,191,36,0.46)', 'rgba(251,191,36,0.74)', '#FBBF24'],
+      requests: ['rgba(255,255,255,0.045)', 'rgba(167,139,250,0.24)', 'rgba(167,139,250,0.48)', 'rgba(167,139,250,0.76)', '#A78BFA'],
+      cache:    ['rgba(255,255,255,0.045)', 'rgba(52,211,153,0.22)', 'rgba(52,211,153,0.46)', 'rgba(52,211,153,0.74)', '#34D399'],
+    };
+    const pal = palettes[metric] || palettes.tokens;
+    const months = ['<span></span>'];
+    for (let w = 0; w < 53; w++) {
+      const idx = w * 7;
+      const b = buckets[idx];
+      months.push(`<span>${b && b.month ? esc(b.month) : ''}</span>`);
+    }
+    const cells = buckets.map(b => {
+      const v = metricValueOf(b, metric);
+      let lvl = 0;
+      if (v > 0) {
+        const r = v / maxV;
+        lvl = r > 0.72 ? 4 : r > 0.42 ? 3 : r > 0.16 ? 2 : 1;
+      }
+      const tip = `${b.label} · ${fmtTokSmart(b.tokens)} tokens · ${fmtTokExact(b.requests)} reqs · ${fmtUsd(b.cost)} · ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
+      return `<div class="ua-hm-cell" style="background:${pal[lvl]}" title="${esc(tip)}" onclick="drillUaDay('${esc(b.key)}')"></div>`;
+    }).join('');
+    el.innerHTML = `<div class="ua-hm-wrap">
+      <div class="ua-hm-months">${months.join('')}</div>
+      <div class="ua-hm-body">
+        <div class="ua-hm-dows"><span>Mon</span><span></span><span>Wed</span><span></span><span>Fri</span><span></span><span>Sun</span></div>
+        <div class="ua-hm-grid">${cells}</div>
+      </div>
+      <div class="ua-hm-legend">
+        <span>Less</span>
+        ${pal.map(c => `<span class="ua-hm-sw" style="background:${c}"></span>`).join('')}
+        <span>More</span>
+      </div>
+    </div>`;
+    return;
+  }
+
+  // Hourly or Daily Bar Chart
+  const vals = buckets.map(b => metricValueOf(b, metric));
+  const maxV = metric === 'cache' ? 100 : Math.max(0.0001, ...vals);
+  const stepLabel = buckets.length > 18 ? 2 : 1;
+  const barsHtml = buckets.map((b, i) => {
+    const v = metricValueOf(b, metric);
+    const pct = v > 0 ? Math.max(3, Math.round((v / maxV) * 100)) : 0;
+    const showLbl = (i % stepLabel === 0) || i === buckets.length - 1;
+    const tip = `${b.key} · ${fmtTokExact(b.tokens)} tokens (Fresh ${fmtTokExact(b.fresh_input)} · Cached ${fmtTokExact(b.cached_input)} · Out ${fmtTokExact(b.output_tokens)}) · ${b.requests} reqs · ${fmtUsd(b.cost)} · ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
+    const clickAttr = mode === 'daily' ? `onclick="drillUaDay('${esc(b.key)}')"` : '';
+    return `<div class="ua-bcol" title="${esc(tip)}" ${clickAttr}>
+      <div class="ua-chart-bar m-${metric}" style="height:${pct}%"></div>
+      ${showLbl ? `<span class="ua-blbl">${esc(b.label)}</span>` : ''}
+    </div>`;
+  }).join('');
+
+  el.innerHTML = `<div class="ua-bar-layout">
+    <div class="ua-yaxis">
+      <span>${fmtMetricAxis(maxV, metric)}</span>
+      <span>${fmtMetricAxis(maxV / 2, metric)}</span>
+      <span>0</span>
+    </div>
+    <div class="ua-bars">${barsHtml}</div>
+  </div>`;
+}
+
+function renderUaTable() {
+  const d = UA.data;
+  if (!d) return;
+  const thead = document.getElementById('uaThead');
+  const tbody = document.getElementById('uaTbody');
+
+  if (UA.tab === 'logs') {
+    thead.innerHTML = '<tr><th>Time</th><th>Source</th><th>Provider</th><th>Model</th><th>Est. Cost</th><th>Fresh Input</th><th>Output</th><th>Cache Hit</th><th>First Token</th></tr>';
+    const logs = d.logs || [];
+    tbody.innerHTML = logs.length === 0
+      ? '<tr><td colspan="9" style="color:var(--text-3);text-align:center;padding:24px">No requests found in this timeframe.</td></tr>'
+      : logs.map(r => {
+        const sc = r.source === 'Exo Proxy' ? 'src-proxy' : (r.source === 'Claude' ? 'src-claude' : '');
+        const ttft = r.ttft_ms ? (r.ttft_ms >= 1000 ? (r.ttft_ms / 1000).toFixed(1) + 's' : r.ttft_ms + 'ms') : '—';
+        return `<tr>
+          <td style="color:var(--text-2)" title="${esc(r.date)}">${esc(r.time)}</td>
+          <td><span class="ua-src-pill ${sc}">${esc(r.source)}</span></td>
+          <td>${esc(r.provider)}</td>
+          <td>${esc(r.model)}</td>
+          <td style="color:#FBBF24;font-weight:600">${fmtUsd(r.cost)}</td>
+          <td style="color:#38BDF8" title="${fmtTokExact(r.fresh_input)}">${fmtTokSmart(r.fresh_input)}</td>
+          <td style="color:var(--text)" title="${fmtTokExact(r.output_tokens)}">${fmtTokSmart(r.output_tokens)}</td>
+          <td style="color:#34D399" title="${fmtTokExact(r.cached_input)}">${r.cached_input ? fmtTokSmart(r.cached_input) : '—'}</td>
+          <td style="color:var(--text-2)">${ttft}</td>
+        </tr>`;
+      }).join('');
+    return;
+  }
+
+  if (UA.tab === 'providers') {
+    thead.innerHTML = '<tr><th>Provider</th><th>Requests</th><th>Est. Cost</th><th>Fresh Input</th><th>Cached</th><th>Output</th><th>Total Tokens</th><th>Cache Hit</th></tr>';
+    const rows = d.providers || [];
+    tbody.innerHTML = rows.length === 0
+      ? '<tr><td colspan="8" style="color:var(--text-3);text-align:center;padding:24px">No provider usage in this timeframe.</td></tr>'
+      : rows.map(r => `<tr>
+        <td style="font-weight:600">${esc(r.provider)}</td>
+        <td>${fmtTokExact(r.requests)}</td>
+        <td style="color:#FBBF24;font-weight:600">${fmtUsd(r.cost)}</td>
+        <td style="color:#38BDF8">${fmtTokSmart(r.fresh_input)}</td>
+        <td style="color:#34D399">${fmtTokSmart(r.cached_input)}</td>
+        <td>${fmtTokSmart(r.output_tokens)}</td>
+        <td style="font-weight:600">${fmtTokSmart(r.tokens)}</td>
+        <td style="color:#34D399">${Number(r.cache_hit_rate || 0).toFixed(1)}%</td>
+      </tr>`).join('');
+    return;
+  }
+
+  thead.innerHTML = '<tr><th>Model</th><th>Provider</th><th>Requests</th><th>Est. Cost</th><th>Fresh Input</th><th>Cached</th><th>Output</th><th>Total Tokens</th><th>Cache Hit</th></tr>';
+  const rows = d.models || [];
+  tbody.innerHTML = rows.length === 0
+    ? '<tr><td colspan="9" style="color:var(--text-3);text-align:center;padding:24px">No model usage in this timeframe.</td></tr>'
+    : rows.map(r => `<tr>
+      <td style="font-weight:600">${esc(r.model)}</td>
+      <td style="color:var(--text-2)">${esc(r.provider)}</td>
+      <td>${fmtTokExact(r.requests)}</td>
+      <td style="color:#FBBF24;font-weight:600">${fmtUsd(r.cost)}</td>
+      <td style="color:#38BDF8">${fmtTokSmart(r.fresh_input)}</td>
+      <td style="color:#34D399">${fmtTokSmart(r.cached_input)}</td>
+      <td>${fmtTokSmart(r.output_tokens)}</td>
+      <td style="font-weight:600">${fmtTokSmart(r.tokens)}</td>
+      <td style="color:#34D399">${Number(r.cache_hit_rate || 0).toFixed(1)}%</td>
+    </tr>`).join('');
+}
+
+function renderSettings() {
+  const st = S.settings || {};
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = v ?? ''; };
+  setVal('setCooldown', st.cooldown_seconds);
+  setVal('setRetries', st.max_retries);
+  setVal('setTurnMax', st.turn_limit_max);
+  setVal('setTurnKeep', st.turn_limit_keep_recent);
+  setVal('setBreakerThreshold', st.circuit_failure_threshold);
+  setVal('setBreakerCooldown', st.circuit_cooldown_seconds);
+
+  document.getElementById('swAutoFailover').classList.toggle('on', !!st.auto_failover);
+  document.getElementById('lblAutoFailover').textContent = st.auto_failover ? 'Enabled' : 'Off';
+  document.getElementById('swStrictModel').classList.toggle('on', !!st.strict_model_failover);
+  document.getElementById('lblStrictModel').textContent = st.strict_model_failover ? 'Strict' : 'Relaxed';
+  document.getElementById('swPrivacy').classList.toggle('on', !!st.privacy_filter_enabled);
+  document.getElementById('lblPrivacy').textContent = st.privacy_filter_enabled ? 'Active' : 'Off';
+  const repoEl = document.getElementById('setUpdateRepo');
+  if (repoEl && document.activeElement !== repoEl) repoEl.value = st.update_repo || '';
+  if (S.version) {
+    const vp = document.getElementById('lblVersionPill');
+    if (vp && !window._updInfo?.isNewer) vp.textContent = 'v' + S.version;
+    const cv = document.getElementById('updCurVer');
+    if (cv) cv.textContent = 'v' + S.version;
+  }
+  if (S.local_url) {
+    const ba = document.querySelector('.brand-addr');
+    if (ba) ba.textContent = S.local_url.replace(/^https?:\/\//, '');
+  }
+  document.getElementById('swAutoStart').classList.toggle('on', !!S.auto_start);
+  document.getElementById('lblAutoStart').textContent = S.auto_start ? 'On' : 'Off';
+  document.getElementById('btnRestoreCodex').style.display = S.has_codex_backup ? 'inline-flex' : 'none';
+
+  // Circuit breaker status badge
+  const openBreakers = (S.breakers || []).filter(b => b.open);
+  const bBadge = document.getElementById('breakerStatusBadge');
+  if (openBreakers.length > 0) {
+    bBadge.className = 'tag t-warn';
+    bBadge.textContent = `${openBreakers.length} Circuit Open (${openBreakers.map(b => b.pid + ' ' + b.cooldown_remaining_secs + 's').join(', ')})`;
+  } else {
+    bBadge.className = 'tag t-online';
+    bBadge.textContent = 'All Circuits Closed';
+  }
+
+  // Failover queue pills & add-backup dropdown
+  const q = st.failover_queue || [];
+  const qList = document.getElementById('failoverQueueList');
+  qList.innerHTML = q.length === 0
+    ? `<span style="font-size:11.5px;color:var(--text-3)">Automatic order: all keyed providers carrying the same model will be eligible.</span>`
+    : q.map((pid, idx) => {
+        const p = S.providers.find(x => x.id === pid);
+        const label = p ? p.name : pid;
+        return `<span class="q-pill"><span class="q-idx">#${idx + 1}</span>${esc(label)}`
+          + (idx > 0 ? `<button class="q-btn" title="Move up" onclick="moveQueueItem(${idx},-1)">&#8593;</button>` : '')
+          + (idx < q.length - 1 ? `<button class="q-btn" title="Move down" onclick="moveQueueItem(${idx},1)">&#8595;</button>` : '')
+          + `<button class="q-btn del" title="Remove" onclick="removeQueueItem(${idx})">&times;</button></span>`;
+      }).join('');
+
+  const sel = document.getElementById('addQueueSelect');
+  const avail = S.providers.filter(p => !q.includes(p.id));
+  sel.innerHTML = avail.length === 0
+    ? '<option value="">All providers in queue</option>'
+    : avail.map(p => `<option value="${esc(p.id)}">${esc(p.name)}${p.key_count ? '' : ' (no key)'}</option>`).join('');
+}
+
+// API Calls
+async function fetchState() {
+  const r = await fetch('/_api/state');
+  S = await r.json();
+  renderAll();
+  if (!S.onboarding_seen && !guideShownOnBoot) {
+    guideShownOnBoot = true;
+    openGuide(0);
+  }
+}
+
+async function saveQuickKey() {
+  const p = S.providers.find(x => x.id === selectedPid);
+  const inp = document.getElementById('quickKeyInput');
+  const val = (inp.value || '').trim();
+  if (!p || !val) { toast('Paste an API key first'); inp.focus(); return; }
+  const payload = {
+    id: p.id, name: p.name, sub: p.sub, base_url: p.base_url, env_key: p.env_key,
+    accent: p.accent, keys: val, default_model: p.default_model,
+    fallback_model: p.fallback_model, extra_headers: p.extra_headers || {}
+  };
+  const r = await fetch('/_api/provider', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  const d = await r.json();
+  if (!d.ok) { toast(d.message || 'Save failed'); return; }
+  inp.value = '';
+  toast(`Saved key for ${p.name} — scanning catalog...`);
+  fetchState();
+}
+
+async function toggleProxy() {
+  const r = await fetch('/_api/toggle', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+  const d = await r.json();
+  S.enabled = d.enabled;
+  toast(d.enabled ? 'Proxy resumed on :8791' : 'Proxy paused');
+  renderAll();
+}
+
+async function toggleWireMode() {
+  S.wire_via_proxy = !S.wire_via_proxy;
+  renderAll();
+  await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ wire_via_proxy: S.wire_via_proxy }) });
+  toast(S.wire_via_proxy ? 'Switch mode: Via Exo Proxy' : 'Switch mode: Direct Relay');
+}
+
+async function toggleRestartMode() {
+  S.restart_codex_on_switch = !S.restart_codex_on_switch;
+  renderAll();
+  await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ restart_codex_on_switch: S.restart_codex_on_switch }) });
+}
+
+async function activateSelected() {
+  if (!selectedPid) return;
+  const r = await fetch('/_api/activate/' + encodeURIComponent(selectedPid), {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ via_proxy: S.wire_via_proxy, restart_app: S.restart_codex_on_switch })
+  });
+  const d = await r.json();
+  toast(d.message || (d.ok ? 'Activated' : 'Failed'));
+  fetchState();
+}
+
+async function setDefaultSelected() {
+  if (!selectedPid) return;
+  await fetch('/_api/default/' + encodeURIComponent(selectedPid), { method: 'POST' });
+  toast('Default /v1 set to ' + selectedPid);
+  fetchState();
+}
+
+async function deleteProviderById(pid, label) {
+  if (!pid) return;
+  if (!confirm(`Remove provider '${label || pid}'? You can restore presets anytime in Wiring & Engine.`)) return;
+  await fetch('/_api/provider/' + encodeURIComponent(pid), { method: 'DELETE' });
+  toast('Removed ' + (label || pid));
+  if (selectedPid === pid) { selectedPid = ''; hideToolResult(); }
+  fetchState();
+}
+async function deleteSelected() {
+  const p = S.providers.find(x => x.id === selectedPid);
+  if (!p) return;
+  await deleteProviderById(p.id, p.name);
+}
+
+function showToolResult(htmlStr, borderColor) {
+  const box = document.getElementById('toolResultBox');
+  box.innerHTML = htmlStr;
+  box.style.borderColor = borderColor || 'var(--line-strong)';
+  box.classList.add('show');
+}
+function hideToolResult() {
+  const box = document.getElementById('toolResultBox');
+  if (box) { box.classList.remove('show'); box.innerHTML = ''; }
+}
+
+async function checkBalanceSelected() {
+  if (!selectedPid) return;
+  showToolResult('<span>Checking provider balance / quota...</span>', 'var(--blue)');
+  try {
+    const r = await fetch('/_api/balance/' + encodeURIComponent(selectedPid), { method: 'POST' });
+    const d = await r.json();
+    const col = d.ok ? 'var(--green)' : 'var(--amber)';
+    showToolResult(
+      `<span><strong style="color:${col}">Balance: ${esc(d.display || '-')}</strong> · ${esc(d.detail || '')}</span>`
+      + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button>`,
+      col
+    );
+  } catch { showToolResult('<span>Balance check failed.</span>', 'var(--red)'); }
+}
+
+async function speedtestSelected(promote = false) {
+  if (!selectedPid) return;
+  showToolResult('<span>Benchmarking primary & mirror endpoints...</span>', 'var(--blue)');
+  try {
+    const r = await fetch('/_api/speedtest/' + encodeURIComponent(selectedPid), {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ promote })
+    });
+    const d = await r.json();
+    const res = d.results || [];
+    const summary = res.map(x => {
+      const host = x.url.replace(/^https?:\/\//, '').split('/')[0];
+      const tag = x.ok ? `${x.latency_ms}ms` : (x.status ? `HTTP ${x.status}` : 'ERR');
+      return `<span class="tag ${x.ok ? 't-online' : 't-err'}">${esc(host)}${x.is_primary ? ' ★' : ''}: ${tag}</span>`;
+    }).join(' ');
+    const best = res.find(x => x.ok);
+    const canPromote = best && !best.is_primary && !promote;
+    showToolResult(
+      `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>Speedtest:</span> ${summary || 'No URLs'}</div>`
+      + `<div style="display:flex;gap:6px">`
+      + (canPromote ? `<button class="btn btn-primary btn-sm" onclick="speedtestSelected(true)">Promote Fastest</button>` : '')
+      + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button></div>`,
+      best ? 'var(--green)' : 'var(--red)'
+    );
+    if (d.promoted) { toast('Promoted fastest mirror to primary URL'); fetchState(); }
+  } catch { showToolResult('<span>Speedtest failed.</span>', 'var(--red)'); }
+}
+
+async function verifyIdentitySelected() {
+  if (!selectedPid) return;
+  const p = S.providers.find(x => x.id === selectedPid);
+  const targetModel = selectedModel || p?.default_model || (p?.probe?.models?.[0] || '');
+  showToolResult(`<span>Verifying model identity${targetModel ? ' for ' + esc(targetModel) : ''}...</span>`, 'var(--blue)');
+  try {
+    const r = await fetch('/_api/verify-identity/' + encodeURIComponent(selectedPid), {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ model: targetModel || undefined })
+    });
+    const d = await r.json();
+    const ok = d.verdict === 'verified';
+    const col = ok ? 'var(--green)' : (d.verdict === 'mismatch' ? 'var(--amber)' : 'var(--red)');
+    const lbl = ok ? 'VERIFIED' : (d.verdict || 'ERROR').toUpperCase();
+    showToolResult(
+      `<span><strong style="color:${col}">[${esc(lbl)}]</strong> ${esc(d.requested_model)} &rarr; ${esc(d.reported_model || '-')}`
+      + (d.ttft_ms ? ` · ${d.ttft_ms}ms` : '') + (d.fingerprint ? ` · fp:${esc(d.fingerprint)}` : '')
+      + ` · ${esc(d.detail || '')}</span>`
+      + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button>`,
+      col
+    );
+  } catch { showToolResult('<span>Identity verification failed.</span>', 'var(--red)'); }
+}
+
+async function scanSelected() {
+  if (!selectedPid) return;
+  await fetch('/_api/scan/' + encodeURIComponent(selectedPid), { method: 'POST' });
+  document.getElementById('footerStatus').textContent = `Scanning ${selectedPid}...`;
+}
+async function scanAll() {
+  await fetch('/_api/scan-all', { method: 'POST' });
+  toast('Scanning catalogs...');
+}
+async function testSelectedProvider() {
+  if (!selectedPid) return;
+  const r = await fetch('/_api/test-provider/' + encodeURIComponent(selectedPid), { method: 'POST' });
+  const d = await r.json();
+  toast(d.testing ? `Testing models on ${selectedPid}...` : `Stopping test on ${selectedPid}...`);
+}
+async function testSelectedModel() {
+  if (!selectedPid || !selectedModel) return;
+  await fetch('/_api/test-model/' + encodeURIComponent(selectedPid), {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ model: selectedModel })
+  });
+  toast(`Probing ${selectedModel}...`);
+}
+async function toggleTestAll() {
+  const r = await fetch('/_api/test-all', { method: 'POST' });
+  const d = await r.json();
+  S.batch_running = !!d.running;
+  renderAll();
+  toast(d.running ? 'Started live test across all providers' : 'Stopping live test...');
+}
+
+async function wireClient(kind, viaProxy = true) {
+  const payload = { provider_id: selectedPid || undefined, via_proxy: viaProxy, restart_app: S.restart_codex_on_switch };
+  const r = await fetch('/_api/wire/' + kind, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  const d = await r.json();
+  toast(d.message || 'Done');
+  fetchState();
+}
+
+async function saveSettings() {
+  const payload = {
+    cooldown_seconds: Number(document.getElementById('setCooldown').value) || 60,
+    max_retries: Number(document.getElementById('setRetries').value) || 10,
+    turn_limit_max: Number(document.getElementById('setTurnMax').value) || 80,
+    turn_limit_keep_recent: Number(document.getElementById('setTurnKeep').value) || 30,
+    circuit_failure_threshold: Number(document.getElementById('setBreakerThreshold').value) || 3,
+    circuit_cooldown_seconds: Number(document.getElementById('setBreakerCooldown').value) || 90,
+  };
+  await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  toast('Engine & circuit breaker settings saved');
+  fetchState();
+}
+
+async function toggleBoolSetting(key) {
+  const next = !S.settings[key];
+  S.settings[key] = next;
+  renderSettings();
+  await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ [key]: next }) });
+  const labels = {
+    auto_failover: next ? 'Auto-Failover enabled' : 'Auto-Failover paused',
+    strict_model_failover: next ? 'Strict Model Lock ON (no silent downgrades)' : 'Strict Model Lock relaxed',
+    privacy_filter_enabled: next ? 'Outbound Secret Redaction enabled' : 'Outbound Secret Redaction off',
+  };
+  toast(labels[key] || 'Setting updated');
+}
+
+async function persistFailoverQueue(nextQueue) {
+  S.settings.failover_queue = nextQueue;
+  renderSettings();
+  await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ failover_queue: nextQueue }) });
+}
+function addToFailoverQueue() {
+  const sel = document.getElementById('addQueueSelect');
+  const pid = sel.value;
+  if (!pid) return;
+  const q = [...(S.settings.failover_queue || [])];
+  if (!q.includes(pid)) { q.push(pid); persistFailoverQueue(q); toast('Added to Failover Queue'); }
+}
+function moveQueueItem(idx, delta) {
+  const q = [...(S.settings.failover_queue || [])];
+  const target = idx + delta;
+  if (target < 0 || target >= q.length) return;
+  [q[idx], q[target]] = [q[target], q[idx]];
+  persistFailoverQueue(q);
+}
+function removeQueueItem(idx) {
+  const q = [...(S.settings.failover_queue || [])];
+  q.splice(idx, 1);
+  persistFailoverQueue(q);
+}
+
+async function resetBreakers() {
+  await fetch('/_api/breakers/reset', { method: 'POST' });
+  toast('All circuit breakers reset');
+  fetchState();
+}
+async function resetUsageStats() {
+  if (!confirm('Reset persisted token, TTFT, and request usage stats?')) return;
+  await fetch('/_api/usage/reset', { method: 'POST' });
+  toast('Usage stats reset');
+  fetchState();
+}
+async function restoreCodexBackup() {
+  if (!confirm('Restore your original ~/.codex/config.toml from backup?')) return;
+  const r = await fetch('/_api/wire/codex/restore', { method: 'POST' });
+  const d = await r.json();
+  toast(d.message || 'Done');
+  fetchState();
+}
+async function toggleAutoStart() {
+  const next = !S.auto_start;
+  const r = await fetch('/_api/autostart', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ enabled: next }) });
+  const d = await r.json();
+  if (!d.ok) { toast(d.message || 'Auto-start update failed'); return; }
+  S.auto_start = !!d.enabled;
+  renderSettings();
+  toast(S.auto_start ? 'Exo Switch will start silently in system tray with Windows' : 'Windows auto-start disabled');
+}
+async function scanEnvConflicts() {
+  const r = await fetch('/_api/env-conflicts');
+  const d = await r.json();
+  lastEnvConflicts = d.conflicts || [];
+  const el = document.getElementById('envConflictSummary');
+  const btn = document.getElementById('btnClearConflicts');
+  if (lastEnvConflicts.length === 0) {
+    el.innerHTML = '<span style="color:#4ADE80">No conflicting environment variables found.</span>';
+    btn.style.display = 'none';
+    toast('No environment conflicts detected');
+  } else {
+    el.innerHTML = `<span style="color:#FACC15">Found ${lastEnvConflicts.length} conflict(s): `
+      + lastEnvConflicts.map(c => `<code>${esc(c.name)}</code>`).join(', ') + '</span>';
+    btn.style.display = 'inline-flex';
+    toast(`Found ${lastEnvConflicts.length} env conflict(s)`);
+  }
+}
+async function clearEnvConflicts() {
+  if (!lastEnvConflicts.length) return;
+  const names = lastEnvConflicts.map(c => c.name);
+  const r = await fetch('/_api/env-conflicts/clear', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ names }) });
+  const d = await r.json();
+  toast(`Cleared ${d.cleared || 0} conflicting env var(s)`);
+  scanEnvConflicts();
+}
+async function exportConfig(includeKeys) {
+  if (includeKeys && !confirm('This backup file will include your API keys in plain text. Keep it private! Continue?')) return;
+  const r = await fetch('/_api/export?include_keys=' + (includeKeys ? '1' : '0'));
+  const d = await r.json();
+  const blob = new Blob([JSON.stringify(d.config, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = includeKeys ? 'exo-switch-backup-with-keys.json' : 'exo-switch-shareable-config.json';
+  a.click();
+  URL.revokeObjectURL(url);
+  toast(includeKeys ? 'Downloaded full backup (with keys)' : 'Downloaded shareable config (keys stripped)');
+}
+async function importConfigFile(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const config = parsed.config || parsed;
+    const r = await fetch('/_api/import', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ config, merge: true }) });
+    const d = await r.json();
+    if (!d.ok) { toast(d.message || 'Import failed'); return; }
+    toast(`Imported ${d.imported || 0} provider(s)`);
+    fetchState();
+  } catch {
+    toast('Invalid JSON config file');
+  } finally {
+    input.value = '';
+  }
+}
+async function restorePresets() {
+  const r = await fetch('/_api/providers/restore-presets', { method: 'POST' });
+  const d = await r.json();
+  toast(`Restored default presets (${d.count} providers total)`);
+  fetchState();
+}
+
+// First-Launch Interactive Guide
+const GUIDE_STEPS = [
+  {
+    title: 'Welcome to Exo Switch',
+    sub: 'A fast, local AI proxy and multi-tool provider switcher that stays quietly in your Windows System Tray.',
+    items: [
+      { badge: '01', h: 'One-Click Provider Switching', p: 'Paste an API key inline on any provider and click Activate to wire Codex Desktop (or wire Claude Code, Gemini CLI, OpenCode & DeepSeek in Wiring & Engine).' },
+      { badge: '02', h: 'Add or Remove Anything', p: 'Use + Add Provider for custom relays, or hover any provider in the sidebar and click × to permanently remove ones you do not use.' },
+      { badge: '03', h: 'Runs Silently in System Tray', p: 'Closing this window keeps the 127.0.0.1:8791 proxy alive in the Windows tray arrow (^). Reopen anytime from the tray icon.' },
+    ]
+  },
+  {
+    title: 'Strict Model-Aware Failover & Guards',
+    sub: 'Built so your coding sessions stay alive without ever getting silently downgraded to a weaker model.',
+    items: [
+      { badge: 'FO', h: 'Strict Model Lock (On by Default)', p: 'When a provider goes down, Exo Switch only fails over to backups that carry the exact same requested model — it will never downgrade gpt-6.3-astra to a worse model.' },
+      { badge: 'CB', h: 'Automatic Circuit Breaker', p: 'Consecutive 5xx/429/network failures temporarily trip a provider circuit so requests skip dead relays immediately until cooldown expires.' },
+      { badge: 'BR', h: 'Anti-Luna Shield & Protocol Bridge', p: 'Blocks unwanted Luna downgrades and automatically translates /v1/responses ↔ /v1/chat/completions for relays that only speak chat completions.' },
+    ]
+  },
+  {
+    title: 'Live Testing, Spoof Check & Speedtest',
+    sub: 'Verify what an upstream relay actually serves before trusting it with your work.',
+    items: [
+      { badge: 'ID', h: 'Verify ID (Spoof Check)', p: 'Select a model and click Verify ID to inspect the real reported model name, system fingerprint, and TTFT — catching silent swaps immediately.' },
+      { badge: '$$', h: 'Balance & Mirror Speedtest', p: 'Check remaining provider credits with Balance, or add backup Mirror URLs in Edit / Keys and benchmark them with one-click Promote Fastest.' },
+      { badge: 'OK', h: 'Catalog Scan & Live Probes', p: 'Click Scan Catalogs or Test All Models to see real-time latency and live health badges across every model.' },
+    ]
+  },
+  {
+    title: 'Traffic Telemetry, Privacy & Safe Sharing',
+    sub: 'Full visibility into every request, with zero hardcoded keys so you can share the app safely.',
+    items: [
+      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Traffic tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges — saved locally with zero hot-path overhead.' },
+      { badge: 'PR', h: 'Outbound Secret Redaction & Env Scanner', p: 'Enable Secret Redaction in Wiring & Engine to mask accidental sk-/ghp_/AWS tokens, and scan for conflicting Windows environment variables.' },
+      { badge: 'EX', h: 'Safe Config Export', p: 'Export your provider list with API keys automatically stripped so friends can import your setup safely. Reopen this guide anytime via the ? button.' },
+    ]
+  }
+];
+
+function renderGuideStep() {
+  const s = GUIDE_STEPS[guideStep];
+  document.getElementById('guideKicker').textContent = `Step ${guideStep + 1} of ${GUIDE_STEPS.length}`;
+  document.getElementById('guideTitle').textContent = s.title;
+  document.getElementById('guideSub').textContent = s.sub;
+  document.getElementById('guideBody').innerHTML = s.items.map(it => `
+    <div class="guide-item">
+      <div class="guide-badge">${it.badge}</div>
+      <div><h5>${esc(it.h)}</h5><p>${esc(it.p)}</p></div>
+    </div>`).join('');
+  document.getElementById('guideDots').innerHTML = GUIDE_STEPS.map((_, i) =>
+    `<span class="gdot ${i === guideStep ? 'active' : ''}"></span>`
+  ).join('');
+  document.getElementById('guidePrev').style.visibility = guideStep === 0 ? 'hidden' : 'visible';
+  document.getElementById('guideNext').textContent = guideStep === GUIDE_STEPS.length - 1 ? 'Get Started' : 'Next';
+}
+function openGuide(step = 0) {
+  guideStep = step;
+  renderGuideStep();
+  document.body.classList.add('modal-open');
+  document.getElementById('guideBg').classList.add('open');
+}
+function stepGuide(delta) {
+  if (guideStep + delta >= GUIDE_STEPS.length) { finishGuide(); return; }
+  guideStep = Math.max(0, guideStep + delta);
+  renderGuideStep();
+}
+async function finishGuide() {
+  document.body.classList.remove('modal-open');
+  document.getElementById('guideBg').classList.remove('open');
+  if (!S.onboarding_seen) {
+    S.onboarding_seen = true;
+    fetch('/_api/onboarding/seen', { method: 'POST' }).catch(() => {});
+  }
+}
+
+// Trace Modal
+async function openTraceModal() {
+  document.body.classList.add('modal-open');
+  document.getElementById('traceBg').classList.add('open');
+  await refreshTrace();
+}
+async function refreshTrace() {
+  const box = document.getElementById('traceBox');
+  try {
+    const r = await fetch('/_api/trace');
+    const d = await r.json();
+    box.textContent = (d.lines && d.lines.length) ? d.lines.join('\n') : 'No trace events yet.';
+    box.scrollTop = box.scrollHeight;
+  } catch {
+    box.textContent = 'Could not load trace log.';
+  }
+}
+function closeTraceModal() {
+  document.body.classList.remove('modal-open');
+  document.getElementById('traceBg').classList.remove('open');
+}
+
+// Drawer
+function renderSwatches() {
+  document.getElementById('swatchRow').innerHTML = ACCENTS.map(c =>
+    `<div class="swatch ${c.toLowerCase()===drawerAccent.toLowerCase()?'active':''}" style="background:${c}" onclick="drawerAccent='${c}';renderSwatches()"></div>`
+  ).join('');
+}
+function openDrawer() {
+  document.getElementById('drawerTitle').textContent = 'Add Provider';
+  ['fId','fName','fSub','fUrl','fEnv','fKeys','fDefModel','fFallback','fMirrors','fHeaders'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('fProtocol').value = 'auto';
+  drawerAccent = '#E86A33'; renderSwatches();
+  document.body.classList.add('modal-open');
+  document.getElementById('drawerBg').classList.add('open');
+}
+async function editSelected() {
+  if (!selectedPid) return;
+  const r = await fetch('/_api/provider/' + encodeURIComponent(selectedPid));
+  const p = await r.json();
+  document.getElementById('drawerTitle').textContent = 'Edit ' + (p.name || selectedPid);
+  document.getElementById('fId').value = selectedPid;
+  document.getElementById('fName').value = p.name || '';
+  document.getElementById('fSub').value = p.sub || '';
+  document.getElementById('fUrl').value = p.base_url || '';
+  document.getElementById('fEnv').value = p.env_key || '';
+  document.getElementById('fKeys').value = (p.keys || []).join('\n');
+  document.getElementById('fDefModel').value = p.default_model || '';
+  document.getElementById('fFallback').value = p.fallback_model || '';
+  document.getElementById('fProtocol').value = p.protocol || 'auto';
+  document.getElementById('fMirrors').value = (p.mirror_urls || []).join('\n');
+  const hdrs = p.extra_headers || {};
+  document.getElementById('fHeaders').value = Object.entries(hdrs).map(([k,v]) => `${k}: ${v}`).join('\n');
+  drawerAccent = p.accent || '#E86A33'; renderSwatches();
+  document.body.classList.add('modal-open');
+  document.getElementById('drawerBg').classList.add('open');
+}
+function closeDrawer() {
+  document.body.classList.remove('modal-open');
+  document.getElementById('drawerBg').classList.remove('open');
+}
+async function saveProvider() {
+  const extra_headers = {};
+  (document.getElementById('fHeaders').value || '').split('\n').forEach(line => {
+    const idx = line.indexOf(':');
+    if (idx > 0) {
+      const k = line.slice(0, idx).trim(), v = line.slice(idx + 1).trim();
+      if (k && v) extra_headers[k] = v;
+    }
+  });
+  const payload = {
+    id: document.getElementById('fId').value.trim() || undefined,
+    name: document.getElementById('fName').value.trim(),
+    sub: document.getElementById('fSub').value.trim(),
+    base_url: document.getElementById('fUrl').value.trim(),
+    env_key: document.getElementById('fEnv').value.trim(),
+    accent: drawerAccent,
+    keys: document.getElementById('fKeys').value,
+    default_model: document.getElementById('fDefModel').value.trim(),
+    fallback_model: document.getElementById('fFallback').value.trim(),
+    protocol: document.getElementById('fProtocol').value || 'auto',
+    mirror_urls: document.getElementById('fMirrors').value,
+    extra_headers,
+  };
+  const r = await fetch('/_api/provider', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  const d = await r.json();
+  if (!d.ok) { toast(d.message || 'Save failed'); return; }
+  selectedPid = d.id;
+  closeDrawer();
+  toast('Saved provider & started catalog scan');
+  fetchState();
+}
+
+// 60fps requestAnimationFrame coalescing for SSE bursts
+const dirtyPids = new Set();
+let probeRaf = 0;
+let trafficRaf = 0;
+let pendingHiddenRefresh = false;
+
+function scheduleProbeFlush(pid) {
+  dirtyPids.add(pid);
+  if (document.hidden) { pendingHiddenRefresh = true; return; }
+  if (probeRaf) return;
+  probeRaf = requestAnimationFrame(() => {
+    probeRaf = 0;
+    const batch = Array.from(dirtyPids);
+    dirtyPids.clear();
+    let touchSelected = false;
+    for (const id of batch) {
+      patchProviderRow(id);
+      if (id === selectedPid) touchSelected = true;
+    }
+    if (touchSelected) renderInspector(true);
+  });
+}
+
+function scheduleTrafficFlush() {
+  if (document.hidden) { pendingHiddenRefresh = true; return; }
+  if (trafficRaf) return;
+  trafficRaf = requestAnimationFrame(() => {
+    trafficRaf = 0;
+    document.getElementById('navReqCount').textContent = S.total_requests || 0;
+    renderTraffic();
+    if (document.body.dataset.tab === 'tokens') fetchUsageAnalytics(false);
+  });
+}
+
+function connectSSE() {
+  const es = new EventSource('/_api/events');
+  es.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.kind === 'probe_update' && msg.data) {
+        const p = S.providers.find(x => x.id === msg.data.pid);
+        if (p) {
+          p.probe = msg.data.probe;
+          scheduleProbeFlush(msg.data.pid);
+        }
+      } else if (msg.kind === 'activity' && msg.data) {
+        const idx = S.activity.findIndex(a => a.id === msg.data.id);
+        if (idx >= 0) S.activity[idx] = msg.data;
+        else {
+          S.activity.unshift(msg.data);
+          if (S.activity.length > 100) S.activity.pop();
+          S.total_requests = (S.total_requests || 0) + 1;
+          S.in_progress = (S.in_progress || 0) + 1;
+        }
+        scheduleTrafficFlush();
+      } else if (msg.kind === 'usage' && msg.data) {
+        S.total_requests = msg.data.total_requests;
+        S.total_actual_calls = msg.data.total_actual_calls;
+        S.in_progress = msg.data.in_progress;
+        S.failed_requests = msg.data.failed_requests;
+        S.luna_blocks = msg.data.luna_blocks;
+        if (msg.data.secrets_redacted !== undefined) S.secrets_redacted = msg.data.secrets_redacted;
+        if (msg.data.total_input_tokens !== undefined) S.total_input_tokens = msg.data.total_input_tokens;
+        if (msg.data.total_output_tokens !== undefined) S.total_output_tokens = msg.data.total_output_tokens;
+        if (msg.data.total_cached_tokens !== undefined) S.total_cached_tokens = msg.data.total_cached_tokens;
+        if (msg.data.token_analytics !== undefined) S.token_analytics = msg.data.token_analytics;
+        S.model_usage = msg.data.model_usage || [];
+        scheduleTrafficFlush();
+      } else if (msg.kind === 'batch_done') {
+        S.batch_running = false;
+        renderAll();
+        toast('Live test batch finished');
+      } else if (msg.kind === 'proxy_toggle' && msg.data) {
+        S.enabled = !!msg.data.enabled;
+        renderAll();
+      }
+    } catch {}
+  };
+  es.onerror = () => {
+    sseHadError = true;
+    document.getElementById('footerStatus').textContent = 'Reconnecting SSE...';
+  };
+  es.onopen = () => {
+    document.getElementById('footerStatus').textContent = 'Connected · Stays in system tray on close';
+    if (sseHadError) { sseHadError = false; fetchState(); }
+  };
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === '/' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) {
+    e.preventDefault(); document.getElementById('txtSearch').focus();
+  } else if (e.key === 'Escape') {
+    closeDrawer(); closeTraceModal(); finishGuide(); closeUaPops();
+  }
+});
+window.addEventListener('resize', () => {
+  positionIndicator('navTabs', 'navIndicator', '.nav-tab.active');
+  positionIndicator('filterGroup', 'filterIndicator', '.seg-btn.active');
+});
+document.addEventListener('visibilitychange', () => {
+  document.body.classList.toggle('hidden-tab', document.hidden);
+  if (!document.hidden && pendingHiddenRefresh) {
+    pendingHiddenRefresh = false;
+    dirtyPids.clear();
+    renderAll();
+    if (document.body.dataset.tab === 'tokens') fetchUsageAnalytics(false);
+  }
+});
+
+fetchState();
+fetchUsageAnalytics(true);
+connectSSE();
+
+window._updInfo = null;
+
+function openUpdateModal(autoCheck = false) {
+  document.getElementById('updateModal').classList.add('open');
+  document.body.classList.add('modal-open');
+  if (autoCheck || !window._updInfo) checkForUpdates(false);
+}
+
+function closeUpdateModal() {
+  document.getElementById('updateModal').classList.remove('open');
+  document.body.classList.remove('modal-open');
+}
+
+async function saveUpdateRepo() {
+  const val = (document.getElementById('setUpdateRepo').value || '').trim();
+  const resp = await fetch('/_api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ update_repo: val }) });
+  const r = await resp.json();
+  if (r && r.ok) {
+    S.settings.update_repo = val;
+    toast(val ? ('Update repo saved: ' + val) : 'Update repo cleared');
+    if (val) checkForUpdates(false);
+  }
+}
+
+async function checkForUpdates(showToast = false) {
+  const btn = document.getElementById('btnCheckUpd');
+  const msgEl = document.getElementById('updStatusMsg');
+  const latEl = document.getElementById('updLatVer');
+  const verEl = document.getElementById('updVerify');
+  const notesWrap = document.getElementById('updNotesWrap');
+  const notesEl = document.getElementById('updNotes');
+  const linkEl = document.getElementById('updReleaseLink');
+  const applyBtn = document.getElementById('btnApplyUpd');
+  const pill = document.getElementById('btnUpdatePill');
+  const pillTxt = document.getElementById('lblVersionPill');
+
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
+  if (msgEl) msgEl.textContent = 'Checking GitHub Releases...';
+
+  try {
+    const repo = (document.getElementById('setUpdateRepo')?.value || S.settings?.update_repo || '').trim();
+    const qs = repo ? ('?repo=' + encodeURIComponent(repo)) : '';
+    const resp = await fetch('/_api/update/check' + qs);
+    const d = await resp.json();
+    const isNewer = d.state === 'update_available';
+    window._updInfo = { ...d, isNewer };
+
+    if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : '—';
+    if (verEl) {
+      verEl.textContent = d.checksum_url ? 'SHA-256 Ready' : (d.asset_url ? 'PE Header' : 'Manual');
+      verEl.style.color = d.checksum_url ? 'var(--green)' : 'var(--text-2)';
+    }
+    if (msgEl) msgEl.textContent = d.message || 'Checked.';
+    if (d.notes_preview && notesWrap && notesEl) {
+      notesWrap.style.display = 'block';
+      notesEl.textContent = d.notes_preview;
+    } else if (notesWrap) {
+      notesWrap.style.display = 'none';
+    }
+    if (d.release_url && linkEl) {
+      linkEl.href = d.release_url;
+      linkEl.style.display = 'inline';
+    } else if (linkEl) {
+      linkEl.style.display = 'none';
+    }
+    if (applyBtn) {
+      applyBtn.style.display = (isNewer && d.asset_url) ? 'inline-flex' : 'none';
+    }
+    if (pill && pillTxt) {
+      pill.classList.toggle('has-update', isNewer);
+      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.2.0'));
+    }
+    if (showToast && d.message) toast(d.message);
+  } catch (e) {
+    if (msgEl) msgEl.textContent = 'Offline or unable to reach update endpoint.';
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Check Now'; }
+  }
+}
+
+async function applyAppUpdate() {
+  const info = window._updInfo;
+  if (!info || !info.asset_url) return;
+  const applyBtn = document.getElementById('btnApplyUpd');
+  const msgEl = document.getElementById('updStatusMsg');
+  applyBtn.disabled = true;
+  applyBtn.textContent = 'Downloading & Verifying...';
+  msgEl.textContent = 'Downloading release binary and verifying SHA-256 checksum...';
+  try {
+    const resp = await fetch('/_api/update/apply', {
+      headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+      body: JSON.stringify({
+        asset_url: info.asset_url,
+        asset_name: info.asset_name,
+        checksum_url: info.checksum_url || '',
+        latest_version: info.latest_version || '',
+      }),
+    });
+    const res = await resp.json();
+    if (res && res.ok) {
+      msgEl.textContent = res.message || 'Update verified! Restarting Exo Switch...';
+      toast(res.message || 'Updating & restarting...');
+      if (res.restarting) {
+        setTimeout(() => location.reload(), 3800);
+      }
+    } else {
+      msgEl.textContent = (res && res.message) ? res.message : 'Update failed.';
+      applyBtn.disabled = false;
+      applyBtn.textContent = 'Download, Verify & Restart';
+    }
+  } catch (e) {
+    msgEl.textContent = 'Update request failed: ' + e;
+    applyBtn.disabled = false;
+    applyBtn.textContent = 'Download, Verify & Restart';
+  }
+}
+
+setTimeout(() => {
+  if (S?.settings?.update_repo) checkForUpdates(false);
+}, 8000);
+
+</script>
+</body>
+</html>

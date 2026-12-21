@@ -1,0 +1,474 @@
+//! Native Windows System Tray (Notification Area / "^" hidden icons chevron).
+//!
+//! Uses direct Win32 `user32.dll` / `shell32.dll` FFI with zero external crates
+//! so `exo-switch.exe` stays in the system tray when its UI window is closed,
+//! keeps the local proxy running in the background, and lets the user reopen
+//! the UI, pause/resume the proxy, or quit cleanly from the tray menu.
+
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+use crate::proxy::AppState;
+
+#[cfg(windows)]
+pub fn spawn_tray(state: Arc<AppState>, shutdown_notify: Arc<Notify>) {
+    std::thread::Builder::new()
+        .name("exo-tray".into())
+        .spawn(move || {
+            win_tray::run_tray_loop(state, shutdown_notify);
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_tray(_state: Arc<AppState>, _shutdown_notify: Arc<Notify>) {}
+
+#[cfg(windows)]
+mod win_tray {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::sync::Notify;
+
+    use crate::proxy::AppState;
+
+    type HINSTANCE = *mut c_void;
+    type HWND = *mut c_void;
+    type HICON = *mut c_void;
+    type HMENU = *mut c_void;
+    type HBRUSH = *mut c_void;
+    type HCURSOR = *mut c_void;
+    type HANDLE = *mut c_void;
+    type WPARAM = usize;
+    type LPARAM = isize;
+    type LRESULT = isize;
+    type BOOL = i32;
+    type UINT = u32;
+    type DWORD = u32;
+    type ATOM = u16;
+    type WNDPROC = Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>;
+
+    const WM_NULL: UINT = 0x0000;
+    const WM_DESTROY: UINT = 0x0002;
+    const WM_CONTEXTMENU: UINT = 0x007B;
+    const WM_LBUTTONUP: UINT = 0x0202;
+    const WM_LBUTTONDBLCLK: UINT = 0x0203;
+    const WM_RBUTTONUP: UINT = 0x0205;
+    const WM_APP: UINT = 0x8000;
+    const WM_TRAYICON: UINT = WM_APP + 1;
+
+    const NIM_ADD: DWORD = 0x00000000;
+    const NIM_MODIFY: DWORD = 0x00000001;
+    const NIM_DELETE: DWORD = 0x00000002;
+
+    const NIF_MESSAGE: UINT = 0x00000001;
+    const NIF_ICON: UINT = 0x00000002;
+    const NIF_TIP: UINT = 0x00000004;
+
+    const IMAGE_ICON: UINT = 1;
+    const LR_LOADFROMFILE: UINT = 0x0010;
+    const LR_DEFAULTSIZE: UINT = 0x0040;
+    const IDI_APPLICATION: *const u16 = 32512 as *const u16;
+
+    const MF_STRING: UINT = 0x00000000;
+    const MF_SEPARATOR: UINT = 0x00000800;
+
+    const TPM_LEFTALIGN: UINT = 0x0000;
+    const TPM_BOTTOMALIGN: UINT = 0x0020;
+    const TPM_NONOTIFY: UINT = 0x0080;
+    const TPM_RETURNCMD: UINT = 0x0100;
+
+    const TRAY_ICON_ID: UINT = 1;
+    const CMD_OPEN: usize = 1001;
+    const CMD_TOGGLE: usize = 1002;
+    const CMD_QUIT: usize = 1003;
+
+    #[repr(C)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct MSG {
+        hwnd: HWND,
+        message: UINT,
+        w_param: WPARAM,
+        l_param: LPARAM,
+        time: DWORD,
+        pt: POINT,
+    }
+
+    #[repr(C)]
+    struct WNDCLASSW {
+        style: UINT,
+        lpfn_wnd_proc: WNDPROC,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: HINSTANCE,
+        h_icon: HICON,
+        h_cursor: HCURSOR,
+        hbr_background: HBRUSH,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct GUID {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct NOTIFYICONDATAW {
+        cb_size: DWORD,
+        h_wnd: HWND,
+        u_id: UINT,
+        u_flags: UINT,
+        u_callback_message: UINT,
+        h_icon: HICON,
+        sz_tip: [u16; 128],
+        dw_state: DWORD,
+        dw_state_mask: DWORD,
+        sz_info: [u16; 256],
+        u_timeout_or_version: UINT,
+        sz_info_title: [u16; 64],
+        dw_info_flags: DWORD,
+        guid_item: GUID,
+        h_balloon_icon: HICON,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(lp_wnd_class: *const WNDCLASSW) -> ATOM;
+        fn CreateWindowExW(
+            dw_ex_style: DWORD,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: DWORD,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: HWND,
+            h_menu: HMENU,
+            h_instance: HINSTANCE,
+            lp_param: *mut c_void,
+        ) -> HWND;
+        fn DefWindowProcW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+        fn GetMessageW(
+            lp_msg: *mut MSG,
+            h_wnd: HWND,
+            w_msg_filter_min: UINT,
+            w_msg_filter_max: UINT,
+        ) -> BOOL;
+        fn TranslateMessage(lp_msg: *const MSG) -> BOOL;
+        fn DispatchMessageW(lp_msg: *const MSG) -> LRESULT;
+        fn PostQuitMessage(n_exit_code: i32);
+        fn PostMessageW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> BOOL;
+        fn DestroyWindow(h_wnd: HWND) -> BOOL;
+        fn LoadImageW(
+            h_inst: HINSTANCE,
+            name: *const u16,
+            r#type: UINT,
+            cx: i32,
+            cy: i32,
+            fu_load: UINT,
+        ) -> HANDLE;
+        fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
+        fn DestroyIcon(h_icon: HICON) -> BOOL;
+        fn CreatePopupMenu() -> HMENU;
+        fn AppendMenuW(
+            h_menu: HMENU,
+            u_flags: UINT,
+            u_id_new_item: usize,
+            lp_new_item: *const u16,
+        ) -> BOOL;
+        fn SetMenuDefaultItem(h_menu: HMENU, u_item: UINT, f_by_pos: UINT) -> BOOL;
+        fn TrackPopupMenu(
+            h_menu: HMENU,
+            u_flags: UINT,
+            x: i32,
+            y: i32,
+            n_reserved: i32,
+            h_wnd: HWND,
+            prc_rect: *const c_void,
+        ) -> BOOL;
+        fn DestroyMenu(h_menu: HMENU) -> BOOL;
+        fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
+        fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
+        fn RegisterWindowMessageW(lp_string: *const u16) -> UINT;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(dw_message: DWORD, lp_data: *const NOTIFYICONDATAW) -> BOOL;
+    }
+
+    struct TrayContext {
+        state: Arc<AppState>,
+        shutdown_notify: Arc<Notify>,
+        icon_ptr: usize,
+    }
+
+    static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static LAST_OPEN_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn write_tip(buf: &mut [u16; 128], text: &str) {
+        buf.fill(0);
+        for (i, ch) in text.encode_utf16().take(127).enumerate() {
+            buf[i] = ch;
+        }
+    }
+
+    fn make_nid(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as DWORD,
+            h_wnd: hwnd,
+            u_id: TRAY_ICON_ID,
+            u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            u_callback_message: WM_TRAYICON,
+            h_icon: hicon,
+            sz_tip: [0u16; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0u16; 256],
+            u_timeout_or_version: 0,
+            sz_info_title: [0u16; 64],
+            dw_info_flags: 0,
+            guid_item: GUID {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0u8; 8],
+            },
+            h_balloon_icon: ptr::null_mut(),
+        };
+        write_tip(&mut nid.sz_tip, tip);
+        nid
+    }
+
+    fn current_tip(state: &AppState) -> &'static str {
+        if state.enabled.load(Ordering::Relaxed) {
+            "Exo Switch — Proxy Running (127.0.0.1:8791)"
+        } else {
+            "Exo Switch — Proxy Paused (127.0.0.1:8791)"
+        }
+    }
+
+    fn load_embedded_tray_icon() -> HICON {
+        let ico_path = crate::config::data_dir().join("exo-switch.ico");
+        let _ = std::fs::create_dir_all(crate::config::data_dir());
+        let needs_write = std::fs::metadata(&ico_path)
+            .map(|m| m.len() != crate::FAVICON_ICO.len() as u64)
+            .unwrap_or(true);
+        if needs_write {
+            let _ = std::fs::write(&ico_path, crate::FAVICON_ICO);
+        }
+        let wide_path = to_wide(&ico_path.to_string_lossy());
+        let handle = unsafe {
+            LoadImageW(
+                ptr::null_mut(),
+                wide_path.as_ptr(),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+        };
+        if !handle.is_null() {
+            handle as HICON
+        } else {
+            unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+        }
+    }
+
+    fn open_window_debounced() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = LAST_OPEN_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 750 {
+            return;
+        }
+        LAST_OPEN_MS.store(now, Ordering::Relaxed);
+        crate::launch_app_window();
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND) {
+        let Some(ctx) = TRAY_CTX.get() else {
+            return;
+        };
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+
+        let is_enabled = ctx.state.enabled.load(Ordering::Relaxed);
+        let lbl_open = to_wide("Open Exo Switch");
+        let lbl_toggle = to_wide(if is_enabled {
+            "Pause Proxy"
+        } else {
+            "Resume Proxy"
+        });
+        let lbl_quit = to_wide("Quit Exo Switch");
+
+        AppendMenuW(hmenu, MF_STRING, CMD_OPEN, lbl_open.as_ptr());
+        SetMenuDefaultItem(hmenu, CMD_OPEN as UINT, 0);
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE, lbl_toggle.as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(hmenu, MF_STRING, CMD_QUIT, lbl_quit.as_ptr());
+
+        SetForegroundWindow(hwnd);
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(hmenu);
+
+        match cmd {
+            CMD_OPEN => open_window_debounced(),
+            CMD_TOGGLE => {
+                let prev = ctx.state.enabled.load(Ordering::Relaxed);
+                ctx.state.enabled.store(!prev, Ordering::Relaxed);
+                ctx.state.emit_event(
+                    "proxy_toggle",
+                    serde_json::json!({ "enabled": !prev }),
+                );
+                let nid = make_nid(hwnd, ctx.icon_ptr as HICON, current_tip(&ctx.state));
+                Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+            CMD_QUIT => {
+                let nid = make_nid(hwnd, ptr::null_mut(), "");
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                ctx.shutdown_notify.notify_waiters();
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: UINT,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        let taskbar_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            if let Some(ctx) = TRAY_CTX.get() {
+                let nid = make_nid(hwnd, ctx.icon_ptr as HICON, current_tip(&ctx.state));
+                Shell_NotifyIconW(NIM_ADD, &nid);
+            }
+            return 0;
+        }
+
+        match msg {
+            WM_TRAYICON => {
+                let event = (l_param as u32) & 0xFFFF;
+                match event {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_window_debounced(),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd),
+                    _ => {}
+                }
+                0
+            }
+            WM_DESTROY => {
+                let nid = make_nid(hwnd, ptr::null_mut(), "");
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        }
+    }
+
+    pub fn run_tray_loop(state: Arc<AppState>, shutdown_notify: Arc<Notify>) {
+        unsafe {
+            let hinstance = GetModuleHandleW(ptr::null());
+            let class_name = to_wide("ExoSwitchTrayWindowClass");
+            let window_title = to_wide("Exo Switch Tray");
+
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfn_wnd_proc: Some(tray_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinstance,
+                h_icon: ptr::null_mut(),
+                h_cursor: ptr::null_mut(),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                window_title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinstance,
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+
+            let tb_msg_name = to_wide("TaskbarCreated");
+            WM_TASKBAR_CREATED.store(RegisterWindowMessageW(tb_msg_name.as_ptr()), Ordering::Relaxed);
+
+            let hicon = load_embedded_tray_icon();
+            let _ = TRAY_CTX.set(TrayContext {
+                state: state.clone(),
+                shutdown_notify,
+                icon_ptr: hicon as usize,
+            });
+
+            let nid = make_nid(hwnd, hicon, current_tip(&state));
+            Shell_NotifyIconW(NIM_ADD, &nid);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let del_nid = make_nid(hwnd, ptr::null_mut(), "");
+            Shell_NotifyIconW(NIM_DELETE, &del_nid);
+            if !hicon.is_null() {
+                DestroyIcon(hicon);
+            }
+        }
+    }
+}

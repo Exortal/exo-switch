@@ -1,0 +1,35 @@
+{
+  "initialized": true,
+  "onboarding_seen": true,
+  "default_provider": "openai",
+  "cooldown_seconds": 60,
+  "turn_limit_max": 80,
+  "turn_limit_keep_recent": 30,
+  "max_retries": 10,
+  "wire_via_proxy": true,
+  "restart_codex_on_switch": true,
+  "auto_failover": true,
+  "strict_model_failover": true,
+  "failover_queue": [],
+  "circuit_failure_threshold": 3,
+  "circuit_cooldown_seconds": 90,
+  "privacy_filter_enabled": false,
+  "update_repo": "your-username/exo-switch",
+  "providers": {
+    "openai": {
+      "name": "OpenAI",
+      "sub": "api.openai.com",
+      "base_url": "https://api.openai.com/v1",
+      "env_key": "OPENAI_API_KEY",
+      "accent": "#10A37F",
+      "keys": [
+        "REPLACE_WITH_YOUR_API_KEY"
+      ],
+      "default_model": "gpt-5.4",
+      "fallback_model": "",
+      "extra_headers": {},
+      "protocol": "auto",
+      "mirror_urls": []
+    }
+  }
+}

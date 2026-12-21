@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g., v1.2.0). Leave empty to read from Cargo.toml.'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Build, package, and verify checksums without publishing a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build, Package & Publish Release (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version & tag
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+          } else {
+            throw "Could not parse version from Cargo.toml"
+          }
+          $tag = if ("${{ github.event_name }}" -eq "push") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            "${{ inputs.tag }}"
+          } else {
+            "v$cargoVer"
+          }
+          $ver = $tag.TrimStart('v', 'V')
+          if ($ver -ne $cargoVer) {
+            Write-Warning "Tag version ($ver) differs from Cargo.toml ($cargoVer)."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release: tag=$tag version=$ver"
+
+      - name: Security & secret hygiene audit
+        shell: pwsh
+        run: |
+          $patterns = @('sk-proj-', 'sk-ant-', 'sk-or-v1-', 'AIzaSy', 'ghp_', 'AKIA[0-9A-Z]{16}')
+          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1 |
+            Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
+          foreach ($f in $files) {
+            $txt = Get-Content -Raw -LiteralPath $f.FullName -ErrorAction SilentlyContinue
+            foreach ($p in $patterns) {
+              if ($txt -match $p) {
+                throw "Secret hygiene check failed: $($f.FullName) matched $p"
+              }
+            }
+          }
+          Write-Host "Hygiene audit passed: zero leaked keys."
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build LTO-optimized Windows release binary
+        run: cargo build --release
+
+      - name: Package release artifacts & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $exeSrc = "target\release\exo-switch.exe"
+          if (-not (Test-Path $exeSrc)) { throw "Missing $exeSrc" }
+
+          # Standalone binary for in-app auto-updater
+          Copy-Item $exeSrc "dist\exo-switch.exe" -Force
+
+          # Portable zip bundle with binary, icon, shortcuts, and config templates
+          $stage = "dist\stage\exo-switch-$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
+          Copy-Item $exeSrc "$stage\exo-switch.exe" -Force
+          if (Test-Path "assets\icon.ico") { Copy-Item "assets\icon.ico" "$stage\assets\icon.ico" -Force }
+          Copy-Item "install-shortcuts.bat" "$stage\" -Force
+          Copy-Item ".env.example" "$stage\" -Force
+          Copy-Item "proxy_config.example.json" "$stage\" -Force
+          Copy-Item "README.md" "$stage\" -Force
+          Copy-Item "LICENSE" "$stage\" -Force
+
+          $zipPath = "dist\exo-switch-v$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force "dist\stage"
+
+          # Generate SHA256SUMS.txt
+          $checksumLines = @()
+          foreach ($art in @("exo-switch.exe", "exo-switch-v$ver-windows-x64.zip")) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$art").Hash.ToLower()
+            $checksumLines += "$h  $art"
+          }
+          $checksumLines -join "`n" | Set-Content -Path "dist\SHA256SUMS.txt" -NoNewline -Encoding UTF8
+          Write-Host "=== SHA256SUMS.txt ==="
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Generate structured release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          $sums = Get-Content -Raw "dist\SHA256SUMS.txt"
+
+          $notes = @"
+          # Exo Switch $tag
+
+          High-performance native Rust AI proxy & multi-tool provider switcher for **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **DeepSeek Harness**.
+
+          ![Exo Switch Providers & Health](https://raw.githubusercontent.com/$repo/$tag/assets/screenshots/01-providers-health.png)
+
+          ### Highlights
+          - **429 Rate-Limit Absorption:** Dedicated rate-limit retry budget (up to 30 retries / 180s), full `Retry-After` / `retry-after-ms` / `x-ratelimit-reset-requests` parsing, and shared `pacer_backoff` so rate limits never leak to Codex.
+          - **Strict Verified-Live Failover:** Automatic failover only routes to backups proven `online` + `ok` for the exact requested model, with live runtime failure writeback into probe states.
+          - **Hard Anti-Luna Guard:** Blocks banned Luna models across outbound requests, inbound headers, SSE streams, and JSON responses (including malformed SSE frames).
+          - **Native Local Usage Analytics:** Zero-allocation 48-byte `CompactEvent` engine parsing Codex, Claude, Gemini, and Exo Switch proxy logs with hourly/daily charts and 53-week heatmaps.
+          - **Built-In Auto-Updater:** Checks GitHub Releases, verifies `SHA256SUMS.txt` in pure Rust, and atomically replaces `exo-switch.exe` on restart.
+
+          ### Upgrade & Install
+          - **Existing users:** Open **Exo Switch** → click the version pill in the top bar → **Download, Verify & Restart**.
+          - **Fresh install:** Download `exo-switch-v$ver-windows-x64.zip`, extract, and run `exo-switch.exe` (or run `install-shortcuts.bat` for Desktop & Start Menu shortcuts).
+
+          ### SHA-256 Checksums
+          ``````text
+          $sums
+          ``````
+          "@
+          $notes | Set-Content -Path "dist\RELEASE_NOTES.md" -Encoding UTF8
+
+      - name: Upload build artifacts (always available for inspection & dry runs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: exo-switch-${{ steps.meta.outputs.tag }}-windows-x64
+          path: |
+            dist/exo-switch.exe
+            dist/exo-switch-v${{ steps.meta.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.dry_run != true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Exo Switch ${{ steps.meta.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          files: |
+            dist/exo-switch.exe
+            dist/exo-switch-v${{ steps.meta.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.txt
