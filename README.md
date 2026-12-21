@@ -1,17 +1,17 @@
-<div align="center">
+﻿<div align="center">
 
 <img src="assets/icon.png" alt="Exo Switch Icon" width="84" height="84" />
 
 # Exo Switch
 
-**High-availability local AI proxy, multi-tool provider switcher, and token analytics dashboard for Windows — built in native Rust.**
+**High-availability local AI proxy, multi-tool provider switcher, and token analytics dashboard for Windows â€” built in native Rust.**
 
 [![Version](https://img.shields.io/badge/version-1.2.0-E86A33?style=for-the-badge)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows11&logoColor=white)](#installation--reproducible-build)
 [![Rust](https://img.shields.io/badge/Rust-Native%20LTO-F74C00?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 
-[Why Exo Switch](#-exo-switch-vs-cc-switcher) · [Screenshots](#-interface--live-workflows) · [Quick Start](#-installation--reproducible-build) · [Auto-Updates](#-sha-256-verified-auto-updates) · [Security & Paths](#-security-privacy--exact-file-paths) · [Troubleshooting](#-troubleshooting)
+[Why Exo Switch](#-exo-switch-vs-cc-switcher) Â· [Screenshots](#-interface--live-workflows) Â· [Quick Start](#-installation--reproducible-build) Â· [Auto-Updates](#-sha-256-verified-auto-updates) Â· [Security & Paths](#-security-privacy--exact-file-paths) Â· [Troubleshooting](#-troubleshooting)
 
 </div>
 
@@ -29,7 +29,7 @@ Exo Switch sits on `127.0.0.1:8791` as a zero-overhead Rust proxy (`axum` + `req
     </td>
     <td width="50%" valign="top">
       <h3>Strict Verified-Live Failover &amp; Circuit Breaker</h3>
-      Never fails over into a dead or unprobed backup. Backup candidates must have a verified <code>online</code>/<code>degraded</code> probe state and an <code>ok</code> model result. Live runtime failures write back into <code>probe_states</code> immediately and trip an exponential circuit breaker (<code>90s → 6m → 18m → 1h</code>).
+      Never fails over into a dead or unprobed backup. Backup candidates must have a verified <code>online</code>/<code>degraded</code> probe state and an <code>ok</code> model result. Live runtime failures write back into <code>probe_states</code> immediately and trip an exponential circuit breaker (<code>90s â†’ 6m â†’ 18m â†’ 1h</code>).
     </td>
   </tr>
   <tr>
@@ -38,14 +38,14 @@ Exo Switch sits on `127.0.0.1:8791` as a zero-overhead Rust proxy (`axum` + `req
       Blocks silent upstream model swaps (e.g., routing a frontier model request to a downgraded <code>luna</code> model) across outbound payloads, response headers, bridged/native/forced SSE streams (including malformed SSE frames), JSON responses, and <code>/v1/models</code> filtering.
     </td>
     <td width="50%" valign="top">
-      <h3>Responses ↔ Chat Completions Bridge &amp; Context Shaping</h3>
+      <h3>Responses â†” Chat Completions Bridge &amp; Context Shaping</h3>
       Translates OpenAI Responses API traffic seamlessly for Chat Completions-only upstreams, trims oversized multi-turn history via configurable <code>turn_limit_max</code> / <code>turn_limit_keep_recent</code>, and optionally redacts outbound secrets (<code>sk-</code>, <code>ghp_</code>, AWS keys, JWTs).
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <h3>Native Multi-Tool Token &amp; Cost Analytics</h3>
-      Reads historical local session logs from Codex, Claude, Gemini, and Exo Switch's own proxy log (<code>src/usage_sync.rs</code>) to reconstruct all-time token burn, cache hit rates, and estimated API cost — including sessions from before you installed Exo Switch.
+      Reads historical local session logs from Codex, Claude, Gemini, and Exo Switch's own proxy log (<code>src/usage_sync.rs</code>) to reconstruct all-time token burn, cache hit rates, and estimated API cost â€” including sessions from before you installed Exo Switch.
     </td>
     <td width="50%" valign="top">
       <h3>Ultra-Low Footprint Native Rust + System Tray</h3>
@@ -73,7 +73,7 @@ Track total requests, failover events, bridged protocol calls, redacted secrets,
 </p>
 
 ### 3. Native Token, Cache Hit & Cost Analytics
-Inspect hourly, daily, or 53-week heatmap breakdowns across Codex, Claude, Gemini, and Exo Proxy logs — with fresh vs. cached input splits and per-request TTFT.
+Inspect hourly, daily, or 53-week heatmap breakdowns across Codex, Claude, Gemini, and Exo Proxy logs â€” with fresh vs. cached input splits and per-request TTFT.
 
 <p align="center">
   <img src="assets/screenshots/03-tokens-analytics.png" alt="Exo Switch Token and Cache Analytics" width="96%" />
@@ -96,9 +96,9 @@ Both tools help Windows developers manage AI coding providers, but they solve fu
 | :--- | :--- | :--- |
 | **Local Routing Proxy** | Built-in `127.0.0.1:8791` OpenAI-compatible Rust proxy (`axum` + `reqwest`) with live SSE dashboard | Config-file switcher (traffic goes directly to upstream unless manually proxied) |
 | **429 Rate-Limit Absorption** | Dedicated 30-retry / 180s absorption loop, full `Retry-After` / reset header parsing, shared pacer backoff, multi-key rotation | Surface upstream `429` directly to the coding client |
-| **Failover & Circuit Breaker** | Strict verified-live failover (`online`/`degraded` + `ok` model probe required), live failure writeback, exponential breaker (`90s → 1h`) | Manual provider switching when an endpoint goes down |
+| **Failover & Circuit Breaker** | Strict verified-live failover (`online`/`degraded` + `ok` model probe required), live failure writeback, exponential breaker (`90s â†’ 1h`) | Manual provider switching when an endpoint goes down |
 | **Silent Downgrade Protection** | Hard **Anti-Luna Guard** across 7 request/stream/response checkpoints | None |
-| **Protocol & Context Control** | Automatic Responses API ↔ Chat Completions bridge + configurable turn-limit history trimming | None |
+| **Protocol & Context Control** | Automatic Responses API â†” Chat Completions bridge + configurable turn-limit history trimming | None |
 | **Outbound Secret Redaction** | Optional regex masking for `sk-`, `ghp_`, AWS keys, and JWTs before leaving localhost | None |
 | **Multi-Tool Wiring** | One-click wiring for Codex (`config.toml` + automatic first-time backup), Claude Code, OpenCode, Gemini CLI, DeepSeek Harness | Primarily Claude Code / Codex config management |
 | **Historical Token Analytics** | Native local log scanner across Codex, Claude, Gemini, and Exo Proxy logs (including pre-install history) | Built-in usage viewer for supported tool logs |
@@ -109,7 +109,7 @@ Both tools help Windows developers manage AI coding providers, but they solve fu
 
 ## Installation & Reproducible Build
 
-### Option A — Download a Prebuilt Release (Windows x64)
+### Option A â€” Download a Prebuilt Release (Windows x64)
 1. Download `exo-switch.exe` (or `exo-switch-v1.2.0-windows-x64.zip`) and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
 2. Verify the checksum in PowerShell:
    ```powershell
@@ -118,7 +118,7 @@ Both tools help Windows developers manage AI coding providers, but they solve fu
    ```
 3. Run `exo-switch.exe`. The app launches its Liquid Glass desktop window, binds `http://127.0.0.1:8791`, and stays in the Windows System Tray when closed.
 
-### Option B — Build from Source (Reproducible Release Profile)
+### Option B â€” Build from Source (Reproducible Release Profile)
 **Prerequisites:** Windows 10/11 x64, [Rust toolchain](https://rustup.rs) (MSVC), and Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
 
 ```powershell
@@ -139,7 +139,7 @@ cargo build --release --locked
 
 Exo Switch includes a minimal, zero-extra-dependency updater (`src/updater.rs`):
 
-1. **Configure Repository:** Set `EXO_SWITCH_REPO=owner/repo` in your environment or enter `owner/repo` under **Wiring & Engine → Auto-Updates (GitHub Releases)**.
+1. **Configure Repository:** Set `EXO_SWITCH_REPO=owner/repo` in your environment or enter `owner/repo` under **Wiring & Engine â†’ Auto-Updates (GitHub Releases)**.
 2. **Version Check (`GET /_api/update/check`):** Queries `https://api.github.com/repos/<owner>/<repo>/releases/latest` with clean graceful fallbacks if offline, unconfigured, `404` (no releases yet), or GitHub API rate-limited (`403`/`429`).
 3. **Cryptographic Verification (`POST /_api/update/apply`):**
    - Enforces a strict HTTPS download host allowlist (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`).
@@ -156,6 +156,16 @@ Exo Switch includes a minimal, zero-extra-dependency updater (`src/updater.rs`):
 - **Sanitized Placeholder Token:** Wired coding clients send a local placeholder bearer token (`EXO_PROXY_KEY`, default `exo-local-proxy`) that `src/proxy.rs` strips before forwarding to the selected upstream with your real key.
 - **First-Time Config Backup:** Before wiring `~/.codex/config.toml`, Exo Switch creates a one-time backup at `~/ExoProxy/codex_config.backup.toml` that you can restore in one click.
 
+> [!NOTE]
+> **Windows SmartScreen & VirusTotal False Positives**
+>
+> `exo-switch.exe` is currently unsigned, and because it is a stripped native Rust binary that binds a local HTTP proxy (`127.0.0.1:8791`), updates local CLI configs, and includes a self-updater, Windows SmartScreen ("Unknown publisher") or a few heuristic/ML engines on VirusTotal may flag it.
+>
+> Every release is verifiable end-to-end:
+> - **Built publicly by GitHub Actions:** Prebuilt binaries are compiled directly on GitHub's clean `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) — never uploaded from a personal machine.
+> - **Reproducible checksums:** Verify `Get-FileHash .\exo-switch.exe -Algorithm SHA256` against `SHA256SUMS.txt` and the public Actions build log for that release tag.
+> - **Build from source:** Inspect the codebase and run `cargo build --release` locally if you prefer to compile your own binary.
+
 <details>
 <summary><strong>Exact File Paths &amp; Wired Client Targets</strong></summary>
 
@@ -166,7 +176,7 @@ Exo Switch includes a minimal, zero-extra-dependency updater (`src/updater.rs`):
 | Usage Stats Cache | `~/ExoProxy/usage_stats.json` |
 | Proxy Request Event Log | `~/ExoProxy/proxy_events.jsonl` |
 | Rotating Engine Trace (2 MB cap) | `~/ExoProxy/turbo_trace.log` |
-| Codex Config &amp; Backup | `~/.codex/config.toml` · `~/ExoProxy/codex_config.backup.toml` |
+| Codex Config &amp; Backup | `~/.codex/config.toml` Â· `~/ExoProxy/codex_config.backup.toml` |
 | Claude Code Wiring | `~/.claude/settings.json` |
 | OpenCode Wiring | `~/.config/opencode/opencode.json` |
 | Gemini CLI Wiring | `~/.gemini/.env` |
@@ -188,7 +198,7 @@ EXO_SWITCH_PORT=8791
 EXO_PROXY_KEY=exo-local-proxy
 
 # GitHub repository for SHA-256 verified auto-updates (owner/repo)
-EXO_SWITCH_REPO=your-github-username/exo-switch
+EXO_SWITCH_REPO=Exortal/exo-switch
 ```
 
 </details>
@@ -199,7 +209,7 @@ EXO_SWITCH_REPO=your-github-username/exo-switch
 
 This repository ships with both GitHub Actions automation and a local PowerShell release CLI:
 
-- **Continuous Integration (`.github/workflows/ci.yml`):** Runs on every push/PR to `main` — audits the repo for leaked keys or personal paths and verifies a clean Windows release build.
+- **Continuous Integration (`.github/workflows/ci.yml`):** Runs on every push/PR to `main` â€” audits the repo for leaked keys or personal paths and verifies a clean Windows release build.
 - **Automated Releases (`.github/workflows/release.yml`):** Triggers on `v*.*.*` tags or manual `workflow_dispatch` (including a `dry_run` mode). Builds `exo-switch.exe` with fat LTO, packages `exo-switch-v<version>-windows-x64.zip`, generates `SHA256SUMS.txt` and structured `RELEASE_NOTES.md`, uploads workflow artifacts, and publishes the GitHub Release via `softprops/action-gh-release@v2`.
 - **Local CLI Release (`scripts/release.ps1`):** Supports `-DryRun` for local pre-flight hygiene + build + checksum verification before publishing with `gh release create`.
 
@@ -224,7 +234,7 @@ Exo Switch absorbs up to 30 `429` responses (180 seconds wall-clock) on the prim
 <details>
 <summary><strong>Auto-Updater reports "Rate limited" or "Not configured"</strong></summary>
 
-GitHub's unauthenticated REST API allows 60 requests/hour per IP. Wait briefly or click **View on GitHub ↗** to download manually. If it reports "Not configured", enter `owner/repo` in **Wiring & Engine → Auto-Updates** or set `EXO_SWITCH_REPO`.
+GitHub's unauthenticated REST API allows 60 requests/hour per IP. Wait briefly or click **View on GitHub â†—** to download manually. If it reports "Not configured", enter `owner/repo` in **Wiring & Engine â†’ Auto-Updates** or set `EXO_SWITCH_REPO`.
 
 </details>
 
