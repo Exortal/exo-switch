@@ -1,9 +1,9 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Exo Switch — Codex & Proxy</title>
+<title>Exo Switch â€” Codex & Proxy</title>
 <link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
 <link rel="icon" type="image/x-icon" href="/favicon.ico" />
 <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin />
@@ -514,7 +514,8 @@
   }
 
   /* VIEW 3: WIRING & ENGINE */
-  .page-pad { padding: 18px 22px; height: 100%; display: flex; flex-direction: column; gap: 14px; }
+  .page-pad { padding: 18px 22px 28px; height: 100%; display: flex; flex-direction: column; gap: 14px; }
+  .page-pad > * { flex-shrink: 0; }
   .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
   .wire-card {
     background: linear-gradient(180deg, rgba(25, 29, 38, 0.78), rgba(18, 21, 28, 0.74));
@@ -728,7 +729,7 @@
     .key-banner-form input { width: 100%; }
   }
 
-  /* Token & Usage Analytics View — Exo Switch Liquid Glass Edition */
+  /* Token & Usage Analytics View â€” Exo Switch Liquid Glass Edition */
   .tokens-page {
     padding: 18px 22px 26px; height: 100%; display: flex; flex-direction: column;
   }
@@ -1204,7 +1205,7 @@
           <div class="panel-head">
             <div class="panel-head-left">
               <h3>Model Usage</h3>
-              <span class="panel-sub">Selected counts requests · Actual calls track real upstream model (retries & swaps reconciled)</span>
+              <span class="panel-sub">Selected counts requests Â· Actual calls track real upstream model (retries & swaps reconciled)</span>
             </div>
             <div class="panel-head-right">
               <span class="tag t-codex" id="kpiSyncBadge">Synced: -</span>
@@ -1353,7 +1354,7 @@
               <button class="ua-kpi-tab active" data-metric="tokens" type="button" onclick="setUaMetric('tokens')">
                 <div class="ua-kpi-name">Tokens Processed</div>
                 <div class="ua-kpi-num" id="uaKpiTok">0</div>
-                <div class="ua-kpi-sub" id="uaKpiTokSub">In 0 · Out 0</div>
+                <div class="ua-kpi-sub" id="uaKpiTokSub">In 0 Â· Out 0</div>
               </button>
               <button class="ua-kpi-tab" data-metric="cache" type="button" onclick="setUaMetric('cache')">
                 <div class="ua-kpi-name">Cache Hit Rate</div>
@@ -1364,7 +1365,7 @@
 
             <div class="ua-stage">
               <div class="ua-stage-head">
-                <span class="ua-stage-title" id="uaStageTitle">Tokens · hourly</span>
+                <span class="ua-stage-title" id="uaStageTitle">Tokens Â· hourly</span>
                 <span class="ua-stage-meta" id="uaStageMeta">Loading local session &amp; proxy logs...</span>
               </div>
               <div id="uaVizContainer"></div>
@@ -1598,7 +1599,7 @@
 
   <!-- Footer -->
   <footer class="footer">
-    <span id="footerStatus">Connected · Stays in system tray on close</span>
+    <span id="footerStatus">Connected Â· Stays in system tray on close</span>
     <span id="footerPath">~/.codex/config.toml</span>
   </footer>
 </div>
@@ -1686,14 +1687,14 @@
     <div class="modal-head">
       <div>
         <h3 style="margin:0;font-size:16px">Exo Switch Updates</h3>
-        <div style="font-size:12px;color:var(--text-3);margin-top:2px" id="updSub">GitHub Releases · SHA-256 verified self-updater</div>
+        <div style="font-size:12px;color:var(--text-3);margin-top:2px" id="updSub">GitHub Releases Â· SHA-256 verified self-updater</div>
       </div>
-      <button class="btn btn-ghost icon-btn" onclick="closeUpdateModal()">✕</button>
+      <button class="btn btn-ghost icon-btn" onclick="closeUpdateModal()">âœ•</button>
     </div>
     <div style="padding:16px 18px">
       <div class="update-meta-grid">
         <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.2.0</div></div>
-        <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">—</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">â€”</div></div>
         <div class="update-meta-card"><div class="um-lbl">Verification</div><div class="um-val" id="updVerify" style="color:var(--green)">SHA-256</div></div>
       </div>
       <div id="updStatusMsg" style="font-size:13px;color:var(--text-1);margin-bottom:12px;line-height:1.45">Click Check Now to query GitHub Releases.</div>
@@ -1702,7 +1703,7 @@
         <div class="update-notes" id="updNotes"></div>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-        <a id="updReleaseLink" href="#" target="_blank" rel="noopener" style="display:none;font-size:12px;color:var(--accent);text-decoration:none">View on GitHub ↗</a>
+        <a id="updReleaseLink" href="#" target="_blank" rel="noopener" style="display:none;font-size:12px;color:var(--accent);text-decoration:none">View on GitHub â†—</a>
         <div style="display:flex;gap:8px;margin-left:auto">
           <button class="btn btn-sm" id="btnCheckUpd" onclick="checkForUpdates(true)">Check Now</button>
           <button class="btn btn-sm btn-primary" id="btnApplyUpd" style="display:none" onclick="applyAppUpdate()">Download, Verify &amp; Restart</button>
@@ -1800,10 +1801,10 @@ function computeProviderFooter(p) {
     const ok = Object.values(pr.model_results).filter(r => r.state === 'ok').length;
     return `${ok}/${mCount || Object.keys(pr.model_results).length} live OK`;
   }
-  if (mCount > 0) return `${mCount} models${pr.latency_ms ? ' · ' + pr.latency_ms + 'ms' : ''}`;
+  if (mCount > 0) return `${mCount} models${pr.latency_ms ? ' Â· ' + pr.latency_ms + 'ms' : ''}`;
   if (pr.state === 'scanning') return 'Scanning catalog...';
   if (pr.state && pr.state !== 'idle') return (pr.detail || '').slice(0, 44);
-  return `${p.key_count} key${p.key_count === 1 ? '' : 's'} · ready`;
+  return `${p.key_count} key${p.key_count === 1 ? '' : 's'} Â· ready`;
 }
 
 function switchView(name) {
@@ -2025,12 +2026,12 @@ function renderInspector(inPlaceModels = false) {
   document.getElementById('btnVerifyId').disabled = !p.key_count;
   document.getElementById('detUrl').textContent = p.base_url;
   document.getElementById('detRoute').textContent = p.route;
-  document.getElementById('detEnv').textContent = `${p.env_key || 'ENV'} · ${p.key_count} key${p.key_count===1?'':'s'}`;
+  document.getElementById('detEnv').textContent = `${p.env_key || 'ENV'} Â· ${p.key_count} key${p.key_count===1?'':'s'}`;
 
   const stEl = document.getElementById('detStatus');
   stEl.textContent = b.label; stEl.className = 'tag ' + b.cls;
   document.getElementById('detLatency').textContent = pr.latency_ms > 0
-    ? `${pr.latency_ms} ms · ${pr.checked_at || ''}`
+    ? `${pr.latency_ms} ms Â· ${pr.checked_at || ''}`
     : (pr.checked_at ? `Checked ${pr.checked_at}` : 'Not scanned');
 
   document.getElementById('btnActivate').textContent = p.is_codex_active ? `Re-apply ${p.name}` : `Activate ${p.name}`;
@@ -2064,15 +2065,15 @@ function renderInspector(inPlaceModels = false) {
     const sw = vals.filter(r => r.state === 'mismatch').length;
     const rl = vals.filter(r => r.state === 'ratelimit').length;
     const fl = vals.filter(r => !['ok','mismatch','ratelimit','testing'].includes(r.state)).length;
-    dTitle.textContent = `Live Test${pr.checked_at ? ' · ' + pr.checked_at : ''}`;
-    dBody.textContent = `${ok} live OK, ${sw} swapped, ${rl} rate-limited, ${fl} failed.${pr.test_aborted ? ' — ' + pr.test_aborted : ''}`;
+    dTitle.textContent = `Live Test${pr.checked_at ? ' Â· ' + pr.checked_at : ''}`;
+    dBody.textContent = `${ok} live OK, ${sw} swapped, ${rl} rate-limited, ${fl} failed.${pr.test_aborted ? ' â€” ' + pr.test_aborted : ''}`;
     diag.style.borderLeftColor = ok > 0 ? 'var(--green)' : (sw > 0 || rl > 0 ? 'var(--amber)' : 'var(--red)');
   } else if (p.key_count === 0) {
     dTitle.textContent = 'Setup';
     dBody.textContent = `Add an API key above or via Edit / Keys to scan models on ${p.name}.`;
     diag.style.borderLeftColor = 'var(--brand)';
   } else {
-    dTitle.textContent = `Catalog${pr.checked_at ? ' · ' + pr.checked_at : ''}`;
+    dTitle.textContent = `Catalog${pr.checked_at ? ' Â· ' + pr.checked_at : ''}`;
     dBody.textContent = pr.detail || 'Not scanned yet.';
     diag.style.borderLeftColor = 'var(--text-3)';
   }
@@ -2317,7 +2318,7 @@ function applyUaCustomRange() {
   UA.range = 'custom';
   if (!UA.end) UA.end = UA.start;
   document.querySelectorAll('#uaPresets .ua-preset-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('uaRangeLabel').textContent = UA.start === UA.end ? UA.start : `${UA.start} → ${UA.end}`;
+  document.getElementById('uaRangeLabel').textContent = UA.start === UA.end ? UA.start : `${UA.start} â†’ ${UA.end}`;
   closeUaPops();
   fetchUsageAnalytics(true);
 }
@@ -2338,7 +2339,7 @@ function applyUaFilters() {
   const active = !!(UA.provider || UA.model);
   document.getElementById('uaFilterBtn').classList.toggle('active', active);
   document.getElementById('uaFilterLabel').textContent = active
-    ? [UA.provider, UA.model].filter(Boolean).join(' · ')
+    ? [UA.provider, UA.model].filter(Boolean).join(' Â· ')
     : 'Provider / Model';
   fetchUsageAnalytics(true);
 }
@@ -2422,9 +2423,9 @@ function renderTokens() {
   document.getElementById('uaKpiCost').textContent = fmtUsd(s.total_cost || 0);
   document.getElementById('uaKpiCostSub').textContent = s.avg_ttft_ms ? `Avg latency ${s.avg_ttft_ms >= 1000 ? (s.avg_ttft_ms / 1000).toFixed(1) + 's' : s.avg_ttft_ms + 'ms'}` : 'Estimated API value';
   document.getElementById('uaKpiReqs').textContent = fmtTokExact(s.total_requests || 0);
-  document.getElementById('uaKpiReqsSub').textContent = `${s.success_rate ?? 100}% success · ${s.failed_requests || 0} failed`;
+  document.getElementById('uaKpiReqsSub').textContent = `${s.success_rate ?? 100}% success Â· ${s.failed_requests || 0} failed`;
   document.getElementById('uaKpiTok').textContent = fmtTokSmart(s.total_tokens || 0);
-  document.getElementById('uaKpiTokSub').textContent = `Fresh ${fmtTokSmart(s.fresh_input || 0)} · Out ${fmtTokSmart(s.output_tokens || 0)}`;
+  document.getElementById('uaKpiTokSub').textContent = `Fresh ${fmtTokSmart(s.fresh_input || 0)} Â· Out ${fmtTokSmart(s.output_tokens || 0)}`;
   document.getElementById('uaKpiCache').textContent = `${Number(s.cache_hit_rate || 0).toFixed(1)}%`;
   document.getElementById('uaKpiCacheSub').textContent = `${fmtTokSmart(s.cached_input || 0)} cached tokens`;
 
@@ -2456,10 +2457,10 @@ function renderUaViz() {
   const mode = d.chart_mode || 'hourly';
   const mTitle = { cost: 'Est. Cost', requests: 'Requests', tokens: 'Tokens', cache: 'Cache Hit Rate' }[metric] || 'Tokens';
   const modeLbl = mode === 'heatmap' ? '53-week heatmap' : (mode === 'hourly' ? 'hourly' : 'daily');
-  document.getElementById('uaStageTitle').textContent = `${mTitle} · ${modeLbl}`;
+  document.getElementById('uaStageTitle').textContent = `${mTitle} Â· ${modeLbl}`;
   document.getElementById('uaStageMeta').textContent = mode === 'heatmap'
-    ? `${d.start_date} – ${d.end_date} · ${fmtTokSmart(d.summary?.total_tokens || 0)} tokens · Click any day to inspect`
-    : `${d.start_date}${d.end_date && d.end_date !== d.start_date ? ' – ' + d.end_date : ''} · ${d.sync?.files_scanned || 0} log files synced`;
+    ? `${d.start_date} â€“ ${d.end_date} Â· ${fmtTokSmart(d.summary?.total_tokens || 0)} tokens Â· Click any day to inspect`
+    : `${d.start_date}${d.end_date && d.end_date !== d.start_date ? ' â€“ ' + d.end_date : ''} Â· ${d.sync?.files_scanned || 0} log files synced`;
 
   const el = document.getElementById('uaVizContainer');
   if (mode === 'heatmap') {
@@ -2485,7 +2486,7 @@ function renderUaViz() {
         const r = v / maxV;
         lvl = r > 0.72 ? 4 : r > 0.42 ? 3 : r > 0.16 ? 2 : 1;
       }
-      const tip = `${b.label} · ${fmtTokSmart(b.tokens)} tokens · ${fmtTokExact(b.requests)} reqs · ${fmtUsd(b.cost)} · ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
+      const tip = `${b.label} Â· ${fmtTokSmart(b.tokens)} tokens Â· ${fmtTokExact(b.requests)} reqs Â· ${fmtUsd(b.cost)} Â· ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
       return `<div class="ua-hm-cell" style="background:${pal[lvl]}" title="${esc(tip)}" onclick="drillUaDay('${esc(b.key)}')"></div>`;
     }).join('');
     el.innerHTML = `<div class="ua-hm-wrap">
@@ -2511,7 +2512,7 @@ function renderUaViz() {
     const v = metricValueOf(b, metric);
     const pct = v > 0 ? Math.max(3, Math.round((v / maxV) * 100)) : 0;
     const showLbl = (i % stepLabel === 0) || i === buckets.length - 1;
-    const tip = `${b.key} · ${fmtTokExact(b.tokens)} tokens (Fresh ${fmtTokExact(b.fresh_input)} · Cached ${fmtTokExact(b.cached_input)} · Out ${fmtTokExact(b.output_tokens)}) · ${b.requests} reqs · ${fmtUsd(b.cost)} · ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
+    const tip = `${b.key} Â· ${fmtTokExact(b.tokens)} tokens (Fresh ${fmtTokExact(b.fresh_input)} Â· Cached ${fmtTokExact(b.cached_input)} Â· Out ${fmtTokExact(b.output_tokens)}) Â· ${b.requests} reqs Â· ${fmtUsd(b.cost)} Â· ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
     const clickAttr = mode === 'daily' ? `onclick="drillUaDay('${esc(b.key)}')"` : '';
     return `<div class="ua-bcol" title="${esc(tip)}" ${clickAttr}>
       <div class="ua-chart-bar m-${metric}" style="height:${pct}%"></div>
@@ -2542,7 +2543,7 @@ function renderUaTable() {
       ? '<tr><td colspan="9" style="color:var(--text-3);text-align:center;padding:24px">No requests found in this timeframe.</td></tr>'
       : logs.map(r => {
         const sc = r.source === 'Exo Proxy' ? 'src-proxy' : (r.source === 'Claude' ? 'src-claude' : '');
-        const ttft = r.ttft_ms ? (r.ttft_ms >= 1000 ? (r.ttft_ms / 1000).toFixed(1) + 's' : r.ttft_ms + 'ms') : '—';
+        const ttft = r.ttft_ms ? (r.ttft_ms >= 1000 ? (r.ttft_ms / 1000).toFixed(1) + 's' : r.ttft_ms + 'ms') : 'â€”';
         return `<tr>
           <td style="color:var(--text-2)" title="${esc(r.date)}">${esc(r.time)}</td>
           <td><span class="ua-src-pill ${sc}">${esc(r.source)}</span></td>
@@ -2551,7 +2552,7 @@ function renderUaTable() {
           <td style="color:#FBBF24;font-weight:600">${fmtUsd(r.cost)}</td>
           <td style="color:#38BDF8" title="${fmtTokExact(r.fresh_input)}">${fmtTokSmart(r.fresh_input)}</td>
           <td style="color:var(--text)" title="${fmtTokExact(r.output_tokens)}">${fmtTokSmart(r.output_tokens)}</td>
-          <td style="color:#34D399" title="${fmtTokExact(r.cached_input)}">${r.cached_input ? fmtTokSmart(r.cached_input) : '—'}</td>
+          <td style="color:#34D399" title="${fmtTokExact(r.cached_input)}">${r.cached_input ? fmtTokSmart(r.cached_input) : 'â€”'}</td>
           <td style="color:var(--text-2)">${ttft}</td>
         </tr>`;
       }).join('');
@@ -2682,7 +2683,7 @@ async function saveQuickKey() {
   const d = await r.json();
   if (!d.ok) { toast(d.message || 'Save failed'); return; }
   inp.value = '';
-  toast(`Saved key for ${p.name} — scanning catalog...`);
+  toast(`Saved key for ${p.name} â€” scanning catalog...`);
   fetchState();
 }
 
@@ -2758,7 +2759,7 @@ async function checkBalanceSelected() {
     const d = await r.json();
     const col = d.ok ? 'var(--green)' : 'var(--amber)';
     showToolResult(
-      `<span><strong style="color:${col}">Balance: ${esc(d.display || '-')}</strong> · ${esc(d.detail || '')}</span>`
+      `<span><strong style="color:${col}">Balance: ${esc(d.display || '-')}</strong> Â· ${esc(d.detail || '')}</span>`
       + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button>`,
       col
     );
@@ -2778,7 +2779,7 @@ async function speedtestSelected(promote = false) {
     const summary = res.map(x => {
       const host = x.url.replace(/^https?:\/\//, '').split('/')[0];
       const tag = x.ok ? `${x.latency_ms}ms` : (x.status ? `HTTP ${x.status}` : 'ERR');
-      return `<span class="tag ${x.ok ? 't-online' : 't-err'}">${esc(host)}${x.is_primary ? ' ★' : ''}: ${tag}</span>`;
+      return `<span class="tag ${x.ok ? 't-online' : 't-err'}">${esc(host)}${x.is_primary ? ' â˜…' : ''}: ${tag}</span>`;
     }).join(' ');
     const best = res.find(x => x.ok);
     const canPromote = best && !best.is_primary && !promote;
@@ -2809,8 +2810,8 @@ async function verifyIdentitySelected() {
     const lbl = ok ? 'VERIFIED' : (d.verdict || 'ERROR').toUpperCase();
     showToolResult(
       `<span><strong style="color:${col}">[${esc(lbl)}]</strong> ${esc(d.requested_model)} &rarr; ${esc(d.reported_model || '-')}`
-      + (d.ttft_ms ? ` · ${d.ttft_ms}ms` : '') + (d.fingerprint ? ` · fp:${esc(d.fingerprint)}` : '')
-      + ` · ${esc(d.detail || '')}</span>`
+      + (d.ttft_ms ? ` Â· ${d.ttft_ms}ms` : '') + (d.fingerprint ? ` Â· fp:${esc(d.fingerprint)}` : '')
+      + ` Â· ${esc(d.detail || '')}</span>`
       + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button>`,
       col
     );
@@ -3004,7 +3005,7 @@ const GUIDE_STEPS = [
     sub: 'A fast, local AI proxy and multi-tool provider switcher that stays quietly in your Windows System Tray.',
     items: [
       { badge: '01', h: 'One-Click Provider Switching', p: 'Paste an API key inline on any provider and click Activate to wire Codex Desktop (or wire Claude Code, Gemini CLI, OpenCode & DeepSeek in Wiring & Engine).' },
-      { badge: '02', h: 'Add or Remove Anything', p: 'Use + Add Provider for custom relays, or hover any provider in the sidebar and click × to permanently remove ones you do not use.' },
+      { badge: '02', h: 'Add or Remove Anything', p: 'Use + Add Provider for custom relays, or hover any provider in the sidebar and click Ã— to permanently remove ones you do not use.' },
       { badge: '03', h: 'Runs Silently in System Tray', p: 'Closing this window keeps the 127.0.0.1:8791 proxy alive in the Windows tray arrow (^). Reopen anytime from the tray icon.' },
     ]
   },
@@ -3012,16 +3013,16 @@ const GUIDE_STEPS = [
     title: 'Strict Model-Aware Failover & Guards',
     sub: 'Built so your coding sessions stay alive without ever getting silently downgraded to a weaker model.',
     items: [
-      { badge: 'FO', h: 'Strict Model Lock (On by Default)', p: 'When a provider goes down, Exo Switch only fails over to backups that carry the exact same requested model — it will never downgrade gpt-6.3-astra to a worse model.' },
+      { badge: 'FO', h: 'Strict Model Lock (On by Default)', p: 'When a provider goes down, Exo Switch only fails over to backups that carry the exact same requested model â€” it will never downgrade gpt-6.3-astra to a worse model.' },
       { badge: 'CB', h: 'Automatic Circuit Breaker', p: 'Consecutive 5xx/429/network failures temporarily trip a provider circuit so requests skip dead relays immediately until cooldown expires.' },
-      { badge: 'BR', h: 'Anti-Luna Shield & Protocol Bridge', p: 'Blocks unwanted Luna downgrades and automatically translates /v1/responses ↔ /v1/chat/completions for relays that only speak chat completions.' },
+      { badge: 'BR', h: 'Anti-Luna Shield & Protocol Bridge', p: 'Blocks unwanted Luna downgrades and automatically translates /v1/responses â†” /v1/chat/completions for relays that only speak chat completions.' },
     ]
   },
   {
     title: 'Live Testing, Spoof Check & Speedtest',
     sub: 'Verify what an upstream relay actually serves before trusting it with your work.',
     items: [
-      { badge: 'ID', h: 'Verify ID (Spoof Check)', p: 'Select a model and click Verify ID to inspect the real reported model name, system fingerprint, and TTFT — catching silent swaps immediately.' },
+      { badge: 'ID', h: 'Verify ID (Spoof Check)', p: 'Select a model and click Verify ID to inspect the real reported model name, system fingerprint, and TTFT â€” catching silent swaps immediately.' },
       { badge: '$$', h: 'Balance & Mirror Speedtest', p: 'Check remaining provider credits with Balance, or add backup Mirror URLs in Edit / Keys and benchmark them with one-click Promote Fastest.' },
       { badge: 'OK', h: 'Catalog Scan & Live Probes', p: 'Click Scan Catalogs or Test All Models to see real-time latency and live health badges across every model.' },
     ]
@@ -3030,7 +3031,7 @@ const GUIDE_STEPS = [
     title: 'Traffic Telemetry, Privacy & Safe Sharing',
     sub: 'Full visibility into every request, with zero hardcoded keys so you can share the app safely.',
     items: [
-      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Traffic tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges — saved locally with zero hot-path overhead.' },
+      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Traffic tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges â€” saved locally with zero hot-path overhead.' },
       { badge: 'PR', h: 'Outbound Secret Redaction & Env Scanner', p: 'Enable Secret Redaction in Wiring & Engine to mask accidental sk-/ghp_/AWS tokens, and scan for conflicting Windows environment variables.' },
       { badge: 'EX', h: 'Safe Config Export', p: 'Export your provider list with API keys automatically stripped so friends can import your setup safely. Reopen this guide anytime via the ? button.' },
     ]
@@ -3249,7 +3250,7 @@ function connectSSE() {
     document.getElementById('footerStatus').textContent = 'Reconnecting SSE...';
   };
   es.onopen = () => {
-    document.getElementById('footerStatus').textContent = 'Connected · Stays in system tray on close';
+    document.getElementById('footerStatus').textContent = 'Connected Â· Stays in system tray on close';
     if (sseHadError) { sseHadError = false; fetchState(); }
   };
 }
@@ -3326,7 +3327,7 @@ async function checkForUpdates(showToast = false) {
     const isNewer = d.state === 'update_available';
     window._updInfo = { ...d, isNewer };
 
-    if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : '—';
+    if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : 'â€”';
     if (verEl) {
       verEl.textContent = d.checksum_url ? 'SHA-256 Ready' : (d.asset_url ? 'PE Header' : 'Manual');
       verEl.style.color = d.checksum_url ? 'var(--green)' : 'var(--text-2)';
