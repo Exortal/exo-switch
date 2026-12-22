@@ -42,7 +42,7 @@ pub fn resolved_update_repo(cfg_repo: &str) -> String {
             return trimmed.to_string();
         }
     }
-    cfg_repo.trim().to_string()
+    let t = cfg_repo.trim(); if !t.is_empty() { t.to_string() } else { "Exortal/exo-switch".to_string() }
 }
 
 pub fn base_local_url() -> String {
