@@ -1,4 +1,4 @@
-﻿name: Release
+name: Release
 
 on:
   push:
@@ -125,30 +125,69 @@ jobs:
           $sums = Get-Content -Raw "dist\SHA256SUMS.txt"
 
           $notes = @"
-          # Exo Switch $tag
+          <div align="center">
 
-          High-performance native Rust AI proxy & multi-tool provider switcher for **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **DeepSeek Harness**.
+          # Exo Switch ``$tag``
 
-          ![Exo Switch Providers & Health](https://raw.githubusercontent.com/$repo/$tag/assets/screenshots/01-providers-health.png)
+          **Native Rust Local AI Proxy & Multi-Tool Provider Switcher**  
+          *Codex Desktop · Claude Code · DeepSeek · OpenCode · Gemini CLI*
 
-          ### Highlights
-          - **429 Rate-Limit Absorption:** Dedicated rate-limit retry budget (up to 30 retries / 180s), full `Retry-After` / `retry-after-ms` / `x-ratelimit-reset-requests` parsing, and shared `pacer_backoff` so rate limits never leak to Codex.
-          - **Strict Verified-Live Failover:** Automatic failover only routes to backups proven `online` + `ok` for the exact requested model, with live runtime failure writeback into probe states.
-          - **Hard Anti-Luna Guard:** Blocks banned Luna models across outbound requests, inbound headers, SSE streams, and JSON responses (including malformed SSE frames).
-          - **Native Local Usage Analytics:** Zero-allocation 48-byte `CompactEvent` engine parsing Codex, Claude, Gemini, and Exo Switch proxy logs with hourly/daily charts and 53-week heatmaps.
-          - **Built-In Auto-Updater:** Checks GitHub Releases, verifies `SHA256SUMS.txt` in pure Rust, and atomically replaces `exo-switch.exe` on restart.
+          <p>
+            <img src="https://img.shields.io/badge/release-$tag-E86A33?style=for-the-badge" alt="Release $tag" />
+            <img src="https://img.shields.io/badge/Windows-x64-0EA5E9?style=for-the-badge&logo=windows" alt="Windows x64" />
+            <img src="https://img.shields.io/badge/Built_with-Rust-10B981?style=for-the-badge&logo=rust" alt="Rust" />
+            <img src="https://img.shields.io/badge/Auto--Updater-SHA--256_Verified-8B5CF6?style=for-the-badge" alt="SHA-256 Verified" />
+          </p>
 
-          ### Upgrade & Install
-          - **Existing users:** Open **Exo Switch** â†’ click the version pill in the top bar â†’ **Download, Verify & Restart**.
-          - **Fresh install:** Download `exo-switch-v$ver-windows-x64.zip`, extract, and run `exo-switch.exe` (or run `install-shortcuts.bat` for Desktop & Start Menu shortcuts).
+          </div>
 
-          ### SHA-256 Checksums
+          <p align="center">
+            <img src="https://raw.githubusercontent.com/$repo/$tag/assets/screenshots/01-providers-health.png" alt="Exo Switch Providers and Health" width="900" />
+          </p>
+
+          > [!IMPORTANT]
+          > **Critical Codex Reliability Fix Included:** Disabled legacy mid-conversation turn trimming (``80/30`` → ``0/0``) and auto-migrated existing configs. Codex now keeps its full native context and tool-call pairs intact—eliminating forgotten instructions and duplicate task execution.
+
+          ---
+
+          ## What's New in ``$tag``
+
+          | Area | Upgrade |
+          | :--- | :--- |
+          | **Claude & DeepSeek Codex Bridge** | Native bidirectional protocol translation for **Anthropic ``/v1/messages``** (with ephemeral prompt caching, dual ``x-api-key`` / ``Bearer`` headers, and dotted↔hyphenated Claude ID aliasing) and **DeepSeek ``/v1/chat/completions``** (including ``deepseek-reasoner`` tool-call compatibility & Codex ``apply_patch`` normalization). |
+          | **Zero Context-Loss Engine** | ``turn_limit_max`` & ``turn_limit_keep_recent`` now default to ``0`` (off) with safe tool-pair boundary guards when manually enabled—preventing Codex from repeating tasks or losing track mid-session. |
+          | **Quick Setup Presets** | New one-click preset pills inside **+ Add Provider** (**OpenAI / Relay**, **Claude**, **DeepSeek**, **OpenRouter**) that pre-fill protocol, endpoint URL, and live setup hints with zero UI clutter. |
+          | **Liquid Glass UI & Scroll Polish** | Permanently fixed **Wiring & Engine** scroll clipping, added ``0%`` GPU idle sleep when minimized to tray, ``1``–``4`` tab shortcuts, ``Esc`` modal dismissal, ``tabular-nums`` counters, and crisp ``:focus-visible`` rings. |
+          | **Smarter Live Probes & SSE** | Fixed false ``ERR`` flags on ``"error": null`` payloads, normalized Claude dotted/``:free`` model IDs to prevent false ``SWAP`` alerts, and added trailing SSE buffer flush on stream close. |
+
+          ---
+
+          ## Quick Setup: Claude or DeepSeek in Codex
+
+          1. Open **Exo Switch** → click **+ Add Provider**.
+          2. Pick **Claude** *(Anthropic ``/v1/messages``)* or **DeepSeek** *(``/v1/chat/completions``)* from the **Quick Setup Preset** bar.
+          3. Paste your API key (and custom relay URL if using a proxy), click **Save & Activate**, and start coding in **Codex Desktop**—bridging happens automatically.
+
+          ---
+
+          ## Upgrade & Install
+
+          - **In-App One-Click Update:** Open **Exo Switch** → click the version pill in the top bar → **Download, Verify & Restart** *(SHA-256 verified automatically)*.
+          - **Fresh Install:** Download **``exo-switch-v$ver-windows-x64.zip``** below, extract it, and launch ``exo-switch.exe`` *(or run ``install-shortcuts.bat`` for Desktop & Start Menu shortcuts)*.
+
+          <details>
+          <summary><strong>SHA-256 Checksums & Verification</strong></summary>
+
           ``````text
           $sums
           ``````
+
+          > [!NOTE]
+          > **Windows SmartScreen:** Because this open-source release is unsigned, Windows Defender SmartScreen may show a one-time *"Windows protected your PC"* prompt. Click **More info → Run anyway**, or verify the binary hash against ``SHA256SUMS.txt`` above.
+
+          </details>
           "@
           $notes | Set-Content -Path "dist\RELEASE_NOTES.md" -Encoding UTF8
-
       - name: Upload build artifacts (always available for inspection & dry runs)
         uses: actions/upload-artifact@v4
         with:

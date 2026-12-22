@@ -476,10 +476,53 @@ fn flatten_content_to_text(v: &Value) -> String {
 }
 
 /// Translates an OpenAI Responses API request payload into a standard Chat Completions payload.
+fn is_deepseek_reasoner(model: &str) -> bool {
+    let ml = model.to_ascii_lowercase();
+    ml.contains("deepseek") && (ml.contains("reasoner") || ml.contains("-r1"))
+}
+
+fn push_assistant_tool_call(
+    messages: &mut Vec<Value>,
+    call_id: &str,
+    name: &str,
+    args: &str,
+    deepseek_reasoner: bool,
+) {
+    let tc = json!({
+        "id": call_id,
+        "type": "function",
+        "function": { "name": name, "arguments": args }
+    });
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+            if let Some(arr) = last.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                arr.push(tc);
+                return;
+            }
+            if let Some(obj) = last.as_object_mut() {
+                obj.insert("tool_calls".into(), Value::Array(vec![tc]));
+                if deepseek_reasoner && !obj.contains_key("reasoning_content") {
+                    obj.insert("reasoning_content".into(), json!(""));
+                }
+                return;
+            }
+        }
+    }
+    let mut msg = serde_json::Map::new();
+    msg.insert("role".into(), json!("assistant"));
+    msg.insert("content".into(), Value::Null);
+    msg.insert("tool_calls".into(), Value::Array(vec![tc]));
+    if deepseek_reasoner {
+        msg.insert("reasoning_content".into(), json!(""));
+    }
+    messages.push(Value::Object(msg));
+}
+
 pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
     let parsed: Value = serde_json::from_slice(body).ok()?;
     let obj = parsed.as_object()?;
     let model = obj.get("model")?.as_str()?;
+    let ds_reasoner = is_deepseek_reasoner(model);
 
     let mut messages: Vec<Value> = Vec::new();
     if let Some(instr) = obj.get("instructions").and_then(|v| v.as_str()) {
@@ -506,17 +549,21 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                             .get("arguments")
                             .and_then(|v| v.as_str())
                             .unwrap_or("{}");
-                        messages.push(json!({
-                            "role": "assistant",
-                            "content": Value::Null,
-                            "tool_calls": [{
-                                "id": call_id,
-                                "type": "function",
-                                "function": { "name": name, "arguments": args }
-                            }]
-                        }));
+                        push_assistant_tool_call(&mut messages, call_id, name, args, ds_reasoner);
                     }
-                    "function_call_output" => {
+                    "custom_tool_call" => {
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("call_custom_0");
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("apply_patch");
+                        let raw_in = item.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                        let args = serde_json::to_string(&json!({ "input": raw_in }))
+                            .unwrap_or_else(|_| "{}".to_string());
+                        push_assistant_tool_call(&mut messages, call_id, name, &args, ds_reasoner);
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
                         let call_id = item
                             .get("call_id")
                             .and_then(|v| v.as_str())
@@ -536,6 +583,9 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                             "content": out_str
                         }));
                     }
+                    "reasoning" => {
+                        // Skip OpenAI-only encrypted reasoning items when bridging to Chat Completions
+                    }
                     _ => {
                         let role = item
                             .get("role")
@@ -547,6 +597,19 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                             .map(flatten_content_to_text)
                             .unwrap_or_default();
                         if !text.is_empty() {
+                            if let Some(last) = messages.last_mut() {
+                                if last.get("role").and_then(|v| v.as_str()) == Some(mapped_role)
+                                    && last.get("tool_calls").is_none()
+                                {
+                                    if let Some(prev) = last.get("content").and_then(|v| v.as_str()) {
+                                        let merged = format!("{}\n\n{}", prev, text);
+                                        if let Some(lo) = last.as_object_mut() {
+                                            lo.insert("content".into(), json!(merged));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
                             messages.push(json!({ "role": mapped_role, "content": text }));
                         }
                     }
@@ -570,15 +633,20 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
     if let Some(max_tok) = obj.get("max_output_tokens").and_then(|v| v.as_u64()) {
         out.insert("max_tokens".into(), json!(max_tok));
     }
-    if let Some(temp) = obj.get("temperature") {
-        out.insert("temperature".into(), temp.clone());
+    if !ds_reasoner {
+        if let Some(temp) = obj.get("temperature") {
+            out.insert("temperature".into(), temp.clone());
+        }
     }
     if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
         let mut chat_tools = Vec::new();
         for t in tools {
-            if t.get("type").and_then(|v| v.as_str()) == Some("function") {
-                if t.get("function").is_some() {
-                    chat_tools.push(t.clone());
+            let ttype = t.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ttype == "function" {
+                if let Some(fobj) = t.get("function").and_then(|v| v.as_object()) {
+                    let mut clean_f = fobj.clone();
+                    clean_f.remove("strict");
+                    chat_tools.push(json!({ "type": "function", "function": Value::Object(clean_f) }));
                 } else if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
                     chat_tools.push(json!({
                         "type": "function",
@@ -586,6 +654,27 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                             "name": name,
                             "description": t.get("description").cloned().unwrap_or(json!("")),
                             "parameters": t.get("parameters").cloned().unwrap_or(json!({"type": "object", "properties": {}}))
+                        }
+                    }));
+                }
+            } else if ttype == "custom" {
+                if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                    let desc = t
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Custom tool accepting raw text input.");
+                    chat_tools.push(json!({
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "description": desc,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "input": { "type": "string", "description": "Raw tool/patch input payload" }
+                                },
+                                "required": ["input"]
+                            }
                         }
                     }));
                 }
@@ -1024,6 +1113,632 @@ pub struct PersistedUsageStats {
     pub model_usage: Vec<ModelUsageRecord>,
     #[serde(default)]
     pub daily_buckets: Vec<DailyTokenBucket>,
+}
+
+// ── Native Anthropic /v1/messages <-> OpenAI Responses API Bridge ────────────
+
+fn push_anthropic_block(messages: &mut Vec<Value>, role: &str, block: Value) {
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(|v| v.as_str()) == Some(role) {
+            if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
+                arr.push(block);
+                return;
+            }
+        }
+    }
+    messages.push(json!({ "role": role, "content": [block] }));
+}
+
+pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let obj = parsed.as_object()?;
+    let model = obj.get("model")?.as_str()?;
+
+    let mut system_parts: Vec<String> = Vec::new();
+    if let Some(instr) = obj.get("instructions").and_then(|v| v.as_str()) {
+        if !instr.trim().is_empty() {
+            system_parts.push(instr.to_string());
+        }
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(input) = obj.get("input") {
+        if let Some(s) = input.as_str() {
+            if !s.is_empty() {
+                push_anthropic_block(&mut messages, "user", json!({ "type": "text", "text": s }));
+            }
+        } else if let Some(arr) = input.as_array() {
+            for item in arr {
+                let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match item_type {
+                    "function_call" => {
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("toolu_0");
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                        let args_str = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                        let input_val: Value = serde_json::from_str(args_str)
+                            .unwrap_or_else(|_| json!({ "raw": args_str }));
+                        push_anthropic_block(
+                            &mut messages,
+                            "assistant",
+                            json!({ "type": "tool_use", "id": call_id, "name": name, "input": input_val }),
+                        );
+                    }
+                    "custom_tool_call" => {
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("toolu_custom_0");
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("apply_patch");
+                        let raw_in = item.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                        push_anthropic_block(
+                            &mut messages,
+                            "assistant",
+                            json!({ "type": "tool_use", "id": call_id, "name": name, "input": { "input": raw_in } }),
+                        );
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("toolu_0");
+                        let out_str = item
+                            .get("output")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                item.get("output")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default()
+                            });
+                        push_anthropic_block(
+                            &mut messages,
+                            "user",
+                            json!({ "type": "tool_result", "tool_use_id": call_id, "content": out_str }),
+                        );
+                    }
+                    "reasoning" => {}
+                    _ => {
+                        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                        let text = item
+                            .get("content")
+                            .map(flatten_content_to_text)
+                            .unwrap_or_default();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if role == "system" || role == "developer" {
+                            system_parts.push(text);
+                        } else {
+                            let anth_role = if role == "assistant" { "assistant" } else { "user" };
+                            push_anthropic_block(
+                                &mut messages,
+                                anth_role,
+                                json!({ "type": "text", "text": text }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if messages.is_empty() {
+        messages.push(json!({ "role": "user", "content": [{ "type": "text", "text": "Hello" }] }));
+    } else if messages[0].get("role").and_then(|v| v.as_str()) != Some("user") {
+        messages.insert(
+            0,
+            json!({ "role": "user", "content": [{ "type": "text", "text": "Continue." }] }),
+        );
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("model".into(), json!(model));
+    let max_tok = obj
+        .get("max_output_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8192)
+        .clamp(256, 64000);
+    out.insert("max_tokens".into(), json!(max_tok));
+    let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    out.insert("stream".into(), json!(stream));
+    if let Some(temp) = obj.get("temperature") {
+        out.insert("temperature".into(), temp.clone());
+    }
+
+    if !system_parts.is_empty() {
+        let sys_joined = system_parts.join("\n\n");
+        out.insert(
+            "system".into(),
+            json!([{
+                "type": "text",
+                "text": sys_joined,
+                "cache_control": { "type": "ephemeral" }
+            }]),
+        );
+    }
+
+    if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
+        let mut anth_tools: Vec<Value> = Vec::new();
+        for t in tools {
+            let ttype = t.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ttype == "function" {
+                let (name, desc, schema) = if let Some(fobj) = t.get("function") {
+                    (
+                        fobj.get("name").and_then(|v| v.as_str()),
+                        fobj.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                        fobj.get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                    )
+                } else {
+                    (
+                        t.get("name").and_then(|v| v.as_str()),
+                        t.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                        t.get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                    )
+                };
+                if let Some(n) = name {
+                    anth_tools.push(json!({
+                        "name": n,
+                        "description": desc,
+                        "input_schema": schema
+                    }));
+                }
+            } else if ttype == "custom" {
+                if let Some(n) = t.get("name").and_then(|v| v.as_str()) {
+                    let desc = t
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Custom tool accepting raw text input.");
+                    anth_tools.push(json!({
+                        "name": n,
+                        "description": desc,
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "input": { "type": "string", "description": "Raw tool/patch input payload" }
+                            },
+                            "required": ["input"]
+                        }
+                    }));
+                }
+            }
+        }
+        if let Some(last_tool) = anth_tools.last_mut().and_then(|v| v.as_object_mut()) {
+            last_tool.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+        }
+        if !anth_tools.is_empty() {
+            out.insert("tools".into(), Value::Array(anth_tools));
+        }
+    }
+
+    out.insert("messages".into(), Value::Array(messages));
+    serde_json::to_vec(&Value::Object(out)).ok().map(Bytes::from)
+}
+
+pub fn anthropic_json_to_responses_json(anth_val: &Value, requested_model: &str) -> Value {
+    let id = anth_val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| format!("resp_{}", s))
+        .unwrap_or_else(|| format!("resp_anth_{}", now_secs() as u64));
+    let model = anth_val
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(requested_model)
+        .to_string();
+
+    let mut output_items: Vec<Value> = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+    if let Some(blocks) = anth_val.get("content").and_then(|v| v.as_array()) {
+        for b in blocks {
+            match b.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                "text" => {
+                    if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                        text_parts.push(t.to_string());
+                    }
+                }
+                "tool_use" => {
+                    let call_id = b.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                    let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                    let args = b
+                        .get("input")
+                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
+                        .unwrap_or_else(|| "{}".to_string());
+                    output_items.push(json!({
+                        "type": "function_call",
+                        "id": format!("fc_{}", call_id),
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args,
+                        "status": "completed"
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let joined_text = text_parts.join("");
+    if !joined_text.is_empty() || output_items.is_empty() {
+        output_items.insert(
+            0,
+            json!({
+                "type": "message",
+                "id": format!("msg_{}", id),
+                "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": joined_text, "annotations": [] }]
+            }),
+        );
+    }
+
+    let u = extract_usage_tokens_full(anth_val);
+    let mut resp = json!({
+        "id": id,
+        "object": "response",
+        "created_at": now_secs() as u64,
+        "status": "completed",
+        "model": model,
+        "output": output_items,
+        "output_text": joined_text,
+        "usage": {
+            "input_tokens": u.input,
+            "output_tokens": u.output,
+            "total_tokens": u.input + u.output,
+            "input_tokens_details": { "cached_tokens": u.cached }
+        }
+    });
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("error".into(), Value::Null);
+    }
+    resp
+}
+
+pub struct AnthropicToResponsesSse {
+    pub resp_id: String,
+    pub msg_id: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    started: bool,
+    text_open: bool,
+    full_text: String,
+    active_tools: HashMap<usize, (String, String, String)>, // block_idx -> (call_id, name, args)
+    finished: bool,
+}
+
+impl AnthropicToResponsesSse {
+    pub fn new(requested_model: &str) -> Self {
+        let ts = now_secs() as u64;
+        Self {
+            resp_id: format!("resp_anth_{}", ts),
+            msg_id: format!("msg_anth_{}", ts),
+            model: requested_model.to_string(),
+            input_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 0,
+            started: false,
+            text_open: false,
+            full_text: String::new(),
+            active_tools: HashMap::new(),
+            finished: false,
+        }
+    }
+
+    fn fmt_sse(event: &str, payload: &Value) -> String {
+        format!("event: {}\ndata: {}\n\n", event, payload)
+    }
+
+    fn ensure_started(&mut self, out: &mut String) {
+        if !self.started {
+            self.started = true;
+            out.push_str(&Self::fmt_sse(
+                "response.created",
+                &json!({
+                    "type": "response.created",
+                    "response": {
+                        "id": self.resp_id,
+                        "object": "response",
+                        "created_at": now_secs() as u64,
+                        "status": "in_progress",
+                        "model": self.model,
+                        "output": []
+                    }
+                }),
+            ));
+        }
+    }
+
+    pub fn push_line(&mut self, line: &str) -> Vec<u8> {
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            return Vec::new();
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return Vec::new();
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return Vec::new();
+        };
+
+        let mut out = String::new();
+        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "message_start" => {
+                if let Some(msg) = val.get("message") {
+                    if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
+                        if !m.trim().is_empty() {
+                            self.model = m.to_string();
+                        }
+                    }
+                    if let Some(u) = msg.get("usage") {
+                        let base_in = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let cache_read = u
+                            .get("cache_read_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let cache_create = u
+                            .get("cache_creation_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        self.cached_tokens = self.cached_tokens.max(cache_read);
+                        self.input_tokens = self.input_tokens.max(base_in + cache_read + cache_create);
+                        if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                            self.output_tokens = self.output_tokens.max(o);
+                        }
+                    }
+                }
+                self.ensure_started(&mut out);
+            }
+            "content_block_start" => {
+                self.ensure_started(&mut out);
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(cb) = val.get("content_block") {
+                    match cb.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text" => {
+                            if !self.text_open {
+                                self.text_open = true;
+                                out.push_str(&Self::fmt_sse(
+                                    "response.output_item.added",
+                                    &json!({
+                                        "type": "response.output_item.added",
+                                        "output_index": 0,
+                                        "item": {
+                                            "type": "message",
+                                            "id": self.msg_id,
+                                            "status": "in_progress",
+                                            "role": "assistant",
+                                            "content": []
+                                        }
+                                    }),
+                                ));
+                                out.push_str(&Self::fmt_sse(
+                                    "response.content_part.added",
+                                    &json!({
+                                        "type": "response.content_part.added",
+                                        "item_id": self.msg_id,
+                                        "output_index": 0,
+                                        "content_index": 0,
+                                        "part": { "type": "output_text", "text": "", "annotations": [] }
+                                    }),
+                                ));
+                            }
+                        }
+                        "tool_use" => {
+                            let call_id = cb
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("call_0")
+                                .to_string();
+                            let name = cb
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            let out_idx = idx + 1;
+                            out.push_str(&Self::fmt_sse(
+                                "response.output_item.added",
+                                &json!({
+                                    "type": "response.output_item.added",
+                                    "output_index": out_idx,
+                                    "item": {
+                                        "type": "function_call",
+                                        "id": format!("fc_{}", call_id),
+                                        "call_id": call_id,
+                                        "name": name,
+                                        "arguments": "",
+                                        "status": "in_progress"
+                                    }
+                                }),
+                            ));
+                            self.active_tools.insert(idx, (call_id, name, String::new()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_delta" => {
+                self.ensure_started(&mut out);
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(delta) = val.get("delta") {
+                    match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(txt) = delta.get("text").and_then(|v| v.as_str()) {
+                                if !txt.is_empty() {
+                                    if !self.text_open {
+                                        self.text_open = true;
+                                        out.push_str(&Self::fmt_sse(
+                                            "response.output_item.added",
+                                            &json!({
+                                                "type": "response.output_item.added",
+                                                "output_index": 0,
+                                                "item": {
+                                                    "type": "message",
+                                                    "id": self.msg_id,
+                                                    "status": "in_progress",
+                                                    "role": "assistant",
+                                                    "content": []
+                                                }
+                                            }),
+                                        ));
+                                    }
+                                    self.full_text.push_str(txt);
+                                    out.push_str(&Self::fmt_sse(
+                                        "response.output_text.delta",
+                                        &json!({
+                                            "type": "response.output_text.delta",
+                                            "item_id": self.msg_id,
+                                            "output_index": 0,
+                                            "content_index": 0,
+                                            "delta": txt
+                                        }),
+                                    ));
+                                }
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                                if !pj.is_empty() {
+                                    if let Some((call_id, _name, args)) = self.active_tools.get_mut(&idx) {
+                                        args.push_str(pj);
+                                        out.push_str(&Self::fmt_sse(
+                                            "response.function_call_arguments.delta",
+                                            &json!({
+                                                "type": "response.function_call_arguments.delta",
+                                                "item_id": format!("fc_{}", call_id),
+                                                "output_index": idx + 1,
+                                                "delta": pj
+                                            }),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(u) = val.get("usage") {
+                    if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                        self.output_tokens = self.output_tokens.max(o);
+                    }
+                }
+            }
+            "message_stop" => {
+                let tail = self.finish();
+                out.push_str(&String::from_utf8_lossy(&tail));
+            }
+            _ => {}
+        }
+        out.into_bytes()
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut out = String::new();
+        self.ensure_started(&mut out);
+
+        let mut final_output: Vec<Value> = Vec::new();
+        if self.text_open || !self.full_text.is_empty() {
+            out.push_str(&Self::fmt_sse(
+                "response.output_text.done",
+                &json!({
+                    "type": "response.output_text.done",
+                    "item_id": self.msg_id,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": self.full_text
+                }),
+            ));
+            let msg_item = json!({
+                "type": "message",
+                "id": self.msg_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": self.full_text, "annotations": [] }]
+            });
+            out.push_str(&Self::fmt_sse(
+                "response.output_item.done",
+                &json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": msg_item
+                }),
+            ));
+            final_output.push(msg_item);
+        }
+
+        let mut tool_indices: Vec<usize> = self.active_tools.keys().copied().collect();
+        tool_indices.sort_unstable();
+        for idx in tool_indices {
+            if let Some((call_id, name, args)) = self.active_tools.get(&idx) {
+                let final_args = if args.trim().is_empty() { "{}" } else { args.as_str() };
+                let fc_item = json!({
+                    "type": "function_call",
+                    "id": format!("fc_{}", call_id),
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": final_args,
+                    "status": "completed"
+                });
+                out.push_str(&Self::fmt_sse(
+                    "response.function_call_arguments.done",
+                    &json!({
+                        "type": "response.function_call_arguments.done",
+                        "item_id": format!("fc_{}", call_id),
+                        "output_index": idx + 1,
+                        "arguments": final_args
+                    }),
+                ));
+                out.push_str(&Self::fmt_sse(
+                    "response.output_item.done",
+                    &json!({
+                        "type": "response.output_item.done",
+                        "output_index": idx + 1,
+                        "item": fc_item
+                    }),
+                ));
+                final_output.push(fc_item);
+            }
+        }
+
+        out.push_str(&Self::fmt_sse(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": self.resp_id,
+                    "object": "response",
+                    "created_at": now_secs() as u64,
+                    "status": "completed",
+                    "model": self.model,
+                    "output": final_output,
+                    "output_text": self.full_text,
+                    "usage": {
+                        "input_tokens": self.input_tokens,
+                        "output_tokens": self.output_tokens,
+                        "total_tokens": self.input_tokens + self.output_tokens,
+                        "input_tokens_details": { "cached_tokens": self.cached_tokens }
+                    }
+                }
+            }),
+        ));
+        out.into_bytes()
+    }
 }
 
 pub fn load_usage_stats() -> PersistedUsageStats {

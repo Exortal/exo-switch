@@ -7,11 +7,127 @@ use crate::config::{
     ProviderEntry, ProxyConfig,
 };
 use crate::features::{
-    chat_json_to_responses_json, extract_tokens_from_sse_line, extract_usage_tokens_full,
-    load_usage_stats, pick_failover_candidates, redact_outbound_secrets,
-    responses_to_chat_completions, save_usage_stats, ChatToResponsesSse, CircuitBreaker,
-    DailyTokenBucket, PersistedUsageStats, TokenUsage,
+    anthropic_json_to_responses_json, chat_json_to_responses_json, extract_tokens_from_sse_line,
+    extract_usage_tokens_full, load_usage_stats, pick_failover_candidates, redact_outbound_secrets,
+    responses_to_anthropic_messages, responses_to_chat_completions, save_usage_stats,
+    AnthropicToResponsesSse, ChatToResponsesSse, CircuitBreaker, DailyTokenBucket,
+    PersistedUsageStats, TokenUsage,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BridgeMode {
+    None,
+    Chat,
+    Anthropic,
+}
+
+static CLAUDE_ALIAS_MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static CLAUDE_DOT_RE: OnceLock<Regex> = OnceLock::new();
+
+fn claude_alias_map() -> &'static Mutex<HashMap<String, String>> {
+    CLAUDE_ALIAS_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_claude_model_id(raw_id: &str) -> String {
+    let re = CLAUDE_DOT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(claude-[a-z0-9-]+?-\d+)\.(\d+)").unwrap()
+    });
+    let clean = re.replace_all(raw_id, "$1-$2").to_string();
+    if clean != raw_id {
+        if let Ok(mut map) = claude_alias_map().lock() {
+            if map.len() >= 256 && !map.contains_key(&clean) {
+                map.clear();
+            }
+            map.insert(clean.clone(), raw_id.to_string());
+        }
+    }
+    clean
+}
+
+fn normalize_claude_models_json(raw: &Bytes) -> Bytes {
+    let Ok(mut val) = serde_json::from_slice::<Value>(raw) else {
+        return raw.clone();
+    };
+    let mut changed = false;
+    if let Some(arr) = val.get_mut("data").and_then(|v| v.as_array_mut()) {
+        for item in arr.iter_mut() {
+            if let Some(id_str) = item.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                let clean = normalize_claude_model_id(&id_str);
+                if clean != id_str {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("id".into(), Value::String(clean));
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        serde_json::to_vec(&val).map(Bytes::from).unwrap_or_else(|_| raw.clone())
+    } else {
+        raw.clone()
+    }
+}
+
+fn resolve_claude_model_alias(model: &str, body: Bytes) -> (String, Bytes) {
+    let mapped = claude_alias_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(model).cloned());
+    if let Some(upstream_id) = mapped {
+        if upstream_id != model {
+            let rewritten = rewrite_request_model(&body, &upstream_id);
+            return (upstream_id, rewritten);
+        }
+    }
+    (model.to_string(), body)
+}
+
+const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn apply_anthropic_compat_headers(
+    headers: &mut reqwest::header::HeaderMap,
+    api_key: &str,
+    eff_sub: &str,
+    base_url: &str,
+    model: &str,
+) {
+    let bl = base_url.to_ascii_lowercase();
+    let ml = model.to_ascii_lowercase();
+    let is_anth = eff_sub.eq_ignore_ascii_case("messages")
+        || bl.contains("anthropic.com")
+        || bl.contains("routixai")
+        || ml.starts_with("claude");
+    if !is_anth {
+        return;
+    }
+    if !api_key.is_empty() {
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(api_key) {
+            headers.insert("x-api-key", hv);
+        }
+    }
+    if !headers.contains_key("anthropic-version") {
+        headers.insert(
+            "anthropic-version",
+            reqwest::header::HeaderValue::from_static("2023-06-01"),
+        );
+    }
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(CHROME_UA),
+    );
+}
+
+fn should_bridge_responses_error(status_u16: u16, err_lower: &str) -> bool {
+    matches!(status_u16, 404 | 405 | 501)
+        || (status_u16 == 400
+            && (err_lower.contains("not supported")
+                || err_lower.contains("unsupported")
+                || err_lower.contains("chat/completions")
+                || err_lower.contains("/messages")
+                || err_lower.contains("invalid url")
+                || err_lower.contains("unknown endpoint")))
+}
 use crate::probe::{ModelProbeResult, ProviderProbeState};
 use crate::usage_sync::{append_proxy_event, clear_proxy_events_log, UsageSyncStore};
 use crate::wiring::CodexSyncWatcher;
@@ -1094,8 +1210,15 @@ fn strip_stateless_responses_fields(body: &Bytes, strip_prev_id: bool) -> (Bytes
     (body.clone(), false)
 }
 
+fn is_orphan_tool_output(item: &Value) -> bool {
+    let t = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let r = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    matches!(t, "function_call_output" | "custom_tool_call_output") || r == "tool"
+}
+
 fn turbo_shape_body(body: Bytes, turn_limit_max: usize, keep_recent: usize) -> Bytes {
-    if body.len() < 64_000 || keep_recent == 0 {
+    // Disabled by default (0): Codex handles native auto-compaction without losing task context or breaking prompt cache.
+    if turn_limit_max == 0 || keep_recent == 0 || body.len() < 64_000 {
         return body;
     }
     let Ok(mut obj) = serde_json::from_slice::<Value>(&body) else {
@@ -1109,18 +1232,36 @@ fn turbo_shape_body(body: Bytes, turn_limit_max: usize, keep_recent: usize) -> B
         if let Some(arr) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
             if arr.len() > turn_limit_max {
                 let orig_len = arr.len();
-                let mut trimmed = Vec::with_capacity(2 + keep_recent);
-                trimmed.extend(arr.iter().take(2).cloned());
-                let skip = orig_len.saturating_sub(keep_recent);
-                trimmed.extend(arr.iter().skip(skip).cloned());
-                *arr = trimmed;
-                changed = true;
-                trace_line(&format!(
-                    "TURBO_SHAPE     | trimmed {}: {} -> {}",
-                    key,
-                    orig_len,
-                    arr.len()
-                ));
+                // Keep leading system/developer items + first user prompt so the model never forgets the task
+                let mut head_end = 0usize;
+                for (i, item) in arr.iter().enumerate() {
+                    head_end = i + 1;
+                    let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                    if role == "user" {
+                        break;
+                    }
+                    if head_end >= 4 {
+                        break;
+                    }
+                }
+                let mut skip = orig_len.saturating_sub(keep_recent).max(head_end);
+                // Never start the tail on an orphaned tool output (keeps tool_call/output pairs intact)
+                while skip < orig_len && is_orphan_tool_output(&arr[skip]) {
+                    skip += 1;
+                }
+                if skip > head_end && skip < orig_len {
+                    let mut trimmed = Vec::with_capacity(head_end + (orig_len - skip));
+                    trimmed.extend(arr.iter().take(head_end).cloned());
+                    trimmed.extend(arr.iter().skip(skip).cloned());
+                    *arr = trimmed;
+                    changed = true;
+                    trace_line(&format!(
+                        "TURBO_SHAPE     | trimmed {}: {} -> {}",
+                        key,
+                        orig_len,
+                        arr.len()
+                    ));
+                }
             }
         }
     }
@@ -1528,23 +1669,50 @@ pub async fn proxy_forward(
             fallback_model.clear();
         }
 
-        let mut use_chat_bridge = track_inference
-            && clean_sub.eq_ignore_ascii_case("responses")
-            && entry.protocol.eq_ignore_ascii_case("chat_completions");
-
         let (mut sent_model, mut req_body) = if track_inference {
-            maybe_append_free_suffix(&base_url, entry, &selected_model, shaped_raw.clone())
+            let (m0, b0) = resolve_claude_model_alias(&selected_model, shaped_raw.clone());
+            maybe_append_free_suffix(&base_url, entry, &m0, b0)
         } else {
             (selected_model.clone(), shaped_raw.clone())
         };
         let mut base_body = req_body.clone();
-        if use_chat_bridge {
-            if let Some(bridged) = responses_to_chat_completions(&base_body) {
-                req_body = bridged;
-                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+
+        let base_l = base_url.to_ascii_lowercase();
+        let mut bridge_mode = if track_inference && clean_sub.eq_ignore_ascii_case("responses") {
+            if entry.protocol.eq_ignore_ascii_case("anthropic")
+                || base_l.contains("anthropic.com")
+                || base_l.contains("routixai")
+            {
+                BridgeMode::Anthropic
+            } else if entry.protocol.eq_ignore_ascii_case("chat_completions")
+                || base_l.contains("deepseek.com")
+            {
+                BridgeMode::Chat
             } else {
-                use_chat_bridge = false;
+                BridgeMode::None
             }
+        } else {
+            BridgeMode::None
+        };
+
+        match bridge_mode {
+            BridgeMode::Anthropic => {
+                if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
+                    req_body = bridged;
+                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                } else {
+                    bridge_mode = BridgeMode::None;
+                }
+            }
+            BridgeMode::Chat => {
+                if let Some(bridged) = responses_to_chat_completions(&base_body) {
+                    req_body = bridged;
+                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                } else {
+                    bridge_mode = BridgeMode::None;
+                }
+            }
+            BridgeMode::None => {}
         }
 
         let max_retries = if is_failover {
@@ -1582,10 +1750,10 @@ pub async fn proxy_forward(
                 tokio::time::sleep(safe_secs(wait_cd.min(65.0))).await;
             }
 
-            let eff_sub = if use_chat_bridge {
-                "chat/completions"
-            } else {
-                clean_sub
+            let eff_sub = match bridge_mode {
+                BridgeMode::Chat => "chat/completions",
+                BridgeMode::Anthropic => "messages",
+                BridgeMode::None => clean_sub,
             };
             let mut target_url = format!("{}/{}", base_url.trim_end_matches('/'), eff_sub);
             if let Some(q) = uri.query() {
@@ -1597,6 +1765,7 @@ pub async fn proxy_forward(
 
             let mut up_headers = build_upstream_headers(&headers, &slot.key);
             apply_provider_headers(&mut up_headers, entry, &base_url);
+            apply_anthropic_compat_headers(&mut up_headers, &slot.key, eff_sub, &base_url, &sent_model);
 
             if let Some(id) = rec_id {
                 state.record_attempt(id, &sent_model);
@@ -1656,27 +1825,46 @@ pub async fn proxy_forward(
 
                             let err_lower = String::from_utf8_lossy(&err_bytes).to_lowercase();
 
-                            // Auto-bridge /responses -> /chat/completions if upstream does not implement /responses
-                            if !use_chat_bridge
-                                && clean_sub.eq_ignore_ascii_case("responses")
+                            // Auto-bridge /responses -> /chat/completions or /messages (Claude/DeepSeek)
+                            if clean_sub.eq_ignore_ascii_case("responses")
                                 && !entry.protocol.eq_ignore_ascii_case("responses")
-                                && matches!(status_u16, 404 | 405)
+                                && should_bridge_responses_error(status_u16, &err_lower)
                             {
-                                if let Some(bridged) = responses_to_chat_completions(&base_body) {
-                                    use_chat_bridge = true;
-                                    req_body = bridged;
-                                    state.mark_route_flags(
-                                        rec_id,
-                                        cand_pid,
-                                        &provider_name,
-                                        is_failover,
-                                        true,
-                                    );
-                                    trace_line(&format!(
-                                        "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to /chat/completions",
-                                        cand_pid, status_u16
-                                    ));
-                                    continue;
+                                let is_claude = sent_model.to_ascii_lowercase().contains("claude");
+                                if bridge_mode == BridgeMode::None {
+                                    if is_claude && err_lower.contains("/messages") {
+                                        if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
+                                            bridge_mode = BridgeMode::Anthropic;
+                                            req_body = bridged;
+                                            state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                            trace_line(&format!(
+                                                "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to /messages (Anthropic)",
+                                                cand_pid, status_u16
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(bridged) = responses_to_chat_completions(&base_body) {
+                                        bridge_mode = BridgeMode::Chat;
+                                        req_body = bridged;
+                                        state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                        trace_line(&format!(
+                                            "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to /chat/completions",
+                                            cand_pid, status_u16
+                                        ));
+                                        continue;
+                                    }
+                                } else if bridge_mode == BridgeMode::Chat && is_claude {
+                                    if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
+                                        bridge_mode = BridgeMode::Anthropic;
+                                        req_body = bridged;
+                                        state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                        trace_line(&format!(
+                                            "PROTO_BRIDGE    | pid={:<11} | /chat/completions returned {} -> bridging to /messages (Anthropic)",
+                                            cand_pid, status_u16
+                                        ));
+                                        continue;
+                                    }
                                 }
                             }
 
@@ -1718,10 +1906,10 @@ pub async fn proxy_forward(
                                     rewritten,
                                 );
                                 sent_model = mapped_m;
-                                req_body = if use_chat_bridge {
-                                    responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b)
-                                } else {
-                                    mapped_b
+                                req_body = match bridge_mode {
+                                    BridgeMode::Chat => responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b),
+                                    BridgeMode::Anthropic => responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b),
+                                    BridgeMode::None => mapped_b,
                                 };
                                 continue;
                             }
@@ -1828,7 +2016,100 @@ pub async fn proxy_forward(
                         let out_headers = copy_response_headers(upstream_resp.headers());
                         let mut stream = upstream_resp.bytes_stream();
 
-                        if use_chat_bridge {
+                        if bridge_mode == BridgeMode::Anthropic {
+                            // Streaming translation: Anthropic /v1/messages SSE -> Responses API SSE
+                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+                            let state_bg = state.clone();
+                            let sent_m_bg = sent_model.clone();
+                            let pid_bg = cand_pid.clone();
+                            tokio::spawn(async move {
+                                let _keep_lock = guard;
+                                let mut conv = AnthropicToResponsesSse::new(&sent_m_bg);
+                                let mut carry = String::new();
+                                'abridge: while let Some(chunk_res) = stream.next().await {
+                                    match chunk_res {
+                                        Ok(chunk) => {
+                                            carry.push_str(&String::from_utf8_lossy(&chunk));
+                                            while let Some(pos) = carry.find('\n') {
+                                                let line = carry[..pos].to_string();
+                                                carry.drain(..=pos);
+                                                let out_bytes = conv.push_line(&line);
+                                                if is_luna_model(&conv.model) {
+                                                    state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
+                                                    trace_line(&format!(
+                                                        "LUNA_BLOCKED    | pid={:<11} | dir=anth_stream    | model={}",
+                                                        pid_bg, conv.model
+                                                    ));
+                                                    let ev = json!({
+                                                        "type": "error",
+                                                        "error": {
+                                                            "message": format!("Blocked banned Luna model '{}'", conv.model),
+                                                            "type": "luna_blocked"
+                                                        }
+                                                    });
+                                                    let _ = tx.send(Ok(Bytes::from(format!("event: error\ndata: {}\n\n", ev)))).await;
+                                                    state_bg.finish_request(rec_id, 502, &conv.model);
+                                                    return;
+                                                }
+                                                if !out_bytes.is_empty()
+                                                    && tx.send(Ok(Bytes::from(out_bytes))).await.is_err()
+                                                {
+                                                    state_bg.finish_request_usage(
+                                                        rec_id,
+                                                        200,
+                                                        &conv.model,
+                                                        TokenUsage {
+                                                            input: conv.input_tokens,
+                                                            output: conv.output_tokens,
+                                                            cached: conv.cached_tokens,
+                                                        },
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break 'abridge,
+                                    }
+                                }
+                                if !carry.trim().is_empty() {
+                                    let rem = conv.push_line(&carry);
+                                    if !rem.is_empty() {
+                                        let _ = tx.send(Ok(Bytes::from(rem))).await;
+                                    }
+                                }
+                                let tail = conv.finish();
+                                if !tail.is_empty() {
+                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
+                                }
+                                state_bg.finish_request_usage(
+                                    rec_id,
+                                    200,
+                                    &conv.model,
+                                    TokenUsage {
+                                        input: conv.input_tokens,
+                                        output: conv.output_tokens,
+                                        cached: conv.cached_tokens,
+                                    },
+                                );
+                            });
+
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(
+                                    axum::http::header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                )
+                                .header(
+                                    axum::http::header::CACHE_CONTROL,
+                                    HeaderValue::from_static("no-cache"),
+                                )
+                                .body(Body::from_stream(ReceiverStream::new(rx)))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                });
+                        }
+
+                        if bridge_mode == BridgeMode::Chat {
                             // Streaming translation: Chat Completions SSE -> Responses API SSE
                             let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
                             let state_bg = state.clone();
@@ -1878,6 +2159,12 @@ pub async fn proxy_forward(
                                             }
                                         }
                                         Err(_) => break 'bridge,
+                                    }
+                                }
+                                if !carry.trim().is_empty() {
+                                    let rem = conv.push_line(&carry);
+                                    if !rem.is_empty() {
+                                        let _ = tx.send(Ok(Bytes::from(rem))).await;
                                     }
                                 }
                                 let tail = conv.finish();
@@ -2265,6 +2552,7 @@ pub async fn proxy_forward(
 
                         if clean_sub.trim_end_matches('/').ends_with("models") {
                             let filtered = strip_luna_from_models_json(&resp_bytes).map(Bytes::from).unwrap_or_else(|| resp_bytes.clone());
+                            let filtered = normalize_claude_models_json(&filtered);
                             let mut resp_builder = Response::builder().status(StatusCode::OK);
                             for (k, v) in out_headers.iter() {
                                 resp_builder = resp_builder.header(k, v);
@@ -2297,11 +2585,20 @@ pub async fn proxy_forward(
                                     StatusCode::BAD_GATEWAY,
                                 );
                             }
-                            if use_chat_bridge {
-                                let wrapped = chat_json_to_responses_json(&val, &sent_model);
-                                if let Ok(vec) = serde_json::to_vec(&wrapped) {
-                                    final_bytes = Bytes::from(vec);
+                            match bridge_mode {
+                                BridgeMode::Chat => {
+                                    let wrapped = chat_json_to_responses_json(&val, &sent_model);
+                                    if let Ok(vec) = serde_json::to_vec(&wrapped) {
+                                        final_bytes = Bytes::from(vec);
+                                    }
                                 }
+                                BridgeMode::Anthropic => {
+                                    let wrapped = anthropic_json_to_responses_json(&val, &sent_model);
+                                    if let Ok(vec) = serde_json::to_vec(&wrapped) {
+                                        final_bytes = Bytes::from(vec);
+                                    }
+                                }
+                                BridgeMode::None => {}
                             }
                         }
 
@@ -2337,23 +2634,34 @@ pub async fn proxy_forward(
 
                     let err_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
 
-                    if !use_chat_bridge
-                        && track_inference
+                    if track_inference
                         && clean_sub.eq_ignore_ascii_case("responses")
                         && !entry.protocol.eq_ignore_ascii_case("responses")
-                        && matches!(status_u16, 404 | 405)
+                        && should_bridge_responses_error(status_u16, &err_lower)
                     {
-                        if let Some(bridged) = responses_to_chat_completions(&base_body) {
-                            use_chat_bridge = true;
-                            req_body = bridged;
-                            state.mark_route_flags(
-                                rec_id,
-                                cand_pid,
-                                &provider_name,
-                                is_failover,
-                                true,
-                            );
-                            continue;
+                        let is_claude = sent_model.to_ascii_lowercase().contains("claude");
+                        if bridge_mode == BridgeMode::None {
+                            if is_claude && err_lower.contains("/messages") {
+                                if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
+                                    bridge_mode = BridgeMode::Anthropic;
+                                    req_body = bridged;
+                                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                    continue;
+                                }
+                            }
+                            if let Some(bridged) = responses_to_chat_completions(&base_body) {
+                                bridge_mode = BridgeMode::Chat;
+                                req_body = bridged;
+                                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                continue;
+                            }
+                        } else if bridge_mode == BridgeMode::Chat && is_claude {
+                            if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
+                                bridge_mode = BridgeMode::Anthropic;
+                                req_body = bridged;
+                                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                continue;
+                            }
                         }
                     }
 
@@ -2393,10 +2701,10 @@ pub async fn proxy_forward(
                             rewritten,
                         );
                         sent_model = mapped_m;
-                        req_body = if use_chat_bridge {
-                            responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b)
-                        } else {
-                            mapped_b
+                        req_body = match bridge_mode {
+                            BridgeMode::Chat => responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b),
+                            BridgeMode::Anthropic => responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b),
+                            BridgeMode::None => mapped_b,
                         };
                         continue;
                     }

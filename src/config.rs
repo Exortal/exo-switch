@@ -176,10 +176,10 @@ fn default_cooldown() -> u64 {
     60
 }
 fn default_turn_limit_max() -> usize {
-    80
+    0
 }
 fn default_turn_limit_keep() -> usize {
-    30
+    0
 }
 fn default_max_retries() -> usize {
     10
@@ -374,6 +374,14 @@ pub fn load_config() -> ProxyConfig {
     } else {
         ProxyConfig::default()
     };
+
+    // Migrate legacy aggressive turn-trimming defaults (80/30) to 0/0 (off) so Codex
+    // never silently loses mid-conversation context or repeats completed tool steps.
+    if cfg.turn_limit_max == 80 && cfg.turn_limit_keep_recent == 30 {
+        cfg.turn_limit_max = 0;
+        cfg.turn_limit_keep_recent = 0;
+        let _ = save_config(&cfg);
+    }
 
     // Only populate built-in presets on first initialization so deleted providers stay deleted.
     if !cfg.initialized {

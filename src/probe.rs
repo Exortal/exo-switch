@@ -280,6 +280,31 @@ async fn invoke_relay_request(
             }
         }
         apply_provider_headers(&mut hdrs, entry, &entry.base_url);
+        let bl = entry.base_url.to_ascii_lowercase();
+        let ul = url.to_ascii_lowercase();
+        if entry.protocol.eq_ignore_ascii_case("anthropic")
+            || ul.ends_with("/messages")
+            || bl.contains("anthropic.com")
+            || bl.contains("routixai")
+        {
+            if !api_key.is_empty() {
+                if let Ok(xv) = reqwest::header::HeaderValue::from_str(api_key) {
+                    hdrs.insert("x-api-key", xv);
+                }
+            }
+            if !hdrs.contains_key("anthropic-version") {
+                hdrs.insert(
+                    "anthropic-version",
+                    reqwest::header::HeaderValue::from_static("2023-06-01"),
+                );
+            }
+            hdrs.insert(
+                reqwest::header::USER_AGENT,
+                reqwest::header::HeaderValue::from_static(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                ),
+            );
+        }
 
         let mut req = client
             .request(method.clone(), url)
@@ -355,58 +380,153 @@ pub async fn test_single_model_raw(
 ) -> ModelProbeResult {
     let m = model_name.trim().to_string();
     let base = normalize_base_url(&entry.base_url);
-    let url = format!("{}/responses", base.trim_end_matches('/'));
+    let base_clean = base.trim_end_matches('/');
+    let base_l = base_clean.to_ascii_lowercase();
+    let m_l = m.to_ascii_lowercase();
 
-    let codex_payload = json!({
+    let prefer_anthropic = entry.protocol.eq_ignore_ascii_case("anthropic")
+        || base_l.contains("anthropic.com")
+        || base_l.contains("routixai");
+    let prefer_chat = !prefer_anthropic
+        && (entry.protocol.eq_ignore_ascii_case("chat_completions")
+            || base_l.contains("deepseek.com"));
+
+    let anth_url = format!("{}/messages", base_clean);
+    let anth_payload = json!({
         "model": m,
-        "instructions": "Reply with OK.",
-        "input": [{
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "Reply with OK."}]
-        }],
-        "store": false,
-        "stream": true
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "Reply with OK." }],
+        "stream": false
     })
     .to_string();
 
-    let mut r = invoke_relay_request(
-        client,
-        entry,
-        &url,
-        reqwest::Method::POST,
-        api_key,
-        Some(codex_payload),
-        15,
-        true,
-        1,
-    )
-    .await;
+    let chat_url = format!("{}/chat/completions", base_clean);
+    let chat_payload = json!({
+        "model": m,
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "Reply with OK." }],
+        "stream": false
+    })
+    .to_string();
 
-    if !r.ok && matches!(r.code, 400 | 422) {
-        let simple_payload = json!({
+    let r = if prefer_anthropic {
+        invoke_relay_request(
+            client,
+            entry,
+            &anth_url,
+            reqwest::Method::POST,
+            api_key,
+            Some(anth_payload.clone()),
+            15,
+            false,
+            1,
+        )
+        .await
+    } else if prefer_chat {
+        invoke_relay_request(
+            client,
+            entry,
+            &chat_url,
+            reqwest::Method::POST,
+            api_key,
+            Some(chat_payload.clone()),
+            15,
+            false,
+            1,
+        )
+        .await
+    } else {
+        let url = format!("{}/responses", base_clean);
+        let codex_payload = json!({
             "model": m,
-            "input": "Reply with OK.",
-            "max_output_tokens": 16,
-            "stream": false
+            "instructions": "Reply with OK.",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Reply with OK."}]
+            }],
+            "store": false,
+            "stream": true
         })
         .to_string();
-        let r2 = invoke_relay_request(
+
+        let mut res = invoke_relay_request(
             client,
             entry,
             &url,
             reqwest::Method::POST,
             api_key,
-            Some(simple_payload),
+            Some(codex_payload),
             15,
-            false,
-            0,
+            true,
+            1,
         )
         .await;
-        if r2.ok || r2.code != r.code {
-            r = r2;
+
+        if !res.ok && matches!(res.code, 400 | 422) {
+            let simple_payload = json!({
+                "model": m,
+                "input": "Reply with OK.",
+                "max_output_tokens": 16,
+                "stream": false
+            })
+            .to_string();
+            let r2 = invoke_relay_request(
+                client,
+                entry,
+                &url,
+                reqwest::Method::POST,
+                api_key,
+                Some(simple_payload),
+                15,
+                false,
+                0,
+            )
+            .await;
+            if r2.ok || r2.code != res.code {
+                res = r2;
+            }
         }
-    }
+
+        // Auto-fallback probe to /chat/completions (DeepSeek / OpenAI-compat relays)
+        if !res.ok
+            && !entry.protocol.eq_ignore_ascii_case("responses")
+            && matches!(res.code, 400 | 404 | 405 | 501)
+        {
+            let r_chat = invoke_relay_request(
+                client,
+                entry,
+                &chat_url,
+                reqwest::Method::POST,
+                api_key,
+                Some(chat_payload.clone()),
+                15,
+                false,
+                0,
+            )
+            .await;
+            if r_chat.ok {
+                res = r_chat;
+            } else if m_l.contains("claude") && matches!(r_chat.code, 400 | 404 | 405 | 501) {
+                let r_anth = invoke_relay_request(
+                    client,
+                    entry,
+                    &anth_url,
+                    reqwest::Method::POST,
+                    api_key,
+                    Some(anth_payload.clone()),
+                    15,
+                    false,
+                    0,
+                )
+                .await;
+                if r_anth.ok {
+                    res = r_anth;
+                }
+            }
+        }
+        res
+    };
 
     let mut state = "fail".to_string();
     #[allow(unused_assignments)]
@@ -435,7 +555,7 @@ pub async fn test_single_model_raw(
                     extract_error_snippet(trimmed, "Stream returned response.failed/error event.");
             } else if trimmed.starts_with('{') {
                 if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(e) = v.get("error") {
+                    if let Some(e) = v.get("error").filter(|x| !x.is_null()) {
                         api_err = e
                             .get("message")
                             .and_then(|x| x.as_str())
@@ -465,9 +585,11 @@ pub async fn test_single_model_raw(
                 if !served.is_empty() {
                     let req_low = m.to_lowercase();
                     let srv_low = served.to_lowercase();
-                    if srv_low != req_low
-                        && !srv_low.starts_with(&format!("{}-", req_low))
-                        && !srv_low.ends_with(&format!("/{}", req_low))
+                    let req_norm = req_low.trim_end_matches(":free").replace('.', "-");
+                    let srv_norm = srv_low.trim_end_matches(":free").replace('.', "-");
+                    if srv_norm != req_norm
+                        && !srv_norm.starts_with(&format!("{}-", req_norm))
+                        && !srv_norm.ends_with(&format!("/{}", req_norm))
                     {
                         mismatch = true;
                     }

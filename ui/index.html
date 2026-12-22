@@ -1,9 +1,9 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Exo Switch â€” Codex & Proxy</title>
+<title>Exo Switch — Codex & Proxy</title>
 <link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
 <link rel="icon" type="image/x-icon" href="/favicon.ico" />
 <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin />
@@ -514,8 +514,8 @@
   }
 
   /* VIEW 3: WIRING & ENGINE */
-  .page-pad { padding: 18px 22px 28px; height: 100%; display: flex; flex-direction: column; gap: 14px; }
-  .page-pad > * { flex-shrink: 0; }
+  .page-pad { padding: 18px 22px 40px; height: 100%; display: block; overflow-y: auto; }
+  .page-pad > * + * { margin-top: 14px; }
   .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
   .wire-card {
     background: linear-gradient(180deg, rgba(25, 29, 38, 0.78), rgba(18, 21, 28, 0.74));
@@ -729,7 +729,7 @@
     .key-banner-form input { width: 100%; }
   }
 
-  /* Token & Usage Analytics View â€” Exo Switch Liquid Glass Edition */
+  /* Token & Usage Analytics View — Exo Switch Liquid Glass Edition */
   .tokens-page {
     padding: 18px 22px 26px; height: 100%; display: flex; flex-direction: column;
   }
@@ -1033,6 +1033,58 @@
   .update-meta-card .um-lbl { font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; }
   .update-meta-card .um-val { font-size: 14px; font-weight: 700; margin-top: 3px; font-family: var(--mono); color: var(--text-1); }
 
+
+  /* Provider Quick-Setup Presets (compact, zero-bloat) */
+  .preset-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .preset-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--text-2); cursor: pointer; transition: all 0.16s var(--ease);
+  }
+  .preset-pill:hover { background: rgba(255, 255, 255, 0.09); color: var(--text); border-color: rgba(255, 255, 255, 0.18); }
+  .preset-pill.active { background: rgba(255, 255, 255, 0.12); color: var(--text); border-color: rgba(255, 255, 255, 0.28); }
+  .preset-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .preset-hint {
+    font-size: 11.5px; line-height: 1.45; color: var(--text-2);
+    background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 10px; padding: 8px 11px; display: none;
+  }
+  .preset-hint.show { display: block; }
+  .preset-hint code { font-family: var(--mono); font-size: 11px; color: var(--text); }
+
+
+  /* Premium Apple-grade polish & 0%-GPU tray sleep */
+  body.hidden-tab *, body.hidden-tab *::before, body.hidden-tab *::after {
+    animation-play-state: paused !important;
+    transition: none !important;
+  }
+  .btn:active:not(:disabled), .preset-pill:active, .nav-tab:active {
+    transform: scale(0.975);
+  }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid rgba(56, 189, 248, 0.52);
+    outline-offset: 2px;
+  }
+  .kpi-val, .ua-kpi-val, .um-val, .nav-count, .lat-pill {
+    font-variant-numeric: tabular-nums;
+  }
+  .panel, .wire-card, .kpi-card {
+    transition: border-color 0.2s var(--ease), box-shadow 0.22s var(--ease), transform 0.2s var(--ease);
+  }
+  .panel:hover {
+    border-color: rgba(255, 255, 255, 0.115);
+  }
+  .sys-row {
+    transition: background-color 0.16s var(--ease);
+  }
+  .sys-row:hover {
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .drawer, .modal {
+    will-change: transform, opacity;
+  }
+
 </style>
 </head>
 <body data-tab="providers">
@@ -1069,7 +1121,7 @@
 
     <div class="top-right">
       <button class="update-pill" id="btnUpdatePill" onclick="openUpdateModal()" title="Check for GitHub Release updates">
-        <span class="u-dot"></span><span id="lblVersionPill">v1.2.0</span>
+        <span class="u-dot"></span><span id="lblVersionPill">v1.3.0</span>
       </button>
       <button class="btn btn-ghost icon-btn" onclick="openGuide(0)" title="Open Quick Guide">?</button>
       <button class="status-btn" onclick="toggleProxy()" title="Click to pause or resume local proxy">
@@ -1205,7 +1257,7 @@
           <div class="panel-head">
             <div class="panel-head-left">
               <h3>Model Usage</h3>
-              <span class="panel-sub">Selected counts requests Â· Actual calls track real upstream model (retries & swaps reconciled)</span>
+              <span class="panel-sub">Selected counts requests · Actual calls track real upstream model (retries & swaps reconciled)</span>
             </div>
             <div class="panel-head-right">
               <span class="tag t-codex" id="kpiSyncBadge">Synced: -</span>
@@ -1354,7 +1406,7 @@
               <button class="ua-kpi-tab active" data-metric="tokens" type="button" onclick="setUaMetric('tokens')">
                 <div class="ua-kpi-name">Tokens Processed</div>
                 <div class="ua-kpi-num" id="uaKpiTok">0</div>
-                <div class="ua-kpi-sub" id="uaKpiTokSub">In 0 Â· Out 0</div>
+                <div class="ua-kpi-sub" id="uaKpiTokSub">In 0 · Out 0</div>
               </button>
               <button class="ua-kpi-tab" data-metric="cache" type="button" onclick="setUaMetric('cache')">
                 <div class="ua-kpi-name">Cache Hit Rate</div>
@@ -1365,7 +1417,7 @@
 
             <div class="ua-stage">
               <div class="ua-stage-head">
-                <span class="ua-stage-title" id="uaStageTitle">Tokens Â· hourly</span>
+                <span class="ua-stage-title" id="uaStageTitle">Tokens · hourly</span>
                 <span class="ua-stage-meta" id="uaStageMeta">Loading local session &amp; proxy logs...</span>
               </div>
               <div id="uaVizContainer"></div>
@@ -1522,7 +1574,7 @@
           <div class="settings-grid">
             <div class="field"><label>Key Cooldown (seconds)</label><input id="setCooldown" type="number" min="5" max="600" /></div>
             <div class="field"><label>Max Retries</label><input id="setRetries" type="number" min="1" max="50" /></div>
-            <div class="field"><label>Turn-Limit Shaping Threshold (turns)</label><input id="setTurnMax" type="number" min="10" max="500" /></div>
+            <div class="field"><label>Turn-Limit Shaping Threshold (0 = Off, recommended)</label><input id="setTurnMax" type="number" min="10" max="500" /></div>
             <div class="field"><label>Turns to Keep Recent</label><input id="setTurnKeep" type="number" min="4" max="200" /></div>
           </div>
           <div style="padding:0 15px 15px;display:flex;justify-content:flex-end">
@@ -1599,7 +1651,7 @@
 
   <!-- Footer -->
   <footer class="footer">
-    <span id="footerStatus">Connected Â· Stays in system tray on close</span>
+    <span id="footerStatus">Connected · Stays in system tray on close</span>
     <span id="footerPath">~/.codex/config.toml</span>
   </footer>
 </div>
@@ -1613,7 +1665,17 @@
     </div>
     <div class="modal-body scroll">
       <input type="hidden" id="fId" />
-      <div class="field"><label>Provider Name</label><input id="fName" placeholder="e.g. 12ZX, ExosAI, Custom Relay" /></div>
+      <div class="field">
+        <label>Quick Setup Preset</label>
+        <div class="preset-row" id="presetRow">
+          <button type="button" class="preset-pill" data-preset="openai" onclick="applyProviderPreset('openai')"><span class="preset-dot" style="background:#22C55E"></span>OpenAI / Relay</button>
+          <button type="button" class="preset-pill" data-preset="claude" onclick="applyProviderPreset('claude')"><span class="preset-dot" style="background:#E86A33"></span>Claude</button>
+          <button type="button" class="preset-pill" data-preset="deepseek" onclick="applyProviderPreset('deepseek')"><span class="preset-dot" style="background:#38BDF8"></span>DeepSeek</button>
+          <button type="button" class="preset-pill" data-preset="openrouter" onclick="applyProviderPreset('openrouter')"><span class="preset-dot" style="background:#A855F7"></span>OpenRouter</button>
+        </div>
+        <div class="preset-hint" id="presetHint"></div>
+      </div>
+      <div class="field"><label>Provider Name</label><input id="fName" placeholder="e.g. 12ZX, Claude, DeepSeek, Custom Relay" /></div>
       <div class="field"><label>Subtitle / Note</label><input id="fSub" placeholder="e.g. api.example.com - Relay" /></div>
       <div class="field"><label>API Base URL (auto-appends /v1)</label><input id="fUrl" placeholder="https://api.example.com/v1" /></div>
       <div class="field"><label>Environment Variable Key Name</label><input id="fEnv" placeholder="MY_PROVIDER_API_KEY" /></div>
@@ -1627,9 +1689,10 @@
       <div class="field">
         <label>Upstream Protocol Mode</label>
         <select id="fProtocol">
-          <option value="auto">Auto (Responses + Automatic Chat-Completions Bridge)</option>
+          <option value="auto">Auto (Responses + Chat Completions + Anthropic Bridge)</option>
           <option value="responses">OpenAI /v1/responses Only</option>
-          <option value="chat_completions">Force /v1/chat/completions Bridge</option>
+          <option value="chat_completions">Chat Completions — DeepSeek / OpenAI (Bridged to Codex)</option>
+          <option value="anthropic">Anthropic /v1/messages — Claude (Bridged to Codex)</option>
         </select>
       </div>
       <div class="field"><label>Mirror Base URLs (optional, one per line for Speedtest)</label><textarea id="fMirrors" rows="2" placeholder="https://mirror1.example.com/v1&#10;https://mirror2.example.com/v1"></textarea></div>
@@ -1687,14 +1750,14 @@
     <div class="modal-head">
       <div>
         <h3 style="margin:0;font-size:16px">Exo Switch Updates</h3>
-        <div style="font-size:12px;color:var(--text-3);margin-top:2px" id="updSub">GitHub Releases Â· SHA-256 verified self-updater</div>
+        <div style="font-size:12px;color:var(--text-3);margin-top:2px" id="updSub">GitHub Releases · SHA-256 verified self-updater</div>
       </div>
-      <button class="btn btn-ghost icon-btn" onclick="closeUpdateModal()">âœ•</button>
+      <button class="btn btn-ghost icon-btn" onclick="closeUpdateModal()">✕</button>
     </div>
     <div style="padding:16px 18px">
       <div class="update-meta-grid">
-        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.2.0</div></div>
-        <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">â€”</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.3.0</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">—</div></div>
         <div class="update-meta-card"><div class="um-lbl">Verification</div><div class="um-val" id="updVerify" style="color:var(--green)">SHA-256</div></div>
       </div>
       <div id="updStatusMsg" style="font-size:13px;color:var(--text-1);margin-bottom:12px;line-height:1.45">Click Check Now to query GitHub Releases.</div>
@@ -1703,7 +1766,7 @@
         <div class="update-notes" id="updNotes"></div>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-        <a id="updReleaseLink" href="#" target="_blank" rel="noopener" style="display:none;font-size:12px;color:var(--accent);text-decoration:none">View on GitHub â†—</a>
+        <a id="updReleaseLink" href="#" target="_blank" rel="noopener" style="display:none;font-size:12px;color:var(--accent);text-decoration:none">View on GitHub ↗</a>
         <div style="display:flex;gap:8px;margin-left:auto">
           <button class="btn btn-sm" id="btnCheckUpd" onclick="checkForUpdates(true)">Check Now</button>
           <button class="btn btn-sm btn-primary" id="btnApplyUpd" style="display:none" onclick="applyAppUpdate()">Download, Verify &amp; Restart</button>
@@ -1720,7 +1783,7 @@ let S = {
   default_provider: '', codex_active_provider: '',
   wire_via_proxy: true, restart_codex_on_switch: true,
   settings: {
-    cooldown_seconds: 60, turn_limit_max: 80, turn_limit_keep_recent: 30, max_retries: 10,
+    cooldown_seconds: 60, turn_limit_max: 0, turn_limit_keep_recent: 0, max_retries: 10,
     auto_failover: true, strict_model_failover: true, failover_queue: [],
     circuit_failure_threshold: 3, circuit_cooldown_seconds: 90, privacy_filter_enabled: false, update_repo: ''
   },
@@ -1801,10 +1864,10 @@ function computeProviderFooter(p) {
     const ok = Object.values(pr.model_results).filter(r => r.state === 'ok').length;
     return `${ok}/${mCount || Object.keys(pr.model_results).length} live OK`;
   }
-  if (mCount > 0) return `${mCount} models${pr.latency_ms ? ' Â· ' + pr.latency_ms + 'ms' : ''}`;
+  if (mCount > 0) return `${mCount} models${pr.latency_ms ? ' · ' + pr.latency_ms + 'ms' : ''}`;
   if (pr.state === 'scanning') return 'Scanning catalog...';
   if (pr.state && pr.state !== 'idle') return (pr.detail || '').slice(0, 44);
-  return `${p.key_count} key${p.key_count === 1 ? '' : 's'} Â· ready`;
+  return `${p.key_count} key${p.key_count === 1 ? '' : 's'} · ready`;
 }
 
 function switchView(name) {
@@ -2026,12 +2089,12 @@ function renderInspector(inPlaceModels = false) {
   document.getElementById('btnVerifyId').disabled = !p.key_count;
   document.getElementById('detUrl').textContent = p.base_url;
   document.getElementById('detRoute').textContent = p.route;
-  document.getElementById('detEnv').textContent = `${p.env_key || 'ENV'} Â· ${p.key_count} key${p.key_count===1?'':'s'}`;
+  document.getElementById('detEnv').textContent = `${p.env_key || 'ENV'} · ${p.key_count} key${p.key_count===1?'':'s'}`;
 
   const stEl = document.getElementById('detStatus');
   stEl.textContent = b.label; stEl.className = 'tag ' + b.cls;
   document.getElementById('detLatency').textContent = pr.latency_ms > 0
-    ? `${pr.latency_ms} ms Â· ${pr.checked_at || ''}`
+    ? `${pr.latency_ms} ms · ${pr.checked_at || ''}`
     : (pr.checked_at ? `Checked ${pr.checked_at}` : 'Not scanned');
 
   document.getElementById('btnActivate').textContent = p.is_codex_active ? `Re-apply ${p.name}` : `Activate ${p.name}`;
@@ -2065,15 +2128,15 @@ function renderInspector(inPlaceModels = false) {
     const sw = vals.filter(r => r.state === 'mismatch').length;
     const rl = vals.filter(r => r.state === 'ratelimit').length;
     const fl = vals.filter(r => !['ok','mismatch','ratelimit','testing'].includes(r.state)).length;
-    dTitle.textContent = `Live Test${pr.checked_at ? ' Â· ' + pr.checked_at : ''}`;
-    dBody.textContent = `${ok} live OK, ${sw} swapped, ${rl} rate-limited, ${fl} failed.${pr.test_aborted ? ' â€” ' + pr.test_aborted : ''}`;
+    dTitle.textContent = `Live Test${pr.checked_at ? ' · ' + pr.checked_at : ''}`;
+    dBody.textContent = `${ok} live OK, ${sw} swapped, ${rl} rate-limited, ${fl} failed.${pr.test_aborted ? ' — ' + pr.test_aborted : ''}`;
     diag.style.borderLeftColor = ok > 0 ? 'var(--green)' : (sw > 0 || rl > 0 ? 'var(--amber)' : 'var(--red)');
   } else if (p.key_count === 0) {
     dTitle.textContent = 'Setup';
     dBody.textContent = `Add an API key above or via Edit / Keys to scan models on ${p.name}.`;
     diag.style.borderLeftColor = 'var(--brand)';
   } else {
-    dTitle.textContent = `Catalog${pr.checked_at ? ' Â· ' + pr.checked_at : ''}`;
+    dTitle.textContent = `Catalog${pr.checked_at ? ' · ' + pr.checked_at : ''}`;
     dBody.textContent = pr.detail || 'Not scanned yet.';
     diag.style.borderLeftColor = 'var(--text-3)';
   }
@@ -2318,7 +2381,7 @@ function applyUaCustomRange() {
   UA.range = 'custom';
   if (!UA.end) UA.end = UA.start;
   document.querySelectorAll('#uaPresets .ua-preset-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('uaRangeLabel').textContent = UA.start === UA.end ? UA.start : `${UA.start} â†’ ${UA.end}`;
+  document.getElementById('uaRangeLabel').textContent = UA.start === UA.end ? UA.start : `${UA.start} → ${UA.end}`;
   closeUaPops();
   fetchUsageAnalytics(true);
 }
@@ -2339,7 +2402,7 @@ function applyUaFilters() {
   const active = !!(UA.provider || UA.model);
   document.getElementById('uaFilterBtn').classList.toggle('active', active);
   document.getElementById('uaFilterLabel').textContent = active
-    ? [UA.provider, UA.model].filter(Boolean).join(' Â· ')
+    ? [UA.provider, UA.model].filter(Boolean).join(' · ')
     : 'Provider / Model';
   fetchUsageAnalytics(true);
 }
@@ -2423,9 +2486,9 @@ function renderTokens() {
   document.getElementById('uaKpiCost').textContent = fmtUsd(s.total_cost || 0);
   document.getElementById('uaKpiCostSub').textContent = s.avg_ttft_ms ? `Avg latency ${s.avg_ttft_ms >= 1000 ? (s.avg_ttft_ms / 1000).toFixed(1) + 's' : s.avg_ttft_ms + 'ms'}` : 'Estimated API value';
   document.getElementById('uaKpiReqs').textContent = fmtTokExact(s.total_requests || 0);
-  document.getElementById('uaKpiReqsSub').textContent = `${s.success_rate ?? 100}% success Â· ${s.failed_requests || 0} failed`;
+  document.getElementById('uaKpiReqsSub').textContent = `${s.success_rate ?? 100}% success · ${s.failed_requests || 0} failed`;
   document.getElementById('uaKpiTok').textContent = fmtTokSmart(s.total_tokens || 0);
-  document.getElementById('uaKpiTokSub').textContent = `Fresh ${fmtTokSmart(s.fresh_input || 0)} Â· Out ${fmtTokSmart(s.output_tokens || 0)}`;
+  document.getElementById('uaKpiTokSub').textContent = `Fresh ${fmtTokSmart(s.fresh_input || 0)} · Out ${fmtTokSmart(s.output_tokens || 0)}`;
   document.getElementById('uaKpiCache').textContent = `${Number(s.cache_hit_rate || 0).toFixed(1)}%`;
   document.getElementById('uaKpiCacheSub').textContent = `${fmtTokSmart(s.cached_input || 0)} cached tokens`;
 
@@ -2457,10 +2520,10 @@ function renderUaViz() {
   const mode = d.chart_mode || 'hourly';
   const mTitle = { cost: 'Est. Cost', requests: 'Requests', tokens: 'Tokens', cache: 'Cache Hit Rate' }[metric] || 'Tokens';
   const modeLbl = mode === 'heatmap' ? '53-week heatmap' : (mode === 'hourly' ? 'hourly' : 'daily');
-  document.getElementById('uaStageTitle').textContent = `${mTitle} Â· ${modeLbl}`;
+  document.getElementById('uaStageTitle').textContent = `${mTitle} · ${modeLbl}`;
   document.getElementById('uaStageMeta').textContent = mode === 'heatmap'
-    ? `${d.start_date} â€“ ${d.end_date} Â· ${fmtTokSmart(d.summary?.total_tokens || 0)} tokens Â· Click any day to inspect`
-    : `${d.start_date}${d.end_date && d.end_date !== d.start_date ? ' â€“ ' + d.end_date : ''} Â· ${d.sync?.files_scanned || 0} log files synced`;
+    ? `${d.start_date} – ${d.end_date} · ${fmtTokSmart(d.summary?.total_tokens || 0)} tokens · Click any day to inspect`
+    : `${d.start_date}${d.end_date && d.end_date !== d.start_date ? ' – ' + d.end_date : ''} · ${d.sync?.files_scanned || 0} log files synced`;
 
   const el = document.getElementById('uaVizContainer');
   if (mode === 'heatmap') {
@@ -2486,7 +2549,7 @@ function renderUaViz() {
         const r = v / maxV;
         lvl = r > 0.72 ? 4 : r > 0.42 ? 3 : r > 0.16 ? 2 : 1;
       }
-      const tip = `${b.label} Â· ${fmtTokSmart(b.tokens)} tokens Â· ${fmtTokExact(b.requests)} reqs Â· ${fmtUsd(b.cost)} Â· ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
+      const tip = `${b.label} · ${fmtTokSmart(b.tokens)} tokens · ${fmtTokExact(b.requests)} reqs · ${fmtUsd(b.cost)} · ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
       return `<div class="ua-hm-cell" style="background:${pal[lvl]}" title="${esc(tip)}" onclick="drillUaDay('${esc(b.key)}')"></div>`;
     }).join('');
     el.innerHTML = `<div class="ua-hm-wrap">
@@ -2512,7 +2575,7 @@ function renderUaViz() {
     const v = metricValueOf(b, metric);
     const pct = v > 0 ? Math.max(3, Math.round((v / maxV) * 100)) : 0;
     const showLbl = (i % stepLabel === 0) || i === buckets.length - 1;
-    const tip = `${b.key} Â· ${fmtTokExact(b.tokens)} tokens (Fresh ${fmtTokExact(b.fresh_input)} Â· Cached ${fmtTokExact(b.cached_input)} Â· Out ${fmtTokExact(b.output_tokens)}) Â· ${b.requests} reqs Â· ${fmtUsd(b.cost)} Â· ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
+    const tip = `${b.key} · ${fmtTokExact(b.tokens)} tokens (Fresh ${fmtTokExact(b.fresh_input)} · Cached ${fmtTokExact(b.cached_input)} · Out ${fmtTokExact(b.output_tokens)}) · ${b.requests} reqs · ${fmtUsd(b.cost)} · ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
     const clickAttr = mode === 'daily' ? `onclick="drillUaDay('${esc(b.key)}')"` : '';
     return `<div class="ua-bcol" title="${esc(tip)}" ${clickAttr}>
       <div class="ua-chart-bar m-${metric}" style="height:${pct}%"></div>
@@ -2543,7 +2606,7 @@ function renderUaTable() {
       ? '<tr><td colspan="9" style="color:var(--text-3);text-align:center;padding:24px">No requests found in this timeframe.</td></tr>'
       : logs.map(r => {
         const sc = r.source === 'Exo Proxy' ? 'src-proxy' : (r.source === 'Claude' ? 'src-claude' : '');
-        const ttft = r.ttft_ms ? (r.ttft_ms >= 1000 ? (r.ttft_ms / 1000).toFixed(1) + 's' : r.ttft_ms + 'ms') : 'â€”';
+        const ttft = r.ttft_ms ? (r.ttft_ms >= 1000 ? (r.ttft_ms / 1000).toFixed(1) + 's' : r.ttft_ms + 'ms') : '—';
         return `<tr>
           <td style="color:var(--text-2)" title="${esc(r.date)}">${esc(r.time)}</td>
           <td><span class="ua-src-pill ${sc}">${esc(r.source)}</span></td>
@@ -2552,7 +2615,7 @@ function renderUaTable() {
           <td style="color:#FBBF24;font-weight:600">${fmtUsd(r.cost)}</td>
           <td style="color:#38BDF8" title="${fmtTokExact(r.fresh_input)}">${fmtTokSmart(r.fresh_input)}</td>
           <td style="color:var(--text)" title="${fmtTokExact(r.output_tokens)}">${fmtTokSmart(r.output_tokens)}</td>
-          <td style="color:#34D399" title="${fmtTokExact(r.cached_input)}">${r.cached_input ? fmtTokSmart(r.cached_input) : 'â€”'}</td>
+          <td style="color:#34D399" title="${fmtTokExact(r.cached_input)}">${r.cached_input ? fmtTokSmart(r.cached_input) : '—'}</td>
           <td style="color:var(--text-2)">${ttft}</td>
         </tr>`;
       }).join('');
@@ -2683,7 +2746,7 @@ async function saveQuickKey() {
   const d = await r.json();
   if (!d.ok) { toast(d.message || 'Save failed'); return; }
   inp.value = '';
-  toast(`Saved key for ${p.name} â€” scanning catalog...`);
+  toast(`Saved key for ${p.name} — scanning catalog...`);
   fetchState();
 }
 
@@ -2759,7 +2822,7 @@ async function checkBalanceSelected() {
     const d = await r.json();
     const col = d.ok ? 'var(--green)' : 'var(--amber)';
     showToolResult(
-      `<span><strong style="color:${col}">Balance: ${esc(d.display || '-')}</strong> Â· ${esc(d.detail || '')}</span>`
+      `<span><strong style="color:${col}">Balance: ${esc(d.display || '-')}</strong> · ${esc(d.detail || '')}</span>`
       + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button>`,
       col
     );
@@ -2779,7 +2842,7 @@ async function speedtestSelected(promote = false) {
     const summary = res.map(x => {
       const host = x.url.replace(/^https?:\/\//, '').split('/')[0];
       const tag = x.ok ? `${x.latency_ms}ms` : (x.status ? `HTTP ${x.status}` : 'ERR');
-      return `<span class="tag ${x.ok ? 't-online' : 't-err'}">${esc(host)}${x.is_primary ? ' â˜…' : ''}: ${tag}</span>`;
+      return `<span class="tag ${x.ok ? 't-online' : 't-err'}">${esc(host)}${x.is_primary ? ' ★' : ''}: ${tag}</span>`;
     }).join(' ');
     const best = res.find(x => x.ok);
     const canPromote = best && !best.is_primary && !promote;
@@ -2810,8 +2873,8 @@ async function verifyIdentitySelected() {
     const lbl = ok ? 'VERIFIED' : (d.verdict || 'ERROR').toUpperCase();
     showToolResult(
       `<span><strong style="color:${col}">[${esc(lbl)}]</strong> ${esc(d.requested_model)} &rarr; ${esc(d.reported_model || '-')}`
-      + (d.ttft_ms ? ` Â· ${d.ttft_ms}ms` : '') + (d.fingerprint ? ` Â· fp:${esc(d.fingerprint)}` : '')
-      + ` Â· ${esc(d.detail || '')}</span>`
+      + (d.ttft_ms ? ` · ${d.ttft_ms}ms` : '') + (d.fingerprint ? ` · fp:${esc(d.fingerprint)}` : '')
+      + ` · ${esc(d.detail || '')}</span>`
       + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button>`,
       col
     );
@@ -3005,7 +3068,7 @@ const GUIDE_STEPS = [
     sub: 'A fast, local AI proxy and multi-tool provider switcher that stays quietly in your Windows System Tray.',
     items: [
       { badge: '01', h: 'One-Click Provider Switching', p: 'Paste an API key inline on any provider and click Activate to wire Codex Desktop (or wire Claude Code, Gemini CLI, OpenCode & DeepSeek in Wiring & Engine).' },
-      { badge: '02', h: 'Add or Remove Anything', p: 'Use + Add Provider for custom relays, or hover any provider in the sidebar and click Ã— to permanently remove ones you do not use.' },
+      { badge: '02', h: 'Add or Remove Anything', p: 'Use + Add Provider for custom relays, or hover any provider in the sidebar and click × to permanently remove ones you do not use.' },
       { badge: '03', h: 'Runs Silently in System Tray', p: 'Closing this window keeps the 127.0.0.1:8791 proxy alive in the Windows tray arrow (^). Reopen anytime from the tray icon.' },
     ]
   },
@@ -3013,16 +3076,16 @@ const GUIDE_STEPS = [
     title: 'Strict Model-Aware Failover & Guards',
     sub: 'Built so your coding sessions stay alive without ever getting silently downgraded to a weaker model.',
     items: [
-      { badge: 'FO', h: 'Strict Model Lock (On by Default)', p: 'When a provider goes down, Exo Switch only fails over to backups that carry the exact same requested model â€” it will never downgrade gpt-6.3-astra to a worse model.' },
+      { badge: 'FO', h: 'Strict Model Lock (On by Default)', p: 'When a provider goes down, Exo Switch only fails over to backups that carry the exact same requested model — it will never downgrade gpt-6.3-astra to a worse model.' },
       { badge: 'CB', h: 'Automatic Circuit Breaker', p: 'Consecutive 5xx/429/network failures temporarily trip a provider circuit so requests skip dead relays immediately until cooldown expires.' },
-      { badge: 'BR', h: 'Anti-Luna Shield & Protocol Bridge', p: 'Blocks unwanted Luna downgrades and automatically translates /v1/responses â†” /v1/chat/completions for relays that only speak chat completions.' },
+      { badge: 'BR', h: 'Anti-Luna Shield & Protocol Bridge', p: 'Blocks unwanted Luna downgrades and automatically translates /v1/responses ↔ /v1/chat/completions for relays that only speak chat completions.' },
     ]
   },
   {
     title: 'Live Testing, Spoof Check & Speedtest',
     sub: 'Verify what an upstream relay actually serves before trusting it with your work.',
     items: [
-      { badge: 'ID', h: 'Verify ID (Spoof Check)', p: 'Select a model and click Verify ID to inspect the real reported model name, system fingerprint, and TTFT â€” catching silent swaps immediately.' },
+      { badge: 'ID', h: 'Verify ID (Spoof Check)', p: 'Select a model and click Verify ID to inspect the real reported model name, system fingerprint, and TTFT — catching silent swaps immediately.' },
       { badge: '$$', h: 'Balance & Mirror Speedtest', p: 'Check remaining provider credits with Balance, or add backup Mirror URLs in Edit / Keys and benchmark them with one-click Promote Fastest.' },
       { badge: 'OK', h: 'Catalog Scan & Live Probes', p: 'Click Scan Catalogs or Test All Models to see real-time latency and live health badges across every model.' },
     ]
@@ -3031,7 +3094,7 @@ const GUIDE_STEPS = [
     title: 'Traffic Telemetry, Privacy & Safe Sharing',
     sub: 'Full visibility into every request, with zero hardcoded keys so you can share the app safely.',
     items: [
-      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Traffic tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges â€” saved locally with zero hot-path overhead.' },
+      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Traffic tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges — saved locally with zero hot-path overhead.' },
       { badge: 'PR', h: 'Outbound Secret Redaction & Env Scanner', p: 'Enable Secret Redaction in Wiring & Engine to mask accidental sk-/ghp_/AWS tokens, and scan for conflicting Windows environment variables.' },
       { badge: 'EX', h: 'Safe Config Export', p: 'Export your provider list with API keys automatically stripped so friends can import your setup safely. Reopen this guide anytime via the ? button.' },
     ]
@@ -3103,6 +3166,9 @@ function renderSwatches() {
   ).join('');
 }
 function openDrawer() {
+  document.querySelectorAll('#presetRow .preset-pill').forEach(b => b.classList.remove('active'));
+  const _ph = document.getElementById('presetHint'); if (_ph) _ph.classList.remove('show');
+
   document.getElementById('drawerTitle').textContent = 'Add Provider';
   ['fId','fName','fSub','fUrl','fEnv','fKeys','fDefModel','fFallback','fMirrors','fHeaders'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('fProtocol').value = 'auto';
@@ -3250,22 +3316,35 @@ function connectSSE() {
     document.getElementById('footerStatus').textContent = 'Reconnecting SSE...';
   };
   es.onopen = () => {
-    document.getElementById('footerStatus').textContent = 'Connected Â· Stays in system tray on close';
+    document.getElementById('footerStatus').textContent = 'Connected · Stays in system tray on close';
     if (sseHadError) { sseHadError = false; fetchState(); }
   };
 }
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === '/' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) {
-    e.preventDefault(); document.getElementById('txtSearch').focus();
+  const inField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '');
+  if (e.key === '/' && !inField) {
+    e.preventDefault(); document.getElementById('txtSearch')?.focus();
   } else if (e.key === 'Escape') {
-    closeDrawer(); closeTraceModal(); finishGuide(); closeUaPops();
+    closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops();
+  } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'wiring' };
+    if (tabMap[e.key] && typeof switchTab === 'function') {
+      switchTab(tabMap[e.key]);
+    } else if (tabMap[e.key]) {
+      document.querySelector(`.nav-tab[data-tab="${tabMap[e.key]}"], button[onclick*="${tabMap[e.key]}"]`)?.click();
+    }
   }
 });
+let _resizeRaf = 0;
 window.addEventListener('resize', () => {
-  positionIndicator('navTabs', 'navIndicator', '.nav-tab.active');
-  positionIndicator('filterGroup', 'filterIndicator', '.seg-btn.active');
-});
+  if (_resizeRaf) return;
+  _resizeRaf = requestAnimationFrame(() => {
+    _resizeRaf = 0;
+    positionIndicator('navTabs', 'navIndicator', '.nav-tab.active');
+    positionIndicator('filterGroup', 'filterIndicator', '.seg-btn.active');
+  });
+}, { passive: true });
 document.addEventListener('visibilitychange', () => {
   document.body.classList.toggle('hidden-tab', document.hidden);
   if (!document.hidden && pendingHiddenRefresh) {
@@ -3327,7 +3406,7 @@ async function checkForUpdates(showToast = false) {
     const isNewer = d.state === 'update_available';
     window._updInfo = { ...d, isNewer };
 
-    if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : 'â€”';
+    if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : '—';
     if (verEl) {
       verEl.textContent = d.checksum_url ? 'SHA-256 Ready' : (d.asset_url ? 'PE Header' : 'Manual');
       verEl.style.color = d.checksum_url ? 'var(--green)' : 'var(--text-2)';
@@ -3350,7 +3429,7 @@ async function checkForUpdates(showToast = false) {
     }
     if (pill && pillTxt) {
       pill.classList.toggle('has-update', isNewer);
-      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.2.0'));
+      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.3.0'));
     }
     if (showToast && d.message) toast(d.message);
   } catch (e) {
@@ -3401,6 +3480,56 @@ async function applyAppUpdate() {
 setTimeout(() => {
   if (S?.settings?.update_repo) checkForUpdates(false);
 }, 8000);
+
+
+const PROVIDER_PRESETS = {
+  openai: {
+    name: '', sub: '', url: '', env: 'OPENAI_API_KEY', proto: 'auto', accent: '#22C55E',
+    hint: 'Standard OpenAI-compatible relay. Auto-bridges <code>/v1/responses</code>, <code>/v1/chat/completions</code>, and <code>/v1/messages</code> automatically.'
+  },
+  claude: {
+    name: 'Claude (Anthropic)', sub: 'Anthropic /v1/messages · Bridged to Codex',
+    url: 'https://api.anthropic.com/v1', env: 'ANTHROPIC_API_KEY', proto: 'anthropic', accent: '#E86A33',
+    hint: 'Works with official <code>api.anthropic.com</code> or Claude relays (e.g. <code>routixai.online/v1</code>). Auto-bridges into Codex with prompt caching &amp; works natively in Claude Code.'
+  },
+  deepseek: {
+    name: 'DeepSeek', sub: 'DeepSeek V3 / Reasoner · Bridged to Codex',
+    url: 'https://api.deepseek.com/v1', env: 'DEEPSEEK_API_KEY', proto: 'chat_completions', accent: '#38BDF8',
+    hint: 'Paste your DeepSeek API key and click <b>Activate</b>. Auto-bridges <code>deepseek-chat</code> &amp; <code>deepseek-reasoner</code> into Codex with tool normalization.'
+  },
+  openrouter: {
+    name: 'OpenRouter', sub: 'Multi-model gateway (Claude, DeepSeek, GPT)',
+    url: 'https://openrouter.ai/api/v1', env: 'OPENROUTER_API_KEY', proto: 'auto', accent: '#A855F7',
+    hint: 'Run Claude, DeepSeek, or GPT models through one key. Select any model after saving and click <b>Activate</b>.'
+  }
+};
+
+function applyProviderPreset(key) {
+  const p = PROVIDER_PRESETS[key];
+  if (!p) return;
+  document.querySelectorAll('#presetRow .preset-pill').forEach(b => {
+    b.classList.toggle('active', b.dataset.preset === key);
+  });
+  const hintEl = document.getElementById('presetHint');
+  if (hintEl) {
+    hintEl.innerHTML = p.hint;
+    hintEl.classList.add('show');
+  }
+  const fName = document.getElementById('fName');
+  const fSub = document.getElementById('fSub');
+  const fUrl = document.getElementById('fUrl');
+  const fEnv = document.getElementById('fEnv');
+  const fProto = document.getElementById('fProtocol');
+  if (p.name) fName.value = p.name;
+  if (p.sub) fSub.value = p.sub;
+  if (p.url) fUrl.value = p.url;
+  if (p.env) fEnv.value = p.env;
+  if (fProto) fProto.value = p.proto;
+  if (typeof drawerAccent !== 'undefined') {
+    drawerAccent = p.accent;
+    if (typeof renderSwatches === 'function') renderSwatches();
+  }
+}
 
 </script>
 </body>

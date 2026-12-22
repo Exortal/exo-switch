@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Local end-to-end build, hygiene audit, packaging, checksum, and GitHub Release script for Exo Switch.
 .EXAMPLE
@@ -86,7 +86,7 @@ Write-Host "      Packaged dist\exo-switch.exe, dist\$zipName, dist\SHA256SUMS.t
 
 # 5. Publish (or Dry Run)
 if ($DryRun) {
-    Write-Host "[5/5] DRY RUN COMPLETE â€” no GitHub Release created." -ForegroundColor Yellow
+    Write-Host "[5/5] DRY RUN COMPLETE — no GitHub Release created." -ForegroundColor Yellow
     Write-Host "      Verify checksums:"
     Get-Content "dist\SHA256SUMS.txt"
     exit 0
