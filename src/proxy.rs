@@ -184,8 +184,28 @@ fn safe_ct_header(ct: &str) -> HeaderValue {
 
 pub struct KeySlot {
     pub key: String,
+    /// Held only while a request waits for its turn to be sent, never while
+    /// the answer streams, so one key can carry several streams at once.
     pub lock: Arc<tokio::sync::Mutex<()>>,
     pub meta: Mutex<KeySlotMeta>,
+    /// Answers streaming on this key right now.
+    streams: AtomicUsize,
+}
+
+/// Counts one running stream on a key for as long as it is held.
+struct StreamSeat(Arc<KeySlot>);
+
+impl StreamSeat {
+    fn take(slot: &Arc<KeySlot>) -> Self {
+        slot.streams.fetch_add(1, Ordering::Relaxed);
+        Self(slot.clone())
+    }
+}
+
+impl Drop for StreamSeat {
+    fn drop(&mut self) {
+        self.0.streams.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -199,6 +219,8 @@ pub struct ActivityRecord {
     pub id: u64,
     pub time: String,
     pub pid: String,
+    /// Tool that sent the request (codex, claude, ...).
+    pub client: String,
     pub provider: String,
     pub selected_model: String,
     pub actual_model: String,
@@ -393,6 +415,7 @@ impl AppState {
                         key: k.to_string(),
                         lock: Arc::new(tokio::sync::Mutex::new(())),
                         meta: Mutex::new(KeySlotMeta::default()),
+                        streams: AtomicUsize::new(0),
                     })
                 });
                 existing.push(slot);
@@ -460,6 +483,7 @@ impl AppState {
 
     pub fn begin_request(&self, pid: &str, provider: &str, selected_model: &str) -> u64 {
         let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::live::note_request(id);
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         self.in_progress.fetch_add(1, Ordering::Relaxed);
         let now_ts = Local::now().format("%H:%M:%S").to_string();
@@ -472,6 +496,7 @@ impl AppState {
             id,
             time: now_ts.clone(),
             pid: pid.to_string(),
+            client: crate::live::current_client(),
             provider: provider.to_string(),
             selected_model: sel_clean.clone(),
             actual_model: String::new(),
@@ -876,6 +901,7 @@ impl AppState {
             None
         };
         if let Some(snap) = updated {
+            crate::live::note_finished(&snap);
             let calls = snap.calls.max(1) as u64;
             let failed_calls = if status == 200 {
                 calls.saturating_sub(1)
@@ -1084,7 +1110,7 @@ impl AppState {
     }
 }
 
-fn is_inference_path(clean_sub: &str) -> bool {
+pub fn is_inference_path(clean_sub: &str) -> bool {
     matches!(
         clean_sub.trim_matches('/').to_lowercase().as_str(),
         "responses" | "chat/completions" | "completions" | "messages"
@@ -1792,10 +1818,12 @@ pub async fn proxy_forward(
             }
 
             if is_stream && track_inference {
-                let guard = slot.lock.clone().lock_owned().await;
-                state.pacer_wait(cand_pid).await;
-                if let Ok(mut m) = slot.meta.lock() {
-                    m.last_used = now_secs();
+                {
+                    let _turn = slot.lock.lock().await;
+                    state.pacer_wait(cand_pid).await;
+                    if let Ok(mut m) = slot.meta.lock() {
+                        m.last_used = now_secs();
+                    }
                 }
 
                 let resp_res = state
@@ -1835,7 +1863,6 @@ pub async fn proxy_forward(
                                 .unwrap_or("")
                                 .to_string();
                             let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
-                            drop(guard);
 
                             last_status = StatusCode::from_u16(status_u16)
                                 .unwrap_or(StatusCode::BAD_GATEWAY);
@@ -1941,13 +1968,18 @@ pub async fn proxy_forward(
                             }
                             if status_u16 == 429 {
                                 provider_failed = true;
-                                rate_429_hits = rate_429_hits.saturating_add(1);
+                                // Some providers allow one request per key at a time. With
+                                // another answer still running, wait for it instead of giving up.
+                                let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
+                                if !key_busy {
+                                    rate_429_hits = rate_429_hits.saturating_add(1);
+                                }
                                 let delay = parse_429_delay_secs(
                                     &retry_after_ms,
                                     &retry_after,
                                     &reset_req,
                                     &err_lower,
-                                    rate_429_hits,
+                                    rate_429_hits.max(1),
                                 );
                                 let active_keys = entry
                                     .keys
@@ -1957,7 +1989,7 @@ pub async fn proxy_forward(
                                     .count();
                                 if is_failover
                                     || rate_429_hits > max_429_hits
-                                    || req_started.elapsed().as_secs() >= 180
+                                    || (!key_busy && req_started.elapsed().as_secs() >= 180)
                                 {
                                     break;
                                 }
@@ -2007,12 +2039,12 @@ pub async fn proxy_forward(
                         }
 
                         // 200 OK streaming
+                        let seat = StreamSeat::take(&slot);
                         state.circuit_breaker.record_success(cand_pid);
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
 
                         let hdr_model = extract_model_from_reqwest_headers(upstream_resp.headers());
                         if is_luna_model(&hdr_model) {
-                            drop(guard);
                             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
                             state.finish_request(rec_id, 502, &hdr_model);
                             return luna_block_response(
@@ -2043,7 +2075,7 @@ pub async fn proxy_forward(
                             let sent_m_bg = sent_model.clone();
                             let pid_bg = cand_pid.clone();
                             tokio::spawn(async move {
-                                let _keep_lock = guard;
+                                let _seat = seat;
                                 let mut conv = AnthropicToResponsesSse::new(&sent_m_bg);
                                 let mut carry = String::new();
                                 'abridge: while let Some(chunk_res) = stream.next().await {
@@ -2136,7 +2168,7 @@ pub async fn proxy_forward(
                             let sent_m_bg = sent_model.clone();
                             let pid_bg = cand_pid.clone();
                             tokio::spawn(async move {
-                                let _keep_lock = guard;
+                                let _seat = seat;
                                 let mut conv = ChatToResponsesSse::new(&sent_m_bg);
                                 let mut carry = String::new();
                                 'bridge: while let Some(chunk_res) = stream.next().await {
@@ -2240,7 +2272,6 @@ pub async fn proxy_forward(
                                     };
                                     carry = scan.carry;
                                     if let Some(bad) = scan.bad_luna {
-                                        drop(guard);
                                         state.luna_blocks.fetch_add(1, Ordering::Relaxed);
                                         state.finish_request(rec_id, 502, &bad);
                                         return luna_block_response(
@@ -2277,7 +2308,7 @@ pub async fn proxy_forward(
                             || peek_text.contains("response.done")
                             || peek_text.contains("data: [DONE]");
                         if (peek_err || (!broke_early && !has_done)) && attempt < max_retries {
-                            drop(guard);
+                            drop(seat);
                             provider_failed = true;
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
                             last_status = StatusCode::BAD_GATEWAY;
@@ -2299,7 +2330,7 @@ pub async fn proxy_forward(
                         let pid_bg = cand_pid.clone();
 
                         tokio::spawn(async move {
-                            let _keep_lock = guard;
+                            let _seat = seat;
                             let mut late_carry = carry;
                             let mut tok_carry = tok_buf;
                             let mut final_model = detected_model;
@@ -2412,7 +2443,6 @@ pub async fn proxy_forward(
                             });
                     }
                     Err(exc) => {
-                        drop(guard);
                         provider_failed = true;
                         state.total_errors.fetch_add(1, Ordering::Relaxed);
                         last_status = StatusCode::BAD_GATEWAY;
@@ -2432,10 +2462,12 @@ pub async fn proxy_forward(
 
             // Non-streaming path (also handles live SSE pass-through if upstream forces text/event-stream)
             let resp_res = if track_inference {
-                let _guard = slot.lock.clone().lock_owned().await;
-                state.pacer_wait(cand_pid).await;
-                if let Ok(mut m) = slot.meta.lock() {
-                    m.last_used = now_secs();
+                {
+                    let _turn = slot.lock.lock().await;
+                    state.pacer_wait(cand_pid).await;
+                    if let Ok(mut m) = slot.meta.lock() {
+                        m.last_used = now_secs();
+                    }
                 }
                 state
                     .client
@@ -2765,13 +2797,18 @@ pub async fn proxy_forward(
                     }
                     if status_u16 == 429 {
                         provider_failed = true;
-                        rate_429_hits = rate_429_hits.saturating_add(1);
+                        // Some providers allow one request per key at a time. With
+                                // another answer still running, wait for it instead of giving up.
+                                let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
+                                if !key_busy {
+                                    rate_429_hits = rate_429_hits.saturating_add(1);
+                                }
                         let delay = parse_429_delay_secs(
                             &retry_after_ms,
                             &retry_after,
                             &reset_req,
                             &err_lower,
-                            rate_429_hits,
+                            rate_429_hits.max(1),
                         );
                         let active_keys = entry
                             .keys
@@ -2781,7 +2818,7 @@ pub async fn proxy_forward(
                             .count();
                         if is_failover
                             || rate_429_hits > max_429_hits
-                            || req_started.elapsed().as_secs() >= 180
+                            || (!key_busy && req_started.elapsed().as_secs() >= 180)
                         {
                             break;
                         }

@@ -1,0 +1,86 @@
+/* Exa, the mascot. Shared by the dashboard and the desktop overlay. */
+.exa { display: block; overflow: visible; --o: var(--glow); }
+.m-crop { overflow: hidden; border-radius: 28%; }
+/* Small faces hold still, so an idle window costs nothing. */
+.m-crop:not([data-mood='busy']) *, .m-crop .m-all { animation: none !important; }
+.exa[data-mood='good'] { --o: #22c55e; }
+.exa[data-mood='luna'] { --o: #f43f5e; }
+.exa[data-mood='bad'] { --o: #f97316; }
+.m-line { stroke: #120b22; stroke-width: 2.4; stroke-linejoin: round; }
+.m-thin, .m-strand, .m-brow, .m-worry, .m-stern, .m-pout, .m-shut, .m-doze, .m-smile, .m-wobble { fill: none; stroke: #1d1233; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.4; }
+.m-thin { stroke-width: 1.6; }
+.m-strand { stroke: #c4a7ff; stroke-width: 2; opacity: .4; }
+.m-shut, .m-doze { stroke-width: 4; }
+.m-ring { fill: none; stroke: var(--o); stroke-width: 4.5; stroke-linecap: round; }
+.m-dot, .m-led { fill: var(--o); }
+.m-dot { fill: #fff; stroke: var(--o); stroke-width: 2.5; offset-path: path('M58 53C55 40 84 29 117 24S181 22 182 34C184 46 156 57 122 62S61 65 58 53'); animation: mGo 5s linear infinite; }
+.m-blush { fill: #fb7185; opacity: .45; }
+.m-grin { fill: #a8324a; stroke: #1d1233; stroke-width: 2.4; stroke-linejoin: round; }
+.m-oh { fill: #a8324a; stroke: #1d1233; stroke-width: 2; }
+.m-pin, .m-moon { fill: #fde68a; stroke: #120b22; stroke-width: 2; stroke-linejoin: round; }
+.m-shut, .m-doze, .m-worry, .m-stern, .m-pout, .m-cross, .m-grin, .m-wobble, .m-oh, .m-star, .m-extra > * { display: none; }
+.m-scan rect { fill: rgba(139, 92, 246, .28); stroke: #c4a7ff; stroke-width: 2; }
+.m-scan path { stroke: #e9deff; stroke-width: 3; stroke-linecap: round; }
+.m-scan .m-beam { stroke: #fff; animation: mBeam 1.3s ease-in-out infinite alternate; }
+.m-spark { fill: #fde68a; }
+.m-spark path { animation: mTwinkle 1.1s ease-in-out infinite alternate; }
+.m-drop { fill: #7dd3fc; stroke: #120b22; stroke-width: 2; }
+.m-bang { fill: none; stroke: #f97316; stroke-width: 9; stroke-linecap: round; animation: mShake .5s infinite alternate; transform-origin: 209px 80px; }
+/* always moving a little */
+.m-all { animation: mFloat 3.4s ease-in-out infinite; }
+.m-tailL { transform-origin: 70px 84px; animation: mSwayL 3.4s ease-in-out infinite alternate; }
+.m-tailR { transform-origin: 170px 84px; animation: mSwayR 3.4s ease-in-out infinite alternate; }
+.m-cable { transform-origin: 142px 232px; animation: mSwayR 2.1s ease-in-out infinite alternate; }
+.m-ahoge { transform-origin: 122px 42px; stroke: #120b22; stroke-width: 2.4; stroke-linejoin: round; animation: mSwayR 1.7s ease-in-out infinite alternate; }
+.m-head { transform-origin: 120px 165px; animation: mNod 6s ease-in-out infinite alternate; }
+.m-open { transform-origin: 0 2px; animation: mBlink 4.6s infinite; }
+.m-armL { transform-origin: 97px 182px; } .m-armR { transform-origin: 143px 182px; }
+/* moods */
+.exa[data-mood='luna'] :is(.m-ban, .m-moon, .m-cross, .m-stern, .m-pout), .exa[data-mood='busy'] .m-scan, .exa:is([data-mood='good'], [data-mood='news']) .m-spark, .exa[data-mood='bad'] :is(.m-drop, .m-bang, .m-worry, .m-wobble), .exa[data-mood='good'] :is(.m-shut, .m-grin), .exa[data-mood='news'] :is(.m-star, .m-grin), .exa[data-mood='calm'] .m-doze, .exa[data-mood='busy'] .m-oh { display: block; }
+.exa:is([data-mood='good'], [data-mood='calm']) .m-open, .exa:is([data-mood='bad'], [data-mood='luna']) :is(.m-brow, .m-smile), .exa[data-mood='luna'] :is(.m-armL, .m-armR), .exa:is([data-mood='good'], [data-mood='news'], [data-mood='busy']) .m-smile { display: none; }
+.exa[data-mood='luna'] .m-cross { transform-origin: 120px 190px; animation: mCross .45s cubic-bezier(.3, 1.6, .5, 1) backwards, mPush 1.5s .5s ease-in-out infinite alternate; }
+.exa[data-mood='luna'] .m-ban { transform-origin: 208px 110px; animation: mStamp .45s .25s cubic-bezier(.3, 1.6, .5, 1) backwards, mTilt 1.1s .75s ease-in-out infinite alternate; }
+.m-ban circle, .m-ban circle + path { fill: none; stroke: #f43f5e; stroke-width: 6; stroke-linecap: round; }
+.exa[data-mood='busy'] .m-look { animation: mLook 1.3s ease-in-out infinite alternate; }
+.exa[data-mood='busy'] .m-armL { transform: rotate(-14deg); } .exa[data-mood='busy'] .m-armR { transform: rotate(14deg); }
+.exa[data-mood='busy'] .m-dot { animation-duration: 1.3s; }
+.exa[data-mood='good'] .m-all { animation: mHop .75s cubic-bezier(.3, 0, .4, 1) infinite alternate; }
+.exa:is([data-mood='good'], [data-mood='news']) .m-armL { animation: mCheerL .38s ease-in-out infinite alternate; }
+.exa:is([data-mood='good'], [data-mood='news']) .m-armR { animation: mCheerR .38s ease-in-out infinite alternate; }
+.exa[data-mood='news'] .m-armL { animation: none; }
+.exa[data-mood='bad'] .m-look { transform: scale(.82); }
+.exa[data-mood='bad'] .m-head { animation: mShake .28s ease-in-out infinite alternate; }
+.exa[data-mood='bad'] .m-drop { animation: mDrip 1.6s ease-in infinite; }
+.exa[data-mood='calm'] .m-head { animation: mDoze 3.4s ease-in-out infinite alternate; }
+@keyframes mGo { to { offset-distance: 100%; } }
+@keyframes mFloat { 50% { transform: translateY(-6px); } }
+@keyframes mHop { from { transform: translateY(3px); } to { transform: translateY(-13px); } }
+@keyframes mSwayL { from { transform: rotate(-3deg); } to { transform: rotate(4deg); } }
+@keyframes mSwayR { from { transform: rotate(4deg); } to { transform: rotate(-4deg); } }
+@keyframes mNod { from { transform: rotate(-2deg); } to { transform: rotate(2.5deg); } }
+@keyframes mDoze { from { transform: rotate(3deg); } to { transform: rotate(7deg) translateY(3px); } }
+@keyframes mBlink { 0%, 94%, 100% { transform: none; } 97% { transform: scaleY(.08); } }
+@keyframes mLook { from { transform: translateX(-3px); } to { transform: translateX(3px); } }
+@keyframes mBeam { to { transform: translateX(72px); } }
+@keyframes mTwinkle { from { opacity: .25; } to { opacity: 1; } }
+@keyframes mCross { from { transform: translateY(14px) scale(.6); opacity: 0; } }
+@keyframes mPush { to { transform: scale(1.05); } }
+@keyframes mStamp { from { transform: scale(2.2); opacity: 0; } }
+@keyframes mTilt { from { transform: rotate(-5deg); } to { transform: rotate(5deg); } }
+@keyframes mCheerL { from { transform: rotate(120deg); } to { transform: rotate(142deg); } }
+@keyframes mCheerR { from { transform: rotate(-120deg); } to { transform: rotate(-142deg); } }
+@keyframes mShake { from { transform: rotate(-1.6deg); } to { transform: rotate(1.6deg); } }
+@keyframes mDrip { from { transform: translateY(-4px); opacity: 1; } 80% { opacity: 1; } to { transform: translateY(22px); opacity: 0; } }
+
+/* the message she brings */
+.exa-pop { display: flex; align-items: flex-end; gap: 2px; opacity: 0; visibility: hidden; transform: translateY(20px) scale(.92); transform-origin: 100% 100%; transition: opacity .2s, transform .45s cubic-bezier(.3, 1.5, .5, 1), visibility .2s; }
+.exa-pop.show { opacity: 1; visibility: visible; transform: none; }
+.op-me { flex: none; filter: drop-shadow(0 4px 14px color-mix(in srgb, var(--glow) 45%, transparent)); }
+.op-say { position: relative; max-width: 290px; margin-bottom: 52px; border-radius: 18px 18px 5px 18px; border: 1px solid color-mix(in srgb, var(--glow) 45%, #333); background: #1a1a1c; box-shadow: 0 8px 22px rgba(0, 0, 0, .45); }
+.op-say button { border: 0; background: none; font: 13px/1.45 var(--sans); color: #fafafa; cursor: pointer; }
+.op-text { display: block; padding: 12px 36px 13px 15px; text-align: left; border-radius: inherit; }
+.op-text b { display: block; font-weight: 600; }
+.op-text span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; color: #b4b4b4; overflow-wrap: anywhere; }
+.op-say .op-x { position: absolute; top: 7px; right: 7px; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 8px; color: #a3a3a3; }
+.op-say .op-x:hover { background: rgba(255, 255, 255, .1); color: #fff; }
+@media (prefers-reduced-motion: reduce) { .exa *, .exa-pop { animation: none !important; transition: none !important; } }

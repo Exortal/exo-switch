@@ -23,11 +23,20 @@ pub fn spawn_tray(state: Arc<AppState>, shutdown_notify: Arc<Notify>) {
 #[cfg(not(windows))]
 pub fn spawn_tray(_state: Arc<AppState>, _shutdown_notify: Arc<Notify>) {}
 
+/// Shows a Windows notification from the tray icon.
+#[cfg(windows)]
+pub fn notify(title: &str, body: &str) {
+    win_tray::notify(title, body);
+}
+
+#[cfg(not(windows))]
+pub fn notify(_title: &str, _body: &str) {}
+
 #[cfg(windows)]
 mod win_tray {
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::sync::Notify;
@@ -66,6 +75,9 @@ mod win_tray {
     const NIF_MESSAGE: UINT = 0x00000001;
     const NIF_ICON: UINT = 0x00000002;
     const NIF_TIP: UINT = 0x00000004;
+    const NIF_INFO: UINT = 0x00000010;
+    const NIN_BALLOONUSERCLICK: UINT = 0x0405;
+    const NIIF_INFO: DWORD = 0x00000001;
 
     const IMAGE_ICON: UINT = 1;
     const LR_LOADFROMFILE: UINT = 0x0010;
@@ -222,15 +234,18 @@ mod win_tray {
 
     static TRAY_CTX: OnceLock<TrayContext> = OnceLock::new();
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
     static LAST_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn write_tip(buf: &mut [u16; 128], text: &str) {
+    /// Fills a fixed text field, always leaving the closing zero.
+    fn write_tip(buf: &mut [u16], text: &str) {
         buf.fill(0);
-        for (i, ch) in text.encode_utf16().take(127).enumerate() {
+        let room = buf.len() - 1;
+        for (i, ch) in text.encode_utf16().take(room).enumerate() {
             buf[i] = ch;
         }
     }
@@ -260,6 +275,21 @@ mod win_tray {
         };
         write_tip(&mut nid.sz_tip, tip);
         nid
+    }
+
+    pub fn notify(title: &str, body: &str) {
+        let hwnd = TRAY_HWND.load(Ordering::Relaxed);
+        let Some(ctx) = TRAY_CTX.get().filter(|_| hwnd != 0) else {
+            return;
+        };
+        let mut nid = make_nid(hwnd as HWND, ctx.icon_ptr as HICON, current_tip(&ctx.state));
+        nid.u_flags |= NIF_INFO;
+        nid.dw_info_flags = NIIF_INFO;
+        write_tip(&mut nid.sz_info_title, title);
+        write_tip(&mut nid.sz_info, body);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 
     fn current_tip(state: &AppState) -> &'static str {
@@ -391,7 +421,7 @@ mod win_tray {
             WM_TRAYICON => {
                 let event = (l_param as u32) & 0xFFFF;
                 match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_window_debounced(),
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => open_window_debounced(),
                     WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd),
                     _ => {}
                 }
@@ -457,6 +487,7 @@ mod win_tray {
 
             let nid = make_nid(hwnd, hicon, current_tip(&state));
             Shell_NotifyIconW(NIM_ADD, &nid);
+            TRAY_HWND.store(hwnd as usize, Ordering::Relaxed);
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {

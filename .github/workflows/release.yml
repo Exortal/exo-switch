@@ -75,9 +75,31 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
 
       - name: Build LTO-optimized Windows release binary
         run: cargo build --release
+
+      - name: Build Tauri window
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            Get-ChildItem "${env:ProgramFiles(x86)}", "$env:ProgramFiles" -Filter "Inno Setup *" -Directory |
+              ForEach-Object { Join-Path $_.FullName "ISCC.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not (Find-Iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Could not install Inno Setup" }
+          }
+          $iscc = Find-Iscc
+          & $iscc /Q "/DAppVersion=${{ steps.meta.outputs.version }}" installer\ExoSwitch.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
 
       - name: Package release artifacts & SHA256SUMS.txt
         shell: pwsh
@@ -87,20 +109,24 @@ jobs:
 
           $exeSrc = "target\release\exo-switch.exe"
           if (-not (Test-Path $exeSrc)) { throw "Missing $exeSrc" }
+          $uiSrc = "src-tauri\target\release\exo-switch-ui.exe"
+          if (-not (Test-Path $uiSrc)) { throw "Missing $uiSrc" }
 
-          # Standalone binary for in-app auto-updater
+          # Versions before 1.4 can only update from this file. Keep it: with the
+          # installer as the only .exe they would replace themselves with it.
           Copy-Item $exeSrc "dist\exo-switch.exe" -Force
 
           # Portable zip bundle with binary, icon, shortcuts, and config templates
           $stage = "dist\stage\exo-switch-$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
           Copy-Item $exeSrc "$stage\exo-switch.exe" -Force
+          Copy-Item $uiSrc "$stage\exo-switch-ui.exe" -Force
           if (Test-Path "assets\icon.ico") { Copy-Item "assets\icon.ico" "$stage\assets\icon.ico" -Force }
           Copy-Item "install-shortcuts.bat" "$stage\" -Force
           Copy-Item ".env.example" "$stage\" -Force
           Copy-Item "proxy_config.example.json" "$stage\" -Force
           Copy-Item "README.md" "$stage\" -Force
-          Copy-Item "LICENSE" "$stage\" -Force
+          Copy-Item "LICENSE","THIRD_PARTY_NOTICES.md","CHANGELOG.md" "$stage\" -Force
 
           $zipPath = "dist\exo-switch-v$ver-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
@@ -108,7 +134,7 @@ jobs:
 
           # Generate SHA256SUMS.txt
           $checksumLines = @()
-          foreach ($art in @("exo-switch.exe", "exo-switch-v$ver-windows-x64.zip")) {
+          foreach ($art in @("ExoSwitch-Setup-v$ver.exe", "exo-switch.exe", "exo-switch-v$ver-windows-x64.zip")) {
             $h = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$art").Hash.ToLower()
             $checksumLines += "$h  $art"
           }
@@ -124,12 +150,19 @@ jobs:
           $repo = "${{ github.repository }}"
           $sums = Get-Content -Raw "dist\SHA256SUMS.txt"
 
+          # Notes come from this version's section in CHANGELOG.md
+          $log = (Get-Content -Raw "CHANGELOG.md") -replace "`r", ""
+          $pattern = "(?ms)^## v" + [regex]::Escape($ver) + " \|[^|\n]*\| ([^\n]*)\n(.*?)(?=^## v|\z)"
+          if ($log -notmatch $pattern) { throw "CHANGELOG.md has no entry for v$ver" }
+          $title = $Matches[1].Trim()
+          $changes = $Matches[2].Trim()
+
           $notes = @"
           <div align="center">
 
           # Exo Switch ``$tag``
 
-          **Stability, Stream Resilience & Zero-Break Codex Compaction Update**  
+          **$title**  
           *Native Rust Local AI Proxy for Codex Desktop · Claude Code · DeepSeek · OpenCode · Gemini CLI*
 
           <p>
@@ -145,27 +178,15 @@ jobs:
             <img src="https://raw.githubusercontent.com/$repo/$tag/assets/screenshots/01-providers-health.png" alt="Exo Switch Providers and Health" width="900" />
           </p>
 
-          > [!IMPORTANT]
-          > **Why You Should Update:** This release fixes three silent stability issues during long Codex coding sessions—broken background auto-compaction, premature stream disconnects (``Reconnecting 1/5``), and sluggish ``429`` recovery on busy relays—while keeping your preferred active provider locked in.
-
-          ---
-
-          ## What Changed & Why It Matters
-
-          | Fix / Upgrade | What Happened Before | How ``$tag`` Fixes It |
-          | :--- | :--- | :--- |
-          | **Smart Outbound Luna Upgrade** | Codex sends internal background jobs *(auto-compaction, thread titles, helper checks)* as ``gpt-6-luna``. Hard-blocking them with ``403`` caused 30+ retries and broke compaction. | Outbound ``gpt-6-luna`` requests are now **silently upgraded to your active model** *(e.g. ``gpt-6.3-astra``)*—Luna is still never used, compaction succeeds cleanly, and **inbound** upstream Luna swaps remain hard-blocked with ``502``. |
-          | **Empty & Dropped Stream Recovery** | Busy relays sometimes returned ``HTTP 200 OK`` and closed the connection early, triggering ``Reconnecting 1/5: stream closed before response.completed`` in Codex. | Exo Switch now detects premature/empty ``200 OK`` SSE drops during stream startup and **retries upstream transparently** (logged as ``EMPTY_SSE_RETRY``) before Codex ever sees a broken stream. |
-          | **30s TCP Keepalive** | Long reasoning/thinking pauses could get silently severed by intermediate proxies or routers. | Enabled **30-second TCP keepalives** on all upstream connections so long thinking turns stay alive end-to-end. |
-          | **Faster 429 Recovery & Burst Pacing** | Fixed ``20s`` retry sleeps only allowed ~10 attempts in 3 minutes, and rapid back-to-back tool bursts immediately re-tripped rate limits. | Capped 429 backoff at **``10s`` + jitter** *(~2× more retry windows inside 180s)* and added **``1.5s`` adaptive post-429 pacing**—catching open slots faster without prematurely downgrading your active provider. |
+          $changes
 
           ---
 
           ## How to Upgrade
 
-          - **From ``v1.3.0`` (1-Click Auto-Update):** Open **Exo Switch** → click the **`v1.3.0`** pill in the top bar → **Check Now → Download, Verify & Restart**.
-          - **From ``v1.2.0``:** Enter ``Exortal/exo-switch`` once in **Wiring & Engine → Auto-Updater**, save, then click **Check Now** *(or replace ``exo-switch.exe`` from the zip below—all saved keys and providers are preserved)*.
-          - **Fresh Install:** Download **``exo-switch-v$ver-windows-x64.zip``** below, extract it, and launch ``exo-switch.exe`` *(optional: run ``install-shortcuts.bat`` for Desktop & Start Menu shortcuts)*.
+          Download **``ExoSwitch-Setup-v$ver.exe``** and run it. It installs over your current version and keeps your keys and providers. From v1.4 on, the in-app updater does this for you.
+
+          Coming from v1.3 or older, use the installer: the old in-app updater replaces ``exo-switch.exe`` only and leaves the new window out. Prefer no installer? Use **``exo-switch-v$ver-windows-x64.zip``**.
 
           <details>
           <summary><strong>SHA-256 Checksums & Windows SmartScreen Verification</strong></summary>
@@ -185,6 +206,7 @@ jobs:
         with:
           name: exo-switch-${{ steps.meta.outputs.tag }}-windows-x64
           path: |
+            dist/ExoSwitch-Setup-v${{ steps.meta.outputs.version }}.exe
             dist/exo-switch.exe
             dist/exo-switch-v${{ steps.meta.outputs.version }}-windows-x64.zip
             dist/SHA256SUMS.txt
@@ -200,6 +222,7 @@ jobs:
           draft: false
           prerelease: false
           files: |
+            dist/ExoSwitch-Setup-v${{ steps.meta.outputs.version }}.exe
             dist/exo-switch.exe
             dist/exo-switch-v${{ steps.meta.outputs.version }}-windows-x64.zip
             dist/SHA256SUMS.txt

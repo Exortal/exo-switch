@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anti_luna;
+mod changelog;
 mod config;
 mod features;
+mod geo;
+mod live;
+mod notices;
+mod overlay;
 mod probe;
 mod providers;
 mod proxy;
@@ -30,7 +35,7 @@ use crate::probe::{
     probe_one_model, scan_provider_catalog, test_provider_models, ProviderProbeState,
 };
 use crate::providers::{builtin_order_index, merge_builtin_providers};
-use crate::proxy::{proxy_forward, AppState};
+use crate::proxy::AppState;
 use crate::usage_sync::UsageQuery;
 use crate::wiring::{
     restore_codex_backup, wire_claude_code, wire_cli_env, wire_codex, wire_deepseek_harness,
@@ -57,6 +62,12 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
 const DASHBOARD_HTML: &str = include_str!("../ui/index.html");
+const DASHBOARD_FX_CSS: &str = include_str!("../ui/fx.css");
+const DASHBOARD_FX_JS: &str = include_str!("../ui/fx.js");
+const EXA_HTML: &str = include_str!("../ui/exa.html");
+const EXA_CSS: &str = include_str!("../ui/exa.css");
+const EXA_JS: &str = include_str!("../ui/exa.js");
+const BRAND_ICONS: &str = include_str!("../ui/brands.svg");
 pub(crate) const FAVICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -71,7 +82,7 @@ async fn route_named_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_forward(state, Some(provider_id), subpath, method, uri, headers, body).await
+    live::forward(state, Some(provider_id), subpath, method, uri, headers, body).await
 }
 
 async fn route_default_provider(
@@ -82,7 +93,7 @@ async fn route_default_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_forward(state, None, subpath, method, uri, headers, body).await
+    live::forward(state, None, subpath, method, uri, headers, body).await
 }
 
 // ---------------------------------------------------------------------------
@@ -93,6 +104,112 @@ async fn serve_dashboard() -> impl IntoResponse {
         [(header::CACHE_CONTROL, "no-cache")],
         Html(DASHBOARD_HTML),
     )
+}
+
+async fn serve_fx_css() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        DASHBOARD_FX_CSS,
+    )
+}
+
+async fn serve_brand_icons() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "image/svg+xml")],
+        BRAND_ICONS,
+    )
+}
+
+async fn serve_fx_js() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        DASHBOARD_FX_JS,
+    )
+}
+
+/// The page inside the desktop overlay.
+async fn serve_exa() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-cache")], Html(EXA_HTML))
+}
+
+async fn serve_exa_css() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/css; charset=utf-8")], EXA_CSS)
+}
+
+async fn serve_exa_js() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/javascript; charset=utf-8")], EXA_JS)
+}
+
+/// Context window use per tool. Reads session logs, so it runs off the async threads.
+async fn api_context(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let snap = tokio::task::spawn_blocking(move || live::context_snapshot(&state)).await;
+    Json(snap.unwrap_or_else(|_| json!({ "ok": false, "services": [] })))
+}
+
+async fn api_load(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(live::load_snapshot(&state))
+}
+
+#[derive(Deserialize)]
+struct ChangelogQuery {
+    refresh: Option<u8>,
+}
+
+async fn api_changelog(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ChangelogQuery>,
+) -> Json<Value> {
+    let repo = resolved_update_repo(&state.config_snapshot().update_repo);
+    Json(changelog::changelog(&state.client, &repo, q.refresh == Some(1)).await)
+}
+
+#[derive(Deserialize)]
+struct LocationsQuery {
+    all: Option<u8>,
+    refresh: Option<u8>,
+}
+
+async fn api_locations(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LocationsQuery>,
+) -> Json<Value> {
+    let cfg = state.config_snapshot();
+    Json(geo::locations(&state.client, &cfg, q.all == Some(1), q.refresh == Some(1)).await)
+}
+
+async fn api_notices() -> Json<Value> {
+    Json(notices::snapshot())
+}
+
+#[derive(Deserialize)]
+struct NoticeShownReq {
+    id: i64,
+}
+
+async fn api_notice_shown(Json(req): Json<NoticeShownReq>) -> Json<Value> {
+    overlay::mark_shown(req.id);
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct NoticeOpenReq {
+    #[serde(default)]
+    pid: String,
+}
+
+/// A click on the overlay: bring up the dashboard at that provider.
+async fn api_notice_open(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<NoticeOpenReq>,
+) -> Json<Value> {
+    state.emit_event("open", json!({ "pid": req.pid }));
+    tokio::task::spawn_blocking(launch_app_window);
+    Json(json!({ "ok": true }))
+}
+
+async fn api_check_now(State(state): State<Arc<AppState>>) -> Json<Value> {
+    tokio::spawn(notices::check(state, true));
+    Json(json!({ "ok": true }))
 }
 
 async fn api_health() -> Json<Value> {
@@ -247,6 +364,9 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "circuit_cooldown_seconds": cfg_snap.circuit_cooldown_seconds,
             "privacy_filter_enabled": cfg_snap.privacy_filter_enabled,
             "update_repo": resolved_update_repo(&cfg_snap.update_repo),
+            "notify_luna": cfg_snap.notify_luna,
+            "exa_overlay": cfg_snap.exa_overlay,
+            "auto_check": cfg_snap.auto_check,
         },
         "codex_config_path": codex_config_path().to_string_lossy(),
         "total_requests": state.total_requests.load(Ordering::Relaxed),
@@ -312,6 +432,9 @@ struct SettingsReq {
     circuit_cooldown_seconds: Option<u64>,
     privacy_filter_enabled: Option<bool>,
     update_repo: Option<String>,
+    notify_luna: Option<bool>,
+    exa_overlay: Option<bool>,
+    auto_check: Option<notices::AutoCheck>,
 }
 
 async fn api_settings(
@@ -323,10 +446,11 @@ async fn api_settings(
             cfg.cooldown_seconds = v.clamp(5, 600);
         }
         if let Some(v) = req.turn_limit_max {
-            cfg.turn_limit_max = v.clamp(10, 500);
+            // 0 turns history trimming off.
+            cfg.turn_limit_max = if v == 0 { 0 } else { v.clamp(10, 500) };
         }
         if let Some(v) = req.turn_limit_keep_recent {
-            cfg.turn_limit_keep_recent = v.clamp(4, 200);
+            cfg.turn_limit_keep_recent = if v == 0 { 0 } else { v.clamp(4, 200) };
         }
         if let Some(v) = req.max_retries {
             cfg.max_retries = v.clamp(1, 50);
@@ -358,6 +482,18 @@ async fn api_settings(
         }
         if let Some(v) = req.circuit_cooldown_seconds {
             cfg.circuit_cooldown_seconds = v.clamp(10, 600);
+        }
+        if let Some(v) = req.notify_luna {
+            cfg.notify_luna = v;
+        }
+        if let Some(v) = req.exa_overlay {
+            cfg.exa_overlay = v;
+        }
+        if let Some(mut plan) = req.auto_check {
+            plan.minutes = plan.minutes.clamp(5, 24 * 60);
+            plan.providers.retain(|p| cfg.providers.contains_key(p));
+            plan.providers.dedup();
+            cfg.auto_check = plan;
         }
         if let Some(v) = req.privacy_filter_enabled {
             cfg.privacy_filter_enabled = v;
@@ -676,6 +812,8 @@ async fn api_balance(State(state): State<Arc<AppState>>, Path(pid): Path<String>
 #[derive(Deserialize, Default)]
 struct SpeedtestReq {
     promote: Option<bool>,
+    /// Test a single address instead of the primary and all mirrors.
+    only: Option<String>,
 }
 
 async fn api_speedtest(
@@ -688,13 +826,25 @@ async fn api_speedtest(
         let cfg = state.config_snapshot();
         cfg.providers.get(&pid).cloned()
     };
-    let Some(entry) = entry else {
+    let Some(mut entry) = entry else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "message": "Provider not found" })),
         )
             .into_response();
     };
+    if let Some(url) = &req.only {
+        // Only addresses saved for this provider: the request carries its key.
+        if *url != entry.base_url && !entry.mirror_urls.contains(url) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": "Unknown address" })),
+            )
+                .into_response();
+        }
+        entry.base_url = url.clone();
+        entry.mirror_urls.clear();
+    }
 
     let results = speedtest_provider_mirrors(&state.client, &entry).await;
     let mut promoted: Option<String> = None;
@@ -1148,6 +1298,10 @@ enum PortStatus {
 fn check_port_status() -> PortStatus {
     use std::io::{Read, Write};
     let addr: SocketAddr = format!("{}:{}", local_host(), local_port()).parse().unwrap();
+    // Instant when nothing listens; a refused connection is slow on Windows.
+    if std::net::TcpListener::bind(addr).is_ok() {
+        return PortStatus::Free;
+    }
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return PortStatus::Free;
     };
@@ -1192,6 +1346,12 @@ fn free_port_if_occupied_by_legacy_proxy() {
 }
 
 pub(crate) fn launch_app_window() {
+    // Tauri window (src-tauri/), installed next to this exe. The browser window
+    // below is only the fallback for when it is missing.
+    if overlay::window_exe().is_some_and(|ui| std::process::Command::new(ui).spawn().is_ok()) {
+        return;
+    }
+
     let url = format!("{}/_ui", base_local_url());
 
     #[cfg(windows)]
@@ -1276,6 +1436,7 @@ async fn main() {
 
     let cfg = load_config();
     let state = AppState::new(cfg);
+    notices::start(state.clone());
 
     // Debounced background usage stats persistence (zero disk I/O on the proxy hot path)
     {
@@ -1311,6 +1472,20 @@ async fn main() {
     let app = Router::new()
         .route("/", get(serve_dashboard))
         .route("/_ui", get(serve_dashboard))
+        .route("/_ui/fx.css", get(serve_fx_css))
+        .route("/_ui/fx.js", get(serve_fx_js))
+        .route("/_ui/brands.svg", get(serve_brand_icons))
+        .route("/_ui/exa", get(serve_exa))
+        .route("/_ui/exa.css", get(serve_exa_css))
+        .route("/_ui/exa.js", get(serve_exa_js))
+        .route("/_api/context", get(api_context))
+        .route("/_api/load", get(api_load))
+        .route("/_api/notices", get(api_notices))
+        .route("/_api/notices/check", post(api_check_now))
+        .route("/_api/notices/shown", post(api_notice_shown))
+        .route("/_api/notices/open", post(api_notice_open))
+        .route("/_api/locations", get(api_locations))
+        .route("/_api/changelog", get(api_changelog))
         .route("/favicon.ico", get(serve_favicon))
         .route("/icon.png", get(serve_icon_png))
         .route("/_api/health", get(api_health))
@@ -1373,10 +1548,8 @@ async fn main() {
     tray::spawn_tray(state.clone(), shutdown_notify.clone());
 
     if !headless {
-        tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(180)).await;
-            launch_app_window();
-        });
+        // The port is already open, so the window can load straight away.
+        tokio::task::spawn_blocking(launch_app_window);
     }
 
     axum::serve(listener, app)

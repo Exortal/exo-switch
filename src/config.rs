@@ -165,6 +165,14 @@ pub struct ProxyConfig {
     /// Optional GitHub repository slug ("owner/repo") for in-app release update checks.
     #[serde(default)]
     pub update_repo: String,
+    /// Tell the user when a Luna model is blocked.
+    #[serde(default = "default_true")]
+    pub notify_luna: bool,
+    /// Show notices on top of other windows.
+    #[serde(default = "default_true")]
+    pub exa_overlay: bool,
+    #[serde(default)]
+    pub auto_check: crate::notices::AutoCheck,
     #[serde(default)]
     pub providers: HashMap<String, ProviderEntry>,
 }
@@ -216,6 +224,9 @@ impl Default for ProxyConfig {
             circuit_cooldown_seconds: default_circuit_cooldown(),
             privacy_filter_enabled: false,
             update_repo: String::new(),
+            notify_luna: true,
+            exa_overlay: true,
+            auto_check: Default::default(),
             providers: HashMap::new(),
         }
     }
@@ -252,6 +263,7 @@ fn trace_sender() -> &'static SyncSender<String> {
 }
 
 pub fn trace_line(msg: &str) {
+    crate::notices::from_trace(msg);
     let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
     let _ = trace_sender().try_send(format!("[{}] {}\n", ts, msg));
 }
