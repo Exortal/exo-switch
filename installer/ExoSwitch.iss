@@ -1,16 +1,16 @@
 ; Installer for Exo Switch, also used by the in-app updater.
-; Build: iscc /DAppVersion=1.4.0 installer\ExoSwitch.iss   ->  dist\ExoSwitch-Setup-v1.4.0.exe
+; Build: iscc /DAppVersion=2.0.0
 ; Installs for the current user only, so it never asks for administrator rights.
 
 #ifndef AppVersion
-  #error Pass the version: iscc /DAppVersion=1.4.0 installer\ExoSwitch.iss
+  #error Pass the version: iscc /DAppVersion=2.0.0
 #endif
 
 [Setup]
 ; Never change AppId: updates find the installed copy by it.
 AppId={{7D1C0B8E-3C5B-4C0F-9E57-6A6B1F0E51A4}
 AppName=Exo Switch
-AppVersion={#AppVersion}
+AppVersion=2.0.0
 AppVerName=Exo Switch {#AppVersion}
 AppPublisher=Exo Switch
 VersionInfoVersion={#AppVersion}

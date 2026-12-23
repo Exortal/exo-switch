@@ -1,37 +1,36 @@
 # Changelog
 
-## v1.4.0 | 2026-12-24 | A native window and a live view of your traffic
+## v2.0.0 | 2026-12-24 | Native Tauri Desktop, Live Traffic Map & Full-App Installer
 
-Exo Switch now runs in its own Tauri window, and the dashboard shows where tokens are going while they move.
+A ground-up evolution of Exo Switch: native desktop window, live token routing & world map, concurrent multi-stream proxy, Exa Anti-Luna overlay, new v2.0 brand identity, and a one-click Windows installer with full-app silent updates.
 
 ### New
-- Tauri window with its own title bar, in place of the Edge or Chrome app window
-- Routing map with live token counts from provider to Exo to tool
-- Load card with requests, tokens per minute and your busiest minute
-- Context meter for every wired tool
-- World map of provider server locations
-- Speed test for the primary address and every mirror
-- Model catalog grouped by maker, with icons
-- Exa, a mascot who appears on top of your other windows when a Luna model is blocked
-- Auto check for the providers you choose: new or missing models, outages and recoveries
-- Working glow on everything that is running, in a color you choose
-- Transparency, accent color and animation settings
-- Changelog page and Discord link
-- Windows installer, and updates that replace the app and its window together
+- **Native Tauri desktop window** (`exo-switch-ui.exe`) with custom title bar and zero-RAM close-to-tray, replacing the Edge/Chrome app window
+- **New v2.0 brand logo & icon set** across the Windows installer, taskbar, system tray, Tauri window, and README
+- **Live Routing map** showing active token flow from providers through Exo to each wired tool
+- **Load card** tracking requests/min, tokens/min against your busiest minute, and a 5-minute histogram
+- **Server locations world map** displaying provider server regions
+- **Context meters** for every wired tool
+- **Mirror speed test** benchmarking the primary endpoint and every configured mirror
+- **Model catalog grouped by maker**, with vendor icons
+- **Exa**, an always-on-top mascot overlay that alerts you when a Luna model swap is blocked
+- **Provider Auto-Check watchdog** for chosen providers: alerts on new/missing models, outages, and recoveries
+- **Working glow** highlighting active items in your chosen accent color
+- **Appearance settings** with transparency, accent color, and animation controls
+- **Built-in Changelog tab** and Discord community link
+- **Windows installer (`ExoSwitch-Setup-v2.0.0.exe`)** with per-user install and silent auto-updates that replace both the proxy and Tauri window together
 
 ### Improved
-- Several answers can stream at once on a single API key
-- Updates without a matching checksum are refused
-- Neutral dark theme without blur or glow layers
-- Provider list collapses to letter icons (Ctrl+B)
-- Faster startup, with session logs read after the window is up
-- Only the open tab is redrawn while traffic is flowing
-- API keys stay masked, with hold to reveal
-- Web fonts removed
+- **Concurrent SSE streaming**: multiple answers can now stream simultaneously on a single API key
+- **Strict update security**: updates without a matching SHA-256 checksum are refused
+- **Neutral dark theme** without heavy blur or glow layers, and web fonts removed
+- **Collapsible provider sidebar** (`Ctrl+B`) down to compact letter icons
+- **Faster startup**: session logs load after the window is already up, and only the open tab redraws during traffic
+- **Masked API keys** with hold-to-reveal protection
 
 ### Fixed
-- Saving engine settings no longer turns history trimming back on
-- Build script stops when a file could not be copied
+- Saving Wiring & Engine settings no longer silently turns history trimming back on (`0` fallback bug)
+- Build script now halts cleanly if any output file fails to copy
 
 ## v1.3.1 | 2026-12-23 | Steadier streams and faster recovery
 
