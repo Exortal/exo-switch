@@ -2,25 +2,29 @@
 
 <br />
 
-<img src="assets/icon.png" alt="Exo Switch" width="96" height="96" />
+<img src="assets/icon.png" alt="Exo Switch" width="92" height="92" />
 
 # Exo Switch
 
-**A native Windows desktop proxy, provider switcher, and live traffic console for AI coding tools.**
+**Native Windows desktop proxy, provider switcher, and live traffic console for AI coding tools.**
 
-Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **DeepSeek Harness**—with real-time token routing, verified failover, model-integrity protection, and a zero-bloat Tauri interface.
+Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **DeepSeek Harness**—with real-time token routing, verified failover, model-integrity protection, and a zero-bloat Tauri window.
 
 <br />
 
-[![Version](https://img.shields.io/badge/version-2.0.0-7B5BFB?style=for-the-badge)](https://github.com/Exortal/exo-switch/releases/latest)
+[![Release](https://img.shields.io/badge/release-v2.0.0-7B5BFB?style=for-the-badge)](https://github.com/Exortal/exo-switch/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-x64-15181E?style=for-the-badge&logo=windows11&logoColor=ECEEF2)](#download--install)
-[![Rust](https://img.shields.io/badge/Rust-Native%20LTO-15181E?style=for-the-badge&logo=rust&logoColor=ECEEF2)](Cargo.toml)
+[![Built with Rust](https://img.shields.io/badge/Rust-Native%20LTO-15181E?style=for-the-badge&logo=rust&logoColor=ECEEF2)](Cargo.toml)
 [![License](https://img.shields.io/badge/License-MIT-15181E?style=for-the-badge)](LICENSE)
-[![Discord](https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/mp72DbHSK)
+[![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/mp72DbHSK)
 
 <br />
 
-[Download](#-download--install) · [What's in v2.0](#-whats-new-in-v20) · [Features](#-built-for-long-coding-sessions) · [Auto-Updates](#-sha-256-verified-auto-updates) · [Security & Privacy](#-security-privacy--local-paths) · [Build from Source](#-build-from-source)
+[Download v2.0.0](#-download--install) · [Interface Tour](#-interface-tour) · [What's New](#-built-for-long-coding-sessions) · [Auto-Updates](#-sha-256-verified-auto-updates) · [Security & Privacy](#-security-privacy--local-paths) · [Build from Source](#-build-from-source)
+
+<br />
+
+<img src="assets/screenshots/02-traffic-shield.png" alt="Exo Switch v2.0 — Live Routing Map, Load Card, and Global Server Locations" width="100%" />
 
 </div>
 
@@ -28,22 +32,47 @@ Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**,
 
 ## Why Exo Switch
 
-Third-party relays and coding harnesses are great until a `429` storm kills a 20-minute refactor, an upstream silently downgrades your model, or a bloated Electron wrapper eats half a gigabyte of RAM in the background.
+Third-party relays and AI coding tools are great until a `429` storm kills a 20-minute refactor, an upstream silently downgrades your model mid-session, or a heavy Electron app eats half a gigabyte of RAM in the background.
 
-**Exo Switch** sits locally on `127.0.0.1:8791` as a fast native Rust proxy and Windows System Tray app, paired with a separate Tauri window that uses **zero RAM** the moment you close it. One click wires your CLI and desktop coding tools, and everything stays on your machine.
+**Exo Switch** runs locally on `127.0.0.1:8791` as a fast native Rust proxy (`exo-switch.exe`) in your Windows System Tray, paired with a separate Tauri desktop window (`exo-switch-ui.exe`) that exits completely when closed—using **zero WebView2 RAM** while your proxy stays live. One click wires your coding tools, and every key, log, and metric stays strictly on your machine.
 
 <br />
 
-## What's New in v2.0
+## Interface Tour
 
-Version 2.0 is a ground-up evolution of the desktop experience and proxy engine:
+### 1. Multi-Provider Switcher & Grouped Model Catalog
+Switch active providers and models in one click, scan `/v1/models` catalogs grouped cleanly by vendor (OpenAI, Claude, DeepSeek, Gemini, and more), benchmark primary + mirror endpoints, and see real-time model latencies before sending traffic.
 
-- **Native Tauri Desktop App** — Runs in its own clean frameless window with a neutral dark theme, custom accent colors, transparency controls, and a collapsible provider rail (`Ctrl+B`) instead of an Edge/Chrome app window.
-- **Live Routing & Load Console** — Watch prompts leave your tools and tokens stream back through Exo in real time, alongside requests/min, tokens/min against your busiest minute, and a dot-matrix world map of provider server locations.
-- **Concurrent Multi-Stream Proxy** — Multiple answers now stream simultaneously on a single API key, so parallel tool calls and subagents never queue up behind each other.
-- **Exa (Anti-Luna Overlay)** — An always-on-top mascot alert that notifies you immediately if an upstream tries to silently swap in a weaker Luna model.
-- **Context Meters, Mirror Speed Tests & Provider Watchdog** — Track live context-window fill for every wired tool, benchmark primary + mirror endpoints, and get automatic alerts for new/missing models, outages, and recoveries.
-- **One-Click Windows Installer & Full-App Updates** — Installs cleanly per-user with no admin prompt, and in-app updates verify SHA-256 checksums before silently updating both the proxy and the Tauri window together.
+<p align="center">
+  <img src="assets/screenshots/01-providers-health.png" alt="Exo Switch v2.0 — Providers and Grouped Model Catalog" width="98%" />
+</p>
+
+<br />
+
+### 2. Live Routing Console, Load Card & Server Locations Map
+Watch prompts flow from Codex, Claude Code, OpenCode, and CLI tools through Exo in real time. Track requests/min and tokens/min against your busiest minute, and inspect where your configured provider endpoints respond from on an interactive dot-matrix world map.
+
+<p align="center">
+  <img src="assets/screenshots/02-traffic-shield.png" alt="Exo Switch v2.0 — Live Routing, Load Card, and Server Locations" width="98%" />
+</p>
+
+<br />
+
+### 3. Native Token, Cache Hit & Spend Analytics
+Reconstruct all-time token usage, cache hit rates, first-token latency (TTFT), and estimated API cost across Codex, Claude Code, Gemini CLI, and Exo's own proxy log—including sessions from before you installed Exo Switch. Scrub any hour or day, filter by provider or model, and inspect top models at a glance.
+
+<p align="center">
+  <img src="assets/screenshots/03-tokens-analytics.png" alt="Exo Switch v2.0 — Token, Cache Hit, and Cost Analytics" width="98%" />
+</p>
+
+<br />
+
+### 4. One-Click Tool Wiring, Live Context Meters & Failover
+Wire Codex Desktop, Claude Code, OpenCode, Gemini CLI, DeepSeek Harness, and Windows CLI environment variables in one click—with live circular context-window meters for every active session and strict model-locked circuit breakers underneath.
+
+<p align="center">
+  <img src="assets/screenshots/04-auto-update.png" alt="Exo Switch v2.0 — Multi-Tool Wiring, Context Meters, and Failover" width="98%" />
+</p>
 
 <br />
 
@@ -52,32 +81,32 @@ Version 2.0 is a ground-up evolution of the desktop experience and proxy engine:
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Native Rust Proxy + Zero-RAM Tray</h3>
-      Compiled with fat LTO and stripped symbols on a lightweight Tokio runtime. The Tauri window (`exo-switch-ui.exe`) exits completely when closed, leaving only the tiny proxy daemon (`exo-switch.exe`) running in the Windows System Tray.
+      <h3>Native Tauri Window + Zero-RAM Tray</h3>
+      Clean neutral-dark desktop UI with custom accent colors, transparency controls, working glow, and a collapsible provider rail (<code>Ctrl+B</code>). Closing the window exits <code>exo-switch-ui.exe</code> completely while the lightweight Rust proxy stays active in the tray.
     </td>
     <td width="50%" valign="top">
-      <h3>Verified-Live Failover &amp; Circuit Breaker</h3>
-      Never fails over into a dead or unprobed backup. Backup providers must pass live model probes, while runtime failures trip an exponential circuit breaker (<code>90s → 6m → 18m → 1h</code>) and recover automatically.
+      <h3>Concurrent Multi-Stream Proxy</h3>
+      Multiple responses stream simultaneously on a single API key, so parallel tool calls, benchmarks, and coding subagents never serialize into timeouts.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Resilient Streaming &amp; 429 Absorption</h3>
-      Absorbs upstream rate limits with 10-second capped jittered backoff and brief post-429 pacing, holds 30-second TCP keepalives for long thinking turns, and transparently retries empty or prematurely closed streams.
+      <h3>429 Absorption &amp; Stream Recovery</h3>
+      Absorbs upstream rate limits with 10-second capped jittered backoff, honors <code>Retry-After</code> headers, holds 30-second TCP keepalives for long thinking turns, and transparently retries empty or prematurely closed streams.
     </td>
     <td width="50%" valign="top">
-      <h3>Hard Anti-Luna Guard &amp; Auto-Upgrade</h3>
-      Blocks silent upstream model downgrades with Exa overlay alerts, while cleanly upgrading Codex's background helper/compaction Luna requests to your active model instead of breaking long threads.
+      <h3>Hard Anti-Luna Guard + Exa Overlay</h3>
+      Blocks silent upstream model downgrades across 7 checkpoints and notifies you immediately with <strong>Exa</strong>, an always-on-top mascot overlay—while upgrading Codex's background helper Luna calls to your active model.
     </td>
   </tr>
   <tr>
+    <td width="50%" valign="top">
+      <h3>Verified-Live Failover &amp; Provider Watchdog</h3>
+      Never fails over into a dead backup—candidates must pass live model probes, while runtime faults trip an exponential circuit breaker (<code>90s → 6m → 18m → 1h</code>). Auto-check alerts you to new/missing models, outages, and recoveries.
+    </td>
     <td width="50%" valign="top">
       <h3>Universal Claude &amp; DeepSeek Bridge</h3>
-      Use Claude (<code>/v1/messages</code>) and DeepSeek (<code>/v1/chat/completions</code>) providers directly inside Codex Desktop through Exo's built-in streaming protocol bridge.
-    </td>
-    <td width="50%" valign="top">
-      <h3>Historical Token &amp; Cost Analytics</h3>
-      Reads local session logs from Codex, Claude Code, Gemini CLI, and Exo's own proxy log to reconstruct all-time token burn, cache hit rates, and estimated spend—including sessions from before you installed Exo Switch.
+      Run Anthropic (<code>/v1/messages</code>) and DeepSeek (<code>/v1/chat/completions</code>) providers natively inside Codex Desktop through Exo's built-in streaming protocol bridge.
     </td>
   </tr>
 </table>
@@ -86,45 +115,43 @@ Version 2.0 is a ground-up evolution of the desktop experience and proxy engine:
 
 ## Download & Install
 
-### Recommended: Windows Installer (x64)
+### Recommended — Windows Installer (x64)
 
 1. Download **`ExoSwitch-Setup-v2.0.0.exe`** and **`SHA256SUMS.txt`** from the [GitHub Releases](https://github.com/Exortal/exo-switch/releases/latest) page.
-2. *(Optional)* Verify the checksum in PowerShell:
+2. *(Optional)* Verify the SHA-256 checksum in PowerShell:
    ```powershell
    Get-FileHash .\ExoSwitch-Setup-v2.0.0.exe -Algorithm SHA256
    Get-Content .\SHA256SUMS.txt
    ```
-3. Run **`ExoSwitch-Setup-v2.0.0.exe`**. It installs per-user under `%LOCALAPPDATA%\ExoSwitch` (no administrator rights required), creates Start Menu and Desktop shortcuts, and opens Exo Switch immediately.
+3. Run **`ExoSwitch-Setup-v2.0.0.exe`**. It installs per-user into `%LOCALAPPDATA%\ExoSwitch` (no administrator rights required), creates Start Menu and Desktop shortcuts, registers cleanly in Windows Installed Apps, and launches right into the Tauri window.
 
 ### Portable Archive (No Installer)
 
 Prefer a portable folder? Download **`exo-switch-v2.0.0-windows-x64.zip`**, extract it, and run **`exo-switch.exe`** while keeping **`exo-switch-ui.exe`** and **`WebView2Loader.dll`** in the same folder.
 
-> **Prerequisite:** Windows 10/11 x64 with Microsoft Edge WebView2 Runtime (already pre-installed on Windows 11).
+> **Prerequisite:** Windows 10/11 x64 with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
 
 <br />
 
 ## SHA-256 Verified Auto-Updates
 
-Exo Switch checks GitHub Releases directly from the topbar or **Wiring & Engine → Updates**:
+Check for updates anytime from the topbar or **Wiring & Engine → Updates**:
 
 1. **Strict Host Allowlist** — Downloads are restricted exclusively to official GitHub release hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`).
-2. **Mandatory Checksum Verification** — Computes a pure-Rust RFC 6234 SHA-256 digest and matches it against `SHA256SUMS.txt`. Any release without a matching checksum is refused.
-3. **Atomic Silent Upgrade** — Runs the verified `ExoSwitch-Setup` installer silently once Exo closes, updating both `exo-switch.exe` and `exo-switch-ui.exe` together and relaunching automatically. If anything fails, your previous version starts right back up.
+2. **Mandatory Checksum Enforcement** — Computes a pure-Rust RFC 6234 SHA-256 digest and verifies it against `SHA256SUMS.txt`. Any release without a matching checksum is refused.
+3. **Full-App Silent Upgrade** — Runs the verified `ExoSwitch-Setup` installer silently after Exo closes, replacing both `exo-switch.exe` and `exo-switch-ui.exe` together and relaunching automatically. If anything fails, your previous version restarts safely.
 
 <br />
 
 ## Security, Privacy & Local Paths
 
-Exo Switch is designed to be auditable, local-first, and transparent:
-
 - **Loopback-Only by Default** — Binds strictly to `127.0.0.1:8791` (overrideable via `EXO_SWITCH_HOST` / `EXO_SWITCH_PORT`).
-- **Zero Telemetry, Local Keys** — Your API keys stay on your machine in `~/ExoProxy/proxy_config.json`, remain masked in the UI with hold-to-reveal, and are never sent anywhere except the upstream provider you select.
-- **Placeholder Local Token** — Wired tools send a local placeholder bearer token (`EXO_PROXY_KEY`) that Exo strips before forwarding your real key upstream.
-- **One-Click Config Restore** — Before wiring `~/.codex/config.toml`, Exo creates a one-time backup at `~/ExoProxy/codex_config.backup.toml` that you can restore anytime.
-- **Public Reproducible CI Builds** — Every official release binary is compiled on GitHub's clean `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) with published `SHA256SUMS.txt` hashes.
+- **Zero Telemetry, Local Keys** — API keys stay on your machine in `~/ExoProxy/proxy_config.json`, remain masked in the UI with hold-to-reveal, and are sent only to the upstream provider you select.
+- **Placeholder Local Token** — Wired tools send a sanitized placeholder token (`EXO_PROXY_KEY`) that Exo strips before forwarding your real key upstream.
+- **One-Click Config Backup** — Before modifying `~/.codex/config.toml`, Exo creates an automatic backup at `~/ExoProxy/codex_config.backup.toml` that you can restore in one click.
+- **Public Reproducible CI Builds** — Every official release is compiled on GitHub's clean `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) with published `SHA256SUMS.txt` hashes.
 
-> **Note on Windows SmartScreen:** Because Exo Switch is an open-source, currently unsigned native Rust binary that runs a local proxy and self-updater, Windows SmartScreen may show an "Unknown publisher" prompt on first run. You can verify the SHA-256 hash against the GitHub Actions build log or compile directly from source below.
+> **Note on Windows SmartScreen:** Exo Switch is an open-source, currently unsigned native Rust binary that runs a local proxy and self-updater, so Windows SmartScreen may show an "Unknown publisher" prompt on first launch. You can verify the SHA-256 checksum against the public GitHub Actions build log or compile directly from source below.
 
 <details>
 <summary><strong>Exact Local File Paths &amp; Environment Variables</strong></summary>
@@ -133,8 +160,9 @@ Exo Switch is designed to be auditable, local-first, and transparent:
 | :--- | :--- |
 | `%LOCALAPPDATA%\ExoSwitch\` | Default install directory (`exo-switch.exe`, `exo-switch-ui.exe`, `WebView2Loader.dll`) |
 | `~/ExoProxy/proxy_config.json` | Providers, API keys, routing rules, and engine settings |
-| `~/ExoProxy/turbo_trace.log` | Live proxy request & retry diagnostic trace |
+| `~/ExoProxy/turbo_trace.log` | Rotating live proxy diagnostic trace (2 MB cap) |
 | `~/ExoProxy/usage_stats.json` | Local token & cost analytics cache |
+| `~/ExoProxy/server_locations.json` | Cached server IP geolocation for the world map (7-day TTL; IPs only, never keys) |
 | `~/ExoProxy/codex_config.backup.toml` | Automatic first-time backup of `~/.codex/config.toml` |
 | `EXO_SWITCH_HOST` / `EXO_SWITCH_PORT` | Override default `127.0.0.1` / `8791` bind address |
 | `EXO_SWITCH_REPO` | Override GitHub auto-update repository (default: `Exortal/exo-switch`) |
@@ -145,14 +173,14 @@ Exo Switch is designed to be auditable, local-first, and transparent:
 
 ## Build from Source
 
-**Prerequisites:** Windows 10/11 x64, [Rust (MSVC)](https://rustup.rs), and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only if building the installer).
+**Prerequisites:** Windows 10/11 x64, [Rust (MSVC)](https://rustup.rs), and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only needed to build the `.exe` installer).
 
 ```powershell
 # Quick build + install to %LOCALAPPDATA%\ExoSwitch
 .\build.bat
 ```
 
-Or compile manually with the exact release flags (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true`):
+Or compile manually with the exact release profile (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true`):
 
 ```powershell
 cargo build --release --locked
@@ -167,13 +195,13 @@ cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir
 
 ## Troubleshooting
 
-- **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` and `WebView2Loader.dll` sit in the same folder as `exo-switch.exe` (the installer handles this automatically). If missing, Exo falls back to an Edge/Chrome app window.
-- **Port `8791` already in use** — Check the Windows System Tray for an already-running Exo Switch instance, or set `EXO_SWITCH_PORT` to another port.
-- **Codex still pointing to an old provider** — Open **Wiring & Engine** and re-apply wiring, or click **Restore Backup** to revert `~/.codex/config.toml`.
-- **Need help or want to share a provider preset?** Join the [Exo Switch Discord](https://discord.gg/mp72DbHSK).
+- **Native Tauri window doesn't open** — Make sure `exo-switch-ui.exe` and `WebView2Loader.dll` are in the same folder as `exo-switch.exe` (handled automatically by the installer). If missing, Exo falls back to an Edge/Chrome app window.
+- **Port `8791` already in use** — Check the Windows System Tray for a running Exo Switch instance, or set `EXO_SWITCH_PORT=8792` and re-apply wiring in **Wiring & Engine**.
+- **Want to revert Codex back to its original config** — Open **Wiring & Engine** and click **Restore Backup** on the Codex Desktop card.
+- **Questions or provider presets?** Join the [Exo Switch Discord](https://discord.gg/mp72DbHSK).
 
 <br />
 
 ## License
 
-Released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled library licenses.
+Released under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled component licenses.
