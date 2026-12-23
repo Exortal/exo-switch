@@ -278,6 +278,7 @@ impl AppState {
         let client = reqwest::Client::builder()
             .http1_only()
             .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(45))
             .connect_timeout(Duration::from_secs(20))
@@ -432,8 +433,10 @@ impl AppState {
         if *next_ts > now {
             let wait = (*next_ts - now).min(60.0);
             tokio::time::sleep(safe_secs(wait)).await;
+            *next_ts = now_secs() + 1.5;
+        } else {
+            *next_ts = now_secs() + 0.15;
         }
-        *next_ts = now_secs() + 0.15;
     }
 
     /// Pushes the per-provider pacer forward after a 429 so concurrent requests
@@ -1418,14 +1421,15 @@ fn parse_429_delay_secs(
             }
         }
     }
-    match rate_hits {
-        0 | 1 => 2.0,
-        2 => 4.0,
-        3 => 7.0,
-        4 => 11.0,
-        5 => 15.0,
-        _ => 20.0,
-    }
+    let base = match rate_hits {
+        0 | 1 => 1.5,
+        2 => 3.0,
+        3 => 5.0,
+        4 => 7.0,
+        _ => 10.0,
+    };
+    let jitter = now_secs().fract().abs() * 0.8;
+    base + jitter
 }
 
 fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::header::HeaderMap {
@@ -1523,7 +1527,7 @@ pub async fn proxy_forward(
             .into_response();
     }
 
-    // O(1) atomic Arc clone — zero HashMap/String allocations on hot path
+    // O(1) atomic Arc clone â€” zero HashMap/String allocations on hot path
     let cfg_snap = state.config_snapshot();
 
     let (synced_pid, sync_target) = {
@@ -1573,17 +1577,33 @@ pub async fn proxy_forward(
     } else {
         (String::new(), false)
     };
-    let selected_model = if track_inference {
+    let mut selected_model = if track_inference {
         req_model_any.clone()
     } else {
         String::new()
     };
 
     if is_luna_model(&req_model_any) {
+        let upgrade_target = [
+            primary_entry.default_model.trim().to_string(),
+            crate::wiring::read_codex_root_value("model", ""),
+            primary_entry.fallback_model.trim().to_string(),
+        ]
+        .into_iter()
+        .find(|m| !m.is_empty() && !is_luna_model(m))
+        .unwrap_or_else(|| "gpt-6.3-astra".to_string());
+
+        body_bytes = rewrite_request_model(&body_bytes, &upgrade_target);
+        if track_inference {
+            selected_model = upgrade_target.clone();
+        }
         state.luna_blocks.fetch_add(1, Ordering::Relaxed);
         state.usage_dirty.store(true, Ordering::Relaxed);
         state.emit_usage_snapshot();
-        return luna_block_response(&req_model_any, &primary_pid, "outbound", StatusCode::FORBIDDEN);
+        trace_line(&format!(
+            "LUNA_UPGRADED   | pid={:<11} | dir=outbound       | {} -> {}",
+            primary_pid, req_model_any, upgrade_target
+        ));
     }
 
     // Optional Outbound Secret Redaction Filter (with O(n) raw-byte fast path)
@@ -2203,6 +2223,8 @@ pub async fn proxy_forward(
                         let mut total_peek = 0usize;
                         let mut detected_model = hdr_model;
                         let mut stream_tok = TokenUsage::default();
+                        let mut broke_early = false;
+                        let mut peek_err = false;
 
                         while let Some(chunk_res) = stream.next().await {
                             match chunk_res {
@@ -2239,11 +2261,37 @@ pub async fn proxy_forward(
                                         || buffered.len() >= 12
                                         || total_peek >= 32768
                                     {
+                                        broke_early = true;
                                         break;
                                     }
                                 }
-                                Err(_) => break,
+                                Err(_) => {
+                                    peek_err = true;
+                                    break;
+                                }
                             }
+                        }
+
+                        let peek_text: String = buffered.iter().map(|b| String::from_utf8_lossy(b)).collect();
+                        let has_done = peek_text.contains("response.completed")
+                            || peek_text.contains("response.done")
+                            || peek_text.contains("data: [DONE]");
+                        if (peek_err || (!broke_early && !has_done)) && attempt < max_retries {
+                            drop(guard);
+                            provider_failed = true;
+                            state.total_errors.fetch_add(1, Ordering::Relaxed);
+                            last_status = StatusCode::BAD_GATEWAY;
+                            last_body = Bytes::from_static(
+                                br#"{"error":{"message":"Upstream closed SSE stream before completion","type":"proxy_error"}}"#,
+                            );
+                            last_ct = "application/json".to_string();
+                            trace_line(&format!(
+                                "EMPTY_SSE_RETRY | pid={:<11} | bytes={} | retrying upstream",
+                                cand_pid, total_peek
+                            ));
+                            tokio::time::sleep(safe_secs((1.0 + attempt as f64).min(5.0))).await;
+                            attempt += 1;
+                            continue;
                         }
 
                         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);

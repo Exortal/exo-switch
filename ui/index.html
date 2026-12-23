@@ -1121,7 +1121,7 @@
 
     <div class="top-right">
       <button class="update-pill" id="btnUpdatePill" onclick="openUpdateModal()" title="Check for GitHub Release updates">
-        <span class="u-dot"></span><span id="lblVersionPill">v1.3.0</span>
+        <span class="u-dot"></span><span id="lblVersionPill">v1.3.1</span>
       </button>
       <button class="btn btn-ghost icon-btn" onclick="openGuide(0)" title="Open Quick Guide">?</button>
       <button class="status-btn" onclick="toggleProxy()" title="Click to pause or resume local proxy">
@@ -1756,7 +1756,7 @@
     </div>
     <div style="padding:16px 18px">
       <div class="update-meta-grid">
-        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.3.0</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.3.1</div></div>
         <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">—</div></div>
         <div class="update-meta-card"><div class="um-lbl">Verification</div><div class="um-val" id="updVerify" style="color:var(--green)">SHA-256</div></div>
       </div>
@@ -3429,7 +3429,7 @@ async function checkForUpdates(showToast = false) {
     }
     if (pill && pillTxt) {
       pill.classList.toggle('has-update', isNewer);
-      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.3.0'));
+      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.3.1'));
     }
     if (showToast && d.message) toast(d.message);
   } catch (e) {

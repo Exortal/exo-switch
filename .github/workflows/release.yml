@@ -129,8 +129,8 @@ jobs:
 
           # Exo Switch ``$tag``
 
-          **Native Rust Local AI Proxy & Multi-Tool Provider Switcher**  
-          *Codex Desktop Â· Claude Code Â· DeepSeek Â· OpenCode Â· Gemini CLI*
+          **Stability, Stream Resilience & Zero-Break Codex Compaction Update**  
+          *Native Rust Local AI Proxy for Codex Desktop · Claude Code · DeepSeek · OpenCode · Gemini CLI*
 
           <p>
             <img src="https://img.shields.io/badge/release-$tag-E86A33?style=for-the-badge" alt="Release $tag" />
@@ -146,45 +146,36 @@ jobs:
           </p>
 
           > [!IMPORTANT]
-          > **Critical Codex Reliability Fix Included:** Disabled legacy mid-conversation turn trimming (``80/30`` â†’ ``0/0``) and auto-migrated existing configs. Codex now keeps its full native context and tool-call pairs intactâ€”eliminating forgotten instructions and duplicate task execution.
+          > **Why You Should Update:** This release fixes three silent stability issues during long Codex coding sessions—broken background auto-compaction, premature stream disconnects (``Reconnecting 1/5``), and sluggish ``429`` recovery on busy relays—while keeping your preferred active provider locked in.
 
           ---
 
-          ## What's New in ``$tag``
+          ## What Changed & Why It Matters
 
-          | Area | Upgrade |
-          | :--- | :--- |
-          | **Claude & DeepSeek Codex Bridge** | Native bidirectional protocol translation for **Anthropic ``/v1/messages``** (with ephemeral prompt caching, dual ``x-api-key`` / ``Bearer`` headers, and dottedâ†”hyphenated Claude ID aliasing) and **DeepSeek ``/v1/chat/completions``** (including ``deepseek-reasoner`` tool-call compatibility & Codex ``apply_patch`` normalization). |
-          | **Zero Context-Loss Engine** | ``turn_limit_max`` & ``turn_limit_keep_recent`` now default to ``0`` (off) with safe tool-pair boundary guards when manually enabledâ€”preventing Codex from repeating tasks or losing track mid-session. |
-          | **Quick Setup Presets** | New one-click preset pills inside **+ Add Provider** (**OpenAI / Relay**, **Claude**, **DeepSeek**, **OpenRouter**) that pre-fill protocol, endpoint URL, and live setup hints with zero UI clutter. |
-          | **Liquid Glass UI & Scroll Polish** | Permanently fixed **Wiring & Engine** scroll clipping, added ``0%`` GPU idle sleep when minimized to tray, ``1``â€“``4`` tab shortcuts, ``Esc`` modal dismissal, ``tabular-nums`` counters, and crisp ``:focus-visible`` rings. |
-          | **Smarter Live Probes & SSE** | Fixed false ``ERR`` flags on ``"error": null`` payloads, normalized Claude dotted/``:free`` model IDs to prevent false ``SWAP`` alerts, and added trailing SSE buffer flush on stream close. |
-
-          ---
-
-          ## Quick Setup: Claude or DeepSeek in Codex
-
-          1. Open **Exo Switch** â†’ click **+ Add Provider**.
-          2. Pick **Claude** *(Anthropic ``/v1/messages``)* or **DeepSeek** *(``/v1/chat/completions``)* from the **Quick Setup Preset** bar.
-          3. Paste your API key (and custom relay URL if using a proxy), click **Save & Activate**, and start coding in **Codex Desktop**â€”bridging happens automatically.
+          | Fix / Upgrade | What Happened Before | How ``$tag`` Fixes It |
+          | :--- | :--- | :--- |
+          | **Smart Outbound Luna Upgrade** | Codex sends internal background jobs *(auto-compaction, thread titles, helper checks)* as ``gpt-6-luna``. Hard-blocking them with ``403`` caused 30+ retries and broke compaction. | Outbound ``gpt-6-luna`` requests are now **silently upgraded to your active model** *(e.g. ``gpt-6.3-astra``)*—Luna is still never used, compaction succeeds cleanly, and **inbound** upstream Luna swaps remain hard-blocked with ``502``. |
+          | **Empty & Dropped Stream Recovery** | Busy relays sometimes returned ``HTTP 200 OK`` and closed the connection early, triggering ``Reconnecting 1/5: stream closed before response.completed`` in Codex. | Exo Switch now detects premature/empty ``200 OK`` SSE drops during stream startup and **retries upstream transparently** (logged as ``EMPTY_SSE_RETRY``) before Codex ever sees a broken stream. |
+          | **30s TCP Keepalive** | Long reasoning/thinking pauses could get silently severed by intermediate proxies or routers. | Enabled **30-second TCP keepalives** on all upstream connections so long thinking turns stay alive end-to-end. |
+          | **Faster 429 Recovery & Burst Pacing** | Fixed ``20s`` retry sleeps only allowed ~10 attempts in 3 minutes, and rapid back-to-back tool bursts immediately re-tripped rate limits. | Capped 429 backoff at **``10s`` + jitter** *(~2× more retry windows inside 180s)* and added **``1.5s`` adaptive post-429 pacing**—catching open slots faster without prematurely downgrading your active provider. |
 
           ---
 
-          ## Upgrade & Install
+          ## How to Upgrade
 
-          - **Upgrading from v1.2.0:** Enter ``Exortal/exo-switch`` once in **Wiring & Engine → Auto-Updater** and click **Check Now** (or replace ``exo-switch.exe`` below—all keys & providers are kept). From ``v1.3.0`` onward, auto-updates work automatically with zero setup.
-          - **In-App One-Click Update:** Open **Exo Switch** â†’ click the version pill in the top bar â†’ **Download, Verify & Restart** *(SHA-256 verified automatically)*.
-          - **Fresh Install:** Download **``exo-switch-v$ver-windows-x64.zip``** below, extract it, and launch ``exo-switch.exe`` *(or run ``install-shortcuts.bat`` for Desktop & Start Menu shortcuts)*.
+          - **From ``v1.3.0`` (1-Click Auto-Update):** Open **Exo Switch** → click the **`v1.3.0`** pill in the top bar → **Check Now → Download, Verify & Restart**.
+          - **From ``v1.2.0``:** Enter ``Exortal/exo-switch`` once in **Wiring & Engine → Auto-Updater**, save, then click **Check Now** *(or replace ``exo-switch.exe`` from the zip below—all saved keys and providers are preserved)*.
+          - **Fresh Install:** Download **``exo-switch-v$ver-windows-x64.zip``** below, extract it, and launch ``exo-switch.exe`` *(optional: run ``install-shortcuts.bat`` for Desktop & Start Menu shortcuts)*.
 
           <details>
-          <summary><strong>SHA-256 Checksums & Verification</strong></summary>
+          <summary><strong>SHA-256 Checksums & Windows SmartScreen Verification</strong></summary>
 
           ``````text
           $sums
           ``````
 
           > [!NOTE]
-          > **Windows SmartScreen:** Because this open-source release is unsigned, Windows Defender SmartScreen may show a one-time *"Windows protected your PC"* prompt. Click **More info â†’ Run anyway**, or verify the binary hash against ``SHA256SUMS.txt`` above.
+          > **Windows SmartScreen:** Because this open-source binary is unsigned, Windows Defender SmartScreen may show a one-time *"Windows protected your PC"* dialog. Click **More info → Run anyway**, or verify the file hash against ``SHA256SUMS.txt`` above.
 
           </details>
           "@
