@@ -3,12 +3,9 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Exo Switch — Codex & Proxy</title>
+<title>Exo Switch</title>
 <link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
 <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-<link rel="preconnect" href="https://fonts.googleapis.com" crossorigin />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'" />
 <style>
   :root {
     --bg: #0D0E11;
@@ -68,43 +65,6 @@
   body.hidden-tab .dot-live::after,
   body.hidden-tab .scan-line::after,
   body.hidden-tab .st-test .mdot { animation-play-state: paused !important; }
-
-  /* Apple-style Per-Tab Seamless Ambient Glow Stage (GPU-composited crossfade) */
-  .glow-stage {
-    position: fixed; inset: 0; pointer-events: none; z-index: 0; overflow: hidden;
-  }
-  .tab-glow {
-    position: absolute; inset: -14% -8% -8% -8%;
-    opacity: 0; transform: scale(0.985) translate3d(0, -6px, 0);
-    transition: opacity 0.65s var(--glass-spring), transform 0.85s var(--glass-spring);
-    will-change: opacity, transform;
-  }
-  .tab-glow.glow-providers {
-    background:
-      radial-gradient(62% 46% at 58% -4%, rgba(232, 106, 51, 0.22) 0%, rgba(245, 158, 11, 0.09) 38%, transparent 74%),
-      radial-gradient(38% 32% at 14% 10%, rgba(232, 106, 51, 0.085) 0%, transparent 70%);
-  }
-  .tab-glow.glow-traffic {
-    background:
-      radial-gradient(64% 46% at 50% -4%, rgba(16, 185, 129, 0.21) 0%, rgba(56, 189, 248, 0.10) 40%, transparent 74%),
-      radial-gradient(38% 32% at 86% 12%, rgba(56, 189, 248, 0.09) 0%, transparent 70%);
-  }
-  .tab-glow.glow-tokens {
-    background:
-      radial-gradient(64% 46% at 52% -4%, rgba(245, 158, 11, 0.21) 0%, rgba(56, 189, 248, 0.10) 40%, transparent 74%),
-      radial-gradient(38% 32% at 18% 12%, rgba(245, 158, 11, 0.09) 0%, transparent 70%);
-  }
-  .tab-glow.glow-wiring {
-    background:
-      radial-gradient(64% 46% at 46% -4%, rgba(129, 140, 248, 0.22) 0%, rgba(168, 85, 247, 0.10) 40%, transparent 74%),
-      radial-gradient(38% 32% at 82% 12%, rgba(168, 85, 247, 0.09) 0%, transparent 70%);
-  }
-  body[data-tab="providers"] .glow-providers,
-  body[data-tab="traffic"] .glow-traffic,
-  body[data-tab="tokens"] .glow-tokens,
-  body[data-tab="wiring"] .glow-wiring {
-    opacity: 1; transform: scale(1) translate3d(0, 0, 0);
-  }
 
   /* Main App Frame */
   .shell {
@@ -1086,21 +1046,16 @@
   }
 
 </style>
+<link rel="stylesheet" href="/_ui/exa.css" />
+<link rel="stylesheet" href="/_ui/fx.css" />
 </head>
 <body data-tab="providers">
-<div class="glow-stage" aria-hidden="true">
-  <div class="tab-glow glow-providers"></div>
-  <div class="tab-glow glow-traffic"></div>
-  <div class="tab-glow glow-tokens"></div>
-  <div class="tab-glow glow-wiring"></div>
-</div>
 <div class="shell">
   <!-- Top Bar -->
-  <header class="topbar">
+  <header class="topbar" data-tauri-drag-region>
     <div class="brand">
-      <div class="brand-mark">EX</div>
-      <span class="brand-name">Exo Switch</span>
-      <span class="brand-addr">127.0.0.1:8791</span>
+      <span class="brand-name" data-tauri-drag-region>Exo Switch</span>
+      <span class="brand-addr" data-tauri-drag-region>127.0.0.1:8791</span>
     </div>
 
     <nav class="nav-tabs" id="navTabs">
@@ -1109,26 +1064,31 @@
         Providers <span class="count-pill" id="navProvCount">0</span>
       </button>
       <button class="nav-tab" data-view="traffic" onclick="switchView('traffic')">
-        Traffic <span class="count-pill" id="navReqCount">0</span>
+        Routing <span class="count-pill" id="navReqCount">0</span>
       </button>
       <button class="nav-tab" data-view="tokens" onclick="switchView('tokens')">
-        Tokens <span class="count-pill" id="navTokCount">0</span>
+        Usage <span class="count-pill" id="navTokCount">0</span>
       </button>
       <button class="nav-tab" data-view="wiring" onclick="switchView('wiring')">
         Wiring & Engine
       </button>
+      <button class="nav-tab" data-view="changelog" onclick="switchView('changelog')">
+        Changelog
+      </button>
     </nav>
 
-    <div class="top-right">
-      <button class="update-pill" id="btnUpdatePill" onclick="openUpdateModal()" title="Check for GitHub Release updates">
-        <span class="u-dot"></span><span id="lblVersionPill">v1.3.1</span>
-      </button>
+    <div class="top-right" data-tauri-drag-region>
       <button class="btn btn-ghost icon-btn" onclick="openGuide(0)" title="Open Quick Guide">?</button>
       <button class="status-btn" onclick="toggleProxy()" title="Click to pause or resume local proxy">
         <span class="dot-live" id="gwDot"></span>
         <span id="gwText">Proxy On</span>
       </button>
-      <button class="btn btn-primary btn-sm" onclick="openDrawer()">+ Add Provider</button>
+      <button class="btn btn-primary btn-sm" onclick="openDrawer()">Add provider</button>
+      <div class="win" role="group" aria-label="Window">
+        <button type="button" id="winMin" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+        <button type="button" id="winMax" title="Maximize" aria-label="Maximize"><svg viewBox="0 0 12 12"><rect class="w-max" x="2.200" y="2.200" width="7.600" height="7.600" rx="1.800"/><path class="w-res" d="M4 3.800V3.200A1.200 1.200 0 0 1 5.200 2h3.600A1.200 1.200 0 0 1 10 3.200v3.600A1.200 1.200 0 0 1 8.800 8h-.600M3.200 4h3.600A1.200 1.200 0 0 1 8 5.200v3.600A1.200 1.200 0 0 1 6.800 10H3.200A1.200 1.200 0 0 1 2 8.800V5.200A1.200 1.200 0 0 1 3.200 4z"/></svg></button>
+        <button type="button" id="winClose" title="Close (Exo keeps running in the tray)" aria-label="Close"><svg viewBox="0 0 12 12"><path d="m2.500 2.500 7 7m0-7-7 7"/></svg></button>
+      </div>
     </div>
   </header>
 
@@ -1139,6 +1099,7 @@
       <div class="workspace">
         <aside class="sidebar">
           <div class="side-head">
+            <div class="side-top"><span>Providers</span><button type="button" class="side-btn" id="btnRail" onclick="Look.set('rail', !Look.state.rail)" title="Collapse or expand (Ctrl+B)" aria-label="Collapse or expand provider list"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.700" aria-hidden="true"><rect x="3.500" y="4.500" width="17" height="15" rx="3.500"/><path d="M9.500 4.500v15"/></svg></button></div>
             <div class="search-box">
               <input id="txtSearch" type="text" placeholder="Search providers or models..." oninput="renderProviderList()" />
               <span class="kbd">/</span>
@@ -1159,7 +1120,6 @@
 
         <section class="inspector">
           <div class="det-header">
-            <div class="scan-line" id="heroScanBar"></div>
             <div>
               <div class="det-title-row">
                 <h1 class="det-name" id="detName">Select a Provider</h1>
@@ -1185,12 +1145,14 @@
               <button class="btn" id="btnTestProvider" onclick="testSelectedProvider()">Test All Models</button>
               <button class="btn" id="btnTestModel" disabled onclick="testSelectedModel()">Test Selected</button>
               <button class="btn" onclick="scanSelected()">Refresh</button>
-              <button class="btn" id="btnVerifyId" onclick="verifyIdentitySelected()" title="Probe model identity & check for silent swaps or Luna spoofing">Verify ID</button>
-              <button class="btn" id="btnBalance" onclick="checkBalanceSelected()" title="Check remaining provider credits or subscription balance">Balance</button>
-              <button class="btn" id="btnSpeedtest" onclick="speedtestSelected(false)" title="Benchmark primary & mirror URLs">Speedtest</button>
-              <button class="btn" onclick="editSelected()">Edit / Keys</button>
-              <button class="btn btn-ghost" onclick="setDefaultSelected()">Set Default</button>
-              <button class="btn btn-danger" onclick="deleteSelected()">Remove</button>
+              <button class="btn" id="btnSpeedtest" onclick="Speed.run(selectedPid)" title="Time the primary address and mirrors">Speed test</button>
+              <button class="btn" onclick="editSelected()">Edit</button>
+              <details class="menu"><summary class="btn">More</summary><div class="menu-pop">
+                <button class="btn" id="btnVerifyId" onclick="verifyIdentitySelected()" title="Check which model really answers">Verify model identity</button>
+                <button class="btn" id="btnBalance" onclick="checkBalanceSelected()">Check balance</button>
+                <button class="btn" onclick="setDefaultSelected()">Set as default</button>
+                <button class="btn btn-danger" onclick="deleteSelected()">Remove provider</button>
+              </div></details>
             </div>
             <div class="tool-right">
               <div class="toggle-pill" onclick="toggleWireMode()" title="Route Codex through local Exo Proxy or directly to upstream">
@@ -1211,8 +1173,8 @@
               <div class="key-banner-sub">Paste your key below to enable catalog scanning, live model testing, and proxying.</div>
             </div>
             <div class="key-banner-form">
-              <input id="quickKeyInput" type="password" placeholder="Paste API key (sk-...)" onkeydown="if(event.key==='Enter')saveQuickKey()" />
-              <button class="btn btn-primary btn-sm" onclick="saveQuickKey()">Save & Scan</button>
+              <input id="quickKeyInput" type="password" placeholder="Paste API key" aria-label="API key" onkeydown="if(event.key==='Enter')saveQuickKey()" />
+              <button class="btn btn-primary btn-sm" onclick="saveQuickKey()">Save and scan</button>
             </div>
           </div>
 
@@ -1223,7 +1185,7 @@
             <span class="diag-body" id="diagBody">Not scanned yet. Click Refresh or Scan Catalogs.</span>
           </div>
 
-          <div class="models-box">
+          <div class="models-box" id="modelsBox"><i class="aura" aria-hidden="true"><i></i></i>
             <div class="models-bar">
               <div class="models-title">
                 Models <span class="models-count" id="modelsCount">(0 listed)</span>
@@ -1235,7 +1197,8 @@
                 <input id="txtModelFilter" type="text" placeholder="Filter models..." oninput="renderModels()" />
               </div>
             </div>
-            <div class="models-grid scroll" id="modelsGrid"></div>
+            <div class="fams" id="modelFams" role="group" aria-label="Model makers"></div>
+            <div class="models-grid scroll" id="modelsGrid" role="listbox" aria-label="Models"></div>
           </div>
         </section>
       </div>
@@ -1243,7 +1206,43 @@
 
     <!-- VIEW 2: LIVE TRAFFIC -->
     <section id="view-traffic" class="view">
-      <div class="traffic-page">
+      <div class="traffic-page scroll">
+        <div class="route-grid bento">
+          <div class="card">
+            <h3>Routing</h3>
+            <p class="card-sub">Prompts go out from your tools, tokens come back through Exo.</p>
+            <div class="relay" id="relay">
+              <svg id="relayWires" aria-hidden="true"></svg>
+              <div class="relay-col" id="relayRouters"></div>
+              <div class="relay-hub" id="relayHub"><i class="aura" aria-hidden="true"><i></i></i><b>Exo</b><span id="relayRate">Idle</span></div>
+              <div class="relay-col" id="relayApps"></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="load-art" id="loadArt">
+              <svg id="loadWires" aria-hidden="true"></svg>
+              <div class="load-pills" id="loadApps"></div>
+              <div class="load-hub" id="loadHub"><i class="aura" aria-hidden="true"><i></i></i><b>Exo</b></div>
+              <div class="load-stat" id="loadStat"><i class="aura" aria-hidden="true"><i></i></i>
+                <div><span class="dot" id="loadDot"></span><span id="loadState">Idle</span><span id="loadTpm">0 tok/min</span></div>
+                <div class="bar"><i id="loadBar"></i></div>
+              </div>
+            </div>
+            <h3>Load</h3>
+            <p class="card-sub" id="loadText">Fills up as requests finish, measured against your busiest minute.</p>
+            <div class="load-hist" id="loadHist" role="img" aria-label="Tokens over the last five minutes"></div>
+            <div class="facts"><div><b id="loadRpm">0</b>requests/min</div><div><b id="loadWait">0</b>waiting</div><div><b id="loadFail">0</b>failed/min</div></div>
+          </div>
+        </div>
+        <div class="card map-card" id="mapCard">
+          <div class="map-main">
+            <div class="map-head"><h3>Server locations</h3>
+              <div class="seg" id="mapWho" role="group" aria-label="Providers on the map"><button type="button" data-v="key" aria-pressed="true">With a key</button><button type="button" data-v="all" aria-pressed="false">All</button></div></div>
+            <div class="map-stage" id="mapStage"><canvas id="mapDots" aria-hidden="true"></canvas><svg id="mapArcs" aria-hidden="true"></svg><div id="mapSpots"></div></div>
+            <p class="map-note" id="mapNote" role="status"></p>
+          </div>
+          <div class="map-side"><div id="mapList" class="scroll"></div><button type="button" class="btn btn-sm" id="mapRefresh" onclick="ServerMap.load(true)">Check again</button></div>
+        </div>
         <div class="kpi-row kpi-row-6">
           <div class="kpi"><div class="kpi-lbl">Requests</div><div class="kpi-val" id="kpiReqs">0</div></div>
           <div class="kpi"><div class="kpi-lbl">Actual Calls</div><div class="kpi-val" id="kpiCalls">0</div></div>
@@ -1257,7 +1256,7 @@
           <div class="panel-head">
             <div class="panel-head-left">
               <h3>Model Usage</h3>
-              <span class="panel-sub">Selected counts requests · Actual calls track real upstream model (retries & swaps reconciled)</span>
+              <span class="panel-sub">Actual counts every upstream call, including retries</span>
             </div>
             <div class="panel-head-right">
               <span class="tag t-codex" id="kpiSyncBadge">Synced: -</span>
@@ -1279,7 +1278,7 @@
           <div class="panel-head">
             <div class="panel-head-left">
               <h3>Recent Requests</h3>
-              <span class="panel-sub">Amber highlights silent upstream model swaps</span>
+              <span class="panel-sub">Amber marks a model that was swapped upstream</span>
             </div>
             <div class="panel-head-right">
               <label style="font-size:11px;color:var(--text-3)">Show</label>
@@ -1293,7 +1292,7 @@
           <div class="table-scroll scroll" id="actScroll">
             <table>
               <thead>
-                <tr><th>Time</th><th>Provider</th><th>Selected</th><th>Actual Model</th><th>Calls</th><th>TTFT</th><th>Tokens</th><th>Status</th><th>Duration</th></tr>
+                <tr><th>Time</th><th>Tool</th><th>Provider</th><th>Selected</th><th>Actual Model</th><th>Calls</th><th>TTFT</th><th>Tokens</th><th>Status</th><th>Duration</th></tr>
               </thead>
               <tbody id="actBody"></tbody>
             </table>
@@ -1391,37 +1390,37 @@
           </div>
 
           <!-- Unified 4-Metric Ribbon + Adaptive Chart / Heatmap Card -->
-          <div class="ua-card">
-            <div class="ua-kpi-ribbon">
-              <button class="ua-kpi-tab" data-metric="cost" type="button" onclick="setUaMetric('cost')">
-                <div class="ua-kpi-name">Est. Cost</div>
-                <div class="ua-kpi-num" id="uaKpiCost">$0.00</div>
-                <div class="ua-kpi-sub" id="uaKpiCostSub">Based on model rates</div>
-              </button>
-              <button class="ua-kpi-tab" data-metric="requests" type="button" onclick="setUaMetric('requests')">
-                <div class="ua-kpi-name">Total Requests</div>
-                <div class="ua-kpi-num" id="uaKpiReqs">0</div>
-                <div class="ua-kpi-sub" id="uaKpiReqsSub">100% success</div>
-              </button>
-              <button class="ua-kpi-tab active" data-metric="tokens" type="button" onclick="setUaMetric('tokens')">
-                <div class="ua-kpi-name">Tokens Processed</div>
-                <div class="ua-kpi-num" id="uaKpiTok">0</div>
-                <div class="ua-kpi-sub" id="uaKpiTokSub">In 0 · Out 0</div>
-              </button>
-              <button class="ua-kpi-tab" data-metric="cache" type="button" onclick="setUaMetric('cache')">
-                <div class="ua-kpi-name">Cache Hit Rate</div>
-                <div class="ua-kpi-num" id="uaKpiCache">0%</div>
-                <div class="ua-kpi-sub" id="uaKpiCacheSub">0 cached tokens</div>
-              </button>
-            </div>
-
-            <div class="ua-stage">
-              <div class="ua-stage-head">
-                <span class="ua-stage-title" id="uaStageTitle">Tokens · hourly</span>
-                <span class="ua-stage-meta" id="uaStageMeta">Loading local session &amp; proxy logs...</span>
+          <div class="use-grid bento" id="useGrid">
+            <div class="card use-main">
+              <div class="rib-head"><h3 id="uaStageTitle">Tokens per hour</h3><span id="ribbonDelta" hidden></span></div>
+              <div class="card-sub" id="uaStageMeta">Reading local session and proxy logs</div>
+              <div class="rib-line"><span id="ribbonNum" role="text"></span><span id="ribbonNote"></span></div>
+              <div class="rib-chart">
+                <div id="ribbonPlot" role="slider" tabindex="0" aria-label="Usage over time" aria-valuemin="0" aria-valuenow="0">
+                  <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
+                    <defs><linearGradient id="ribFill" x1="0" x2="0" y1="0" y2="1"><stop stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient></defs>
+                    <path id="ribbonLine"/><g class="rib-lit"><path id="ribbonArea" stroke="none"/><path id="ribbonLit"/></g>
+                  </svg>
+                  <span class="rib-hair"></span><span class="rib-dot"></span><span id="ribbonTicks"></span><span id="ribbonStamp"></span>
+                </div>
+                <div id="ribbonScale"></div>
               </div>
               <div id="uaVizContainer"></div>
             </div>
+            <button class="card tap ua-kpi-tab" data-metric="cost" type="button" onclick="setUaMetric('cost')">
+              <span class="ua-kpi-name">Estimated cost</span><span class="ua-kpi-num" id="uaKpiCost">$0.00</span><span class="ua-kpi-sub" id="uaKpiCostSub"></span><span class="art" id="artCost"></span>
+            </button>
+            <button class="card tap ua-kpi-tab" data-metric="requests" type="button" onclick="setUaMetric('requests')">
+              <span class="ua-kpi-name">Requests</span><span class="ua-kpi-num" id="uaKpiReqs">0</span><span class="ua-kpi-sub" id="uaKpiReqsSub"></span><span class="art" id="artReqs"></span>
+            </button>
+            <button class="card tap ua-kpi-tab active" data-metric="tokens" type="button" onclick="setUaMetric('tokens')">
+              <span class="ua-kpi-name">Tokens</span><span class="ua-kpi-num" id="uaKpiTok">0</span><span class="ua-kpi-sub" id="uaKpiTokSub"></span><span class="art" id="artTok"></span>
+            </button>
+            <button class="card tap ua-kpi-tab" data-metric="cache" type="button" onclick="setUaMetric('cache')">
+              <span class="ua-kpi-name">Cache hit rate</span><span class="ua-kpi-num" id="uaKpiCache">0%</span><span class="ua-kpi-sub" id="uaKpiCacheSub"></span><span class="art" id="artCache"></span>
+            </button>
+            <div class="card use-wide"><h3>Top models</h3><div class="rank" id="rankModels"></div></div>
+            <div class="card use-wide"><h3>Top providers</h3><div class="rank" id="rankProviders"></div></div>
           </div>
 
           <!-- Clean Tabbed Bottom Panel -->
@@ -1459,51 +1458,57 @@
 
     <section id="view-wiring" class="view">
       <div class="page-pad scroll">
-        <div class="grid-3">
-          <div class="wire-card">
+        <div class="grid-3 bento">
+          <div class="wire-card card">
             <div>
-              <h4>Codex Desktop</h4>
+              <div class="wire-head"><h4>Codex Desktop</h4><span class="wire-state">Not wired</span></div>
               <p>Atomically updates <code>~/.codex/config.toml</code> with TOML validation, automatic first-time backup, and auto-compaction tuning.</p>
             </div>
+            <div class="ctx" data-ctx="codex"><div class="cm-none">Reading session logs</div></div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn btn-primary btn-sm" onclick="wireClient('codex', true)">Wire Via Proxy</button>
               <button class="btn btn-sm" onclick="wireClient('codex', false)">Wire Direct</button>
               <button class="btn btn-ghost btn-sm" id="btnRestoreCodex" style="display:none" onclick="restoreCodexBackup()" title="Restore original ~/.codex/config.toml">Restore Backup</button>
             </div>
           </div>
-          <div class="wire-card">
+          <div class="wire-card card">
             <div>
-              <h4>OpenCode</h4>
+              <div class="wire-head"><h4>OpenCode</h4><span class="wire-state">Not wired</span></div>
               <p>Configures <code>~/.config/opencode/opencode.json</code> to route through Exo Switch's local OpenAI-compatible endpoint.</p>
             </div>
+            <div class="ctx" data-ctx="opencode"><div class="cm-none">Reading session logs</div></div>
             <div><button class="btn btn-sm" onclick="wireClient('opencode')">Wire OpenCode</button></div>
           </div>
-          <div class="wire-card">
+          <div class="wire-card card">
             <div>
-              <h4>CLI Environment</h4>
+              <div class="wire-head"><h4>CLI Environment</h4><span class="wire-state">Not wired</span></div>
               <p>Writes <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code>, and <code>EXO_PROXY_KEY</code> to Windows User Environment Variables.</p>
             </div>
+            <div class="ctx" data-ctx="cli"><div class="cm-none">Reading session logs</div></div>
             <div><button class="btn btn-sm" onclick="wireClient('cli')">Wire CLI Env</button></div>
           </div>
-          <div class="wire-card">
+          <div class="wire-card card">
             <div>
-              <h4>Claude Code</h4>
+              <div class="wire-head"><h4>Claude Code</h4><span class="wire-state">Not wired</span></div>
               <p>Configures <code>~/.claude/settings.json</code> to point <code>ANTHROPIC_BASE_URL</code> through Exo Switch's local proxy.</p>
             </div>
+            <div class="ctx" data-ctx="claude"><div class="cm-none">Reading session logs</div></div>
             <div><button class="btn btn-sm" onclick="wireClient('claude')">Wire Claude Code</button></div>
           </div>
-          <div class="wire-card">
+          <div class="wire-card card">
             <div>
-              <h4>Gemini CLI</h4>
+              <div class="wire-head"><h4>Gemini CLI</h4><span class="wire-state">Not wired</span></div>
               <p>Writes <code>~/.gemini/.env</code> with your active Exo Switch proxy route for Gemini CLI sessions.</p>
             </div>
+            <div class="ctx" data-ctx="gemini"><div class="cm-none">Reading session logs</div></div>
             <div><button class="btn btn-sm" onclick="wireClient('gemini')">Wire Gemini CLI</button></div>
           </div>
-          <div class="wire-card">
+          <div class="wire-card card">
             <div>
-              <h4>DeepSeek Harness</h4>
+              <div class="wire-head"><h4>DeepSeek Harness</h4><span class="wire-state">Not wired</span></div>
               <p>Configures <code>~/.deepseek/config.json</code> with Exo Switch's local endpoint and protocol bridge.</p>
             </div>
+            <div class="ctx" data-ctx="deepseek"><div class="cm-none">Reading session logs</div></div>
             <div><button class="btn btn-sm" onclick="wireClient('deepseek')">Wire DeepSeek</button></div>
           </div>
         </div>
@@ -1574,8 +1579,8 @@
           <div class="settings-grid">
             <div class="field"><label>Key Cooldown (seconds)</label><input id="setCooldown" type="number" min="5" max="600" /></div>
             <div class="field"><label>Max Retries</label><input id="setRetries" type="number" min="1" max="50" /></div>
-            <div class="field"><label>Turn-Limit Shaping Threshold (0 = Off, recommended)</label><input id="setTurnMax" type="number" min="10" max="500" /></div>
-            <div class="field"><label>Turns to Keep Recent</label><input id="setTurnKeep" type="number" min="4" max="200" /></div>
+            <div class="field"><label>History limit in turns (0 is off, recommended)</label><input id="setTurnMax" type="number" min="0" max="500" /></div>
+            <div class="field"><label>Turns to Keep Recent</label><input id="setTurnKeep" type="number" min="0" max="200" /></div>
           </div>
           <div style="padding:0 15px 15px;display:flex;justify-content:flex-end">
             <button class="btn btn-primary" onclick="saveSettings()">Save All Engine Settings</button>
@@ -1647,11 +1652,54 @@
         </div>
       </div>
     </section>
+
+    <section id="view-changelog" class="view">
+      <div class="cl scroll">
+        <nav class="cl-nav" aria-label="Releases">
+          <h2>Releases</h2>
+          <div id="clList" role="tablist" aria-orientation="vertical"></div>
+          <button class="btn btn-sm" id="clCheck" onclick="Changelog.load(true)">Check for updates</button>
+          <p id="clStatus" role="status"></p>
+        </nav>
+        <article class="card" id="clCard"></article>
+      </div>
+    </section>
   </main>
 
   <!-- Footer -->
   <footer class="footer">
+    <div class="corner">
+      <span class="magnet"><a id="lnkSource" href="https://github.com/Exortal/exo-switch" target="_blank" rel="noopener" title="Source code" aria-label="Source code on GitHub"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5"/></svg></a></span>
+      <span class="magnet"><a id="lnkStar" href="https://github.com/Exortal/exo-switch" target="_blank" rel="noopener" title="Star on GitHub" aria-label="Star on GitHub"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.5 2.600 5.300 5.900.900-4.300 4.100 1 5.800-5.200-2.700-5.200 2.700 1-5.800L3.500 9.700l5.900-.900z"/></svg></a></span>
+      <span class="magnet"><a href="https://discord.gg/mp72DbHSK" target="_blank" rel="noopener" title="Join the Discord" aria-label="Join the Discord"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.500a7.500 7.500 0 0 1-7.500 7.500c-1.200 0-2.400-.300-3.400-.800L4 20l1.700-4.600A7.500 7.500 0 1 1 20 11.500Z"/><path d="M9.500 11.500h.010M12.500 11.500h.010M15.500 11.500h.010"/></svg></a></span>
+      <span class="magnet"><button class="update-pill" id="btnUpdatePill" type="button" onclick="window._updInfo?.isNewer ? openUpdateModal() : switchView('changelog')" title="Version v1.4.0"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3.500 11.500V5a1.500 1.500 0 0 1 1.500-1.500h6.500l9 9-8 8z"/><circle cx="8" cy="8" r="1.200"/></svg><span class="u-dot"></span><span class="sr" id="lblVersionPill">v1.4.0</span></button></span>
+      <details class="menu look"><summary title="Appearance" aria-label="Appearance"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9m5 0h2M4 17h2m5 0h9"/><circle cx="15.500" cy="7" r="2.300"/><circle cx="8.500" cy="17" r="2.300"/></svg></summary>
+        <div class="look-pop" id="lookPop">
+          <h3>Appearance</h3>
+          <div class="look-row"><label for="lookGlass">Transparency</label><output id="lookGlassVal">Off</output></div>
+          <input type="range" id="lookGlass" min="0" max="60" step="5" value="0" />
+          <p id="lookNote">Only in the Exo Switch window, not in a browser.</p>
+          <div class="look-row"><span>Material</span><div class="seg" id="lookMaterial"><button type="button" data-v="acrylic">Acrylic</button><button type="button" data-v="mica">Mica</button><button type="button" data-v="clear">Clear</button></div></div>
+          <div class="look-row"><span>Accent</span><div class="sw" id="lookAccent"><button type="button" data-v="#fafafa" style="--c:#fafafa" aria-label="White"></button><button type="button" data-v="#a78bfa" style="--c:#a78bfa" aria-label="Violet"></button><button type="button" data-v="#60a5fa" style="--c:#60a5fa" aria-label="Blue"></button><button type="button" data-v="#4ade80" style="--c:#4ade80" aria-label="Green"></button><button type="button" data-v="#fb923c" style="--c:#fb923c" aria-label="Orange"></button></div></div>
+          <div class="look-row"><span>Working glow</span><div class="sw" id="lookGlow"><button type="button" data-v="#8b5cf6" style="--c:#8b5cf6" aria-label="Violet"></button><button type="button" data-v="#3b82f6" style="--c:#3b82f6" aria-label="Blue"></button><button type="button" data-v="#10b981" style="--c:#10b981" aria-label="Green"></button><button type="button" data-v="#f97316" style="--c:#f97316" aria-label="Orange"></button><button type="button" data-v="#ec4899" style="--c:#ec4899" aria-label="Pink"></button></div></div>
+          <button type="button" class="look-row" onclick="Look.set('motion', !Look.state.motion)"><span>Animations</span><i class="switch" id="lookMotion"></i></button>
+          <button type="button" class="look-row" onclick="Look.set('rail', !Look.state.rail)"><span>Compact provider list</span><i class="switch" id="lookRail"></i></button>
+        </div></details>
+      </div>
     <span id="footerStatus">Connected · Stays in system tray on close</span>
+    <details class="menu exa-menu" id="exaMenu"><summary id="exaBtn" aria-label="Notices and auto check"><span id="exaFace"></span><b id="exaCount" hidden></b></summary>
+      <div class="exa-panel" id="exaPanel"><i class="aura" aria-hidden="true"><i></i></i>
+        <div class="oc">
+          <button type="button" class="look-row" onclick="Exa.save({ enabled: !Exa.plan().enabled })"><b>Auto check</b><i class="switch" id="ocOn"></i></button>
+          <p>Refreshes the model list and sends one short test message to the default model, which uses a few tokens. You hear about it only when something changes.</p>
+          <div class="fams" id="ocWho" role="group" aria-label="Providers to check"></div>
+          <div class="look-row"><label for="ocEvery">Every</label><span><select class="limit-select" id="ocEvery"><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">hour</option><option value="180">3 hours</option><option value="720">12 hours</option></select>
+            <button type="button" class="btn btn-sm" id="ocNow" onclick="fetch('/_api/notices/check', { method: 'POST' })">Check now</button></span></div>
+          <button type="button" class="look-row" onclick="Exa.flip('notify_luna')"><span>Tell me when Luna is blocked</span><i class="switch" id="ocLuna"></i></button>
+          <button type="button" class="look-row" onclick="Exa.flip('exa_overlay')"><span>Show Exa on top of other windows</span><i class="switch" id="ocTop"></i></button>
+        </div>
+        <div id="exaList"></div>
+      </div></details>
     <span id="footerPath">~/.codex/config.toml</span>
   </footer>
 </div>
@@ -1668,10 +1716,10 @@
       <div class="field">
         <label>Quick Setup Preset</label>
         <div class="preset-row" id="presetRow">
-          <button type="button" class="preset-pill" data-preset="openai" onclick="applyProviderPreset('openai')"><span class="preset-dot" style="background:#22C55E"></span>OpenAI / Relay</button>
-          <button type="button" class="preset-pill" data-preset="claude" onclick="applyProviderPreset('claude')"><span class="preset-dot" style="background:#E86A33"></span>Claude</button>
-          <button type="button" class="preset-pill" data-preset="deepseek" onclick="applyProviderPreset('deepseek')"><span class="preset-dot" style="background:#38BDF8"></span>DeepSeek</button>
-          <button type="button" class="preset-pill" data-preset="openrouter" onclick="applyProviderPreset('openrouter')"><span class="preset-dot" style="background:#A855F7"></span>OpenRouter</button>
+          <button type="button" class="preset-pill" data-preset="openai" onclick="applyProviderPreset('openai')"><svg class="brand-i" width="14" height="14" fill="currentColor" aria-hidden="true"><use href="/_ui/brands.svg#openai"/></svg>OpenAI / Relay</button>
+          <button type="button" class="preset-pill" data-preset="claude" onclick="applyProviderPreset('claude')"><svg class="brand-i" width="14" height="14" fill="currentColor" aria-hidden="true"><use href="/_ui/brands.svg#claude"/></svg>Claude</button>
+          <button type="button" class="preset-pill" data-preset="deepseek" onclick="applyProviderPreset('deepseek')"><svg class="brand-i" width="14" height="14" fill="currentColor" aria-hidden="true"><use href="/_ui/brands.svg#deepseek"/></svg>DeepSeek</button>
+          <button type="button" class="preset-pill" data-preset="openrouter" onclick="applyProviderPreset('openrouter')"><svg class="brand-i" width="14" height="14" fill="currentColor" aria-hidden="true"><use href="/_ui/brands.svg#openrouter"/></svg>OpenRouter</button>
         </div>
         <div class="preset-hint" id="presetHint"></div>
       </div>
@@ -1683,7 +1731,7 @@
         <label>Accent Color</label>
         <div class="swatches" id="swatchRow"></div>
       </div>
-      <div class="field"><label>API Keys (one per line for automatic cooldown rotation)</label><textarea id="fKeys" rows="4" placeholder="sk-..."></textarea></div>
+      <div class="field"><label>API keys (Exo rotates between them)</label><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /></div>
       <div class="field"><label>Default Model (optional)</label><input id="fDefModel" placeholder="Leave blank to keep current Codex model" /></div>
       <div class="field"><label>Fallback Model (Luna models stripped automatically)</label><input id="fFallback" placeholder="Optional fallback on 400/404" /></div>
       <div class="field">
@@ -1742,6 +1790,7 @@
   </div>
 </div>
 
+<div class="exa-pop" id="exaPop" role="status"></div>
 <div class="toast" id="toast"></div>
 
 <!-- Auto-Update Modal -->
@@ -1756,7 +1805,7 @@
     </div>
     <div style="padding:16px 18px">
       <div class="update-meta-grid">
-        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.3.1</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.4.0</div></div>
         <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">—</div></div>
         <div class="update-meta-card"><div class="um-lbl">Verification</div><div class="um-val" id="updVerify" style="color:var(--green)">SHA-256</div></div>
       </div>
@@ -1776,6 +1825,8 @@
   </div>
 </div>
 
+<script src="/_ui/exa.js"></script>
+<script src="/_ui/fx.js"></script>
 <script>
 const ACCENTS = ['#E86A33','#22C55E','#38BDF8','#60A5FA','#818CF8','#A855F7','#F43F5E','#EAB308','#14B8A6'];
 let S = {
@@ -1798,6 +1849,7 @@ let selectedPid = '';
 let selectedModel = '';
 let filterTab = 'all';
 let modelFilter = 'all';
+let familyFilter = 'all';
 let activityLimit = 50;
 let drawerAccent = '#E86A33';
 let toastTimer = null;
@@ -1874,8 +1926,20 @@ function switchView(name) {
   document.body.dataset.tab = name;
   document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.view === name));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
+  renderActiveView();
   if (name === 'tokens') fetchUsageAnalytics(false);
+  if (name === 'changelog') Changelog.load();
+  if (name === 'wiring') Context.refresh();
   requestAnimationFrame(() => positionIndicator('navTabs', 'navIndicator', '.nav-tab.active'));
+}
+
+// Only the open tab is drawn; the others catch up when they are opened.
+function renderActiveView() {
+  const tab = document.body.dataset.tab;
+  if (tab === 'providers') { renderProviderList(); renderInspector(); }
+  else if (tab === 'traffic') { renderTraffic(); Relay.layout(); Relay.draw(); Load.refresh(); }
+  else if (tab === 'tokens') renderTokens();
+  else if (tab === 'wiring') { renderSettings(); Context.render(); }
 }
 
 function setFilter(f) {
@@ -1894,6 +1958,14 @@ function setModelFilter(f) {
   });
   renderModels();
 }
+
+document.getElementById('modelFams').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  familyFilter = b.dataset.fam;
+  document.getElementById('modelsGrid').scrollTop = 0;
+  renderModels();
+});
 
 function setActivityLimit(v) {
   activityLimit = Math.max(10, Math.min(100, Number(v) || 50));
@@ -1935,11 +2007,11 @@ function renderAll() {
     selectedPid = S.codex_active_provider || S.default_provider || (S.providers[0]?.id || '');
   }
 
-  renderProviderList();
-  renderInspector();
-  renderTraffic();
-  renderTokens();
+  const repo = S.settings?.update_repo;
+  if (repo) for (const id of ['lnkSource', 'lnkStar']) document.getElementById(id).href = `https://github.com/${repo}`;
   renderSettings();
+  Exa.paint();
+  renderActiveView();
   requestAnimationFrame(() => {
     positionIndicator('navTabs', 'navIndicator', '.nav-tab.active');
     positionIndicator('filterGroup', 'filterIndicator', '.seg-btn.active');
@@ -1951,55 +2023,47 @@ function renderProviderList() {
   updateFilterCounts();
 
   const list = document.getElementById('providerList');
-  list.innerHTML = S.providers.filter(p => {
+  const wired = new Set(Object.values(Context.data).map(s => s.pid).filter(Boolean));
+  const groups = [
+    { id: 'use', label: 'In use', items: [] },
+    { id: 'live', label: 'Live', items: [] },
+    { id: 'ready', label: 'Ready', items: [] },
+    { id: 'issues', label: 'Needs attention', items: [] },
+    { id: 'nokey', label: 'No key yet', items: [] },
+  ];
+  for (const p of S.providers) {
     const b = getEffectiveBadge(p);
-    if (filterTab === 'online' && !['online','degraded'].includes(b.state)) return false;
-    if (filterTab === 'issues' && ['online','degraded','scanning','testing','idle'].includes(b.state)) return false;
+    if (filterTab === 'online' && !['online','degraded'].includes(b.state)) continue;
+    if (filterTab === 'issues' && ['online','degraded','scanning','testing','idle'].includes(b.state)) continue;
     if (q) {
       const hit = p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || (p.sub||'').toLowerCase().includes(q)
         || ((p.probe?.models)||[]).some(m => m.toLowerCase().includes(q));
-      if (!hit) return false;
+      if (!hit) continue;
     }
-    return true;
-  }).map(p => {
+    const k = p.key_count && (p.is_codex_active || p.is_default || wired.has(p.id)) ? 0
+      : ['online','degraded'].includes(b.state) ? 1
+      : ['scanning','testing','idle'].includes(b.state) ? 2
+      : b.state === 'nokey' ? 4 : 3;
+    groups[k].items.push(p);
+  }
+  const shown = groups.filter(g => g.items.length);
+  if (!shown.length) {
+    setHtml(list, `<div style="padding:18px 10px;text-align:center;color:var(--text-2);font-size:13px">No providers match.<br><button class="btn btn-sm" style="margin-top:10px" onclick="restorePresets()">Restore default presets</button></div>`);
+    return;
+  }
+  BranchedMenu.render(list, shown, selectedPid, p => {
     const b = getEffectiveBadge(p);
-    const foot = computeProviderFooter(p);
-    return `
-      <div class="prow ${p.id === selectedPid ? 'selected' : ''}" data-pid="${esc(p.id)}">
-        <div class="prow-top">
-          <div class="prow-left">
-            <span class="pdot ${b.dot}"></span>
-            <span class="prow-name">${esc(p.name)}</span>
-            ${p.is_codex_active ? '<span class="tag t-codex">Codex</span>' : ''}
-          </div>
-          <div class="prow-right">
-            <span class="tag ${b.cls}">${esc(b.label)}</span>
-            <button class="prow-del" data-del-pid="${esc(p.id)}" data-del-name="${esc(p.name)}" title="Remove ${esc(p.name)}">&times;</button>
-          </div>
-        </div>
-        <div class="prow-sub">
-          <span class="prow-foot">${esc(foot)}</span>
-        </div>
-      </div>`;
-  }).join('') || `<div style="padding:18px 10px;text-align:center;color:var(--text-3);font-size:12px">No providers match.<br><button class="btn btn-sm" style="margin-top:8px" onclick="restorePresets()">Restore Default Presets</button></div>`;
+    return `<div class="prow" role="button" tabindex="-1" data-pid="${esc(p.id)}" title="${esc(p.name)}: ${esc(computeProviderFooter(p))}">
+      <span class="pmark" style="--c:${esc(p.accent)}">${esc(p.name.replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2))}<i class="pdot ${b.dot}"></i></span><span class="prow-name">${esc(p.name)}</span>
+      <span class="tag ${b.cls}">${p.is_codex_active ? 'Codex' : b.state === 'nokey' ? '' : esc(b.label)}</span>
+      <button class="prow-del" data-del-pid="${esc(p.id)}" data-del-name="${esc(p.name)}" title="Remove ${esc(p.name)}" aria-label="Remove ${esc(p.name)}">&times;</button>
+    </div>`;
+  });
 }
 
-function patchProviderRow(pid) {
-  updateFilterCounts();
-  const q = (document.getElementById('txtSearch').value || '').trim();
-  if (filterTab !== 'all' || q) { renderProviderList(); return; }
-  const p = S.providers.find(x => x.id === pid);
-  if (!p) return;
-  const list = document.getElementById('providerList');
-  const row = Array.from(list.children).find(el => el.dataset && el.dataset.pid === pid);
-  if (!row) { renderProviderList(); return; }
-  const b = getEffectiveBadge(p);
-  const dot = row.querySelector('.pdot');
-  if (dot) dot.className = 'pdot ' + b.dot;
-  const tag = row.querySelector('.prow-right > .tag');
-  if (tag) { tag.className = 'tag ' + b.cls; tag.textContent = b.label; }
-  const foot = row.querySelector('.prow-foot');
-  if (foot) foot.textContent = computeProviderFooter(p);
+function patchProviderRow() {
+  // Rows move between groups as their state changes; unchanged markup is skipped.
+  if (document.body.dataset.tab === 'providers') renderProviderList();
 }
 
 function patchModelsInPlace(p) {
@@ -2026,7 +2090,7 @@ function patchModelsInPlace(p) {
       else if (mr.state === 'testing') { stCls = 'st-test'; tag = '...'; }
       else { stCls = 'st-err'; tag = mr.tag || 'FAIL'; }
     }
-    const nextCls = `mchip ${stCls} ${isSel ? 'selected' : ''}`.trim();
+    const nextCls = `mchip in ${stCls} ${isSel ? 'selected' : ''}`.trim();
     if (chip.className !== nextCls) chip.className = nextCls;
     let tagEl = chip.querySelector('.mtag');
     if (tag) {
@@ -2043,6 +2107,8 @@ document.getElementById('providerList').addEventListener('click', (e) => {
     deleteProviderById(delBtn.dataset.delPid || '', delBtn.dataset.delName || '');
     return;
   }
+  const head = e.target.closest('.bm-head');
+  if (head) { BranchedMenu.toggle(head); return; }
   const row = e.target.closest('.prow');
   if (!row) return;
   const nextPid = row.dataset.pid || '';
@@ -2050,9 +2116,7 @@ document.getElementById('providerList').addEventListener('click', (e) => {
   selectedPid = nextPid;
   selectedModel = '';
   hideToolResult();
-  for (const el of document.getElementById('providerList').children) {
-    el.classList.toggle('selected', el.dataset?.pid === selectedPid);
-  }
+  BranchedMenu.select(document.getElementById('providerList'), selectedPid);
   renderInspector();
 });
 
@@ -2062,6 +2126,7 @@ document.getElementById('modelsGrid').addEventListener('click', (e) => {
   selectedModel = chip.dataset.model || '';
   for (const el of document.getElementById('modelsGrid').children) {
     el.classList.toggle('selected', el.dataset?.model === selectedModel);
+    el.setAttribute('aria-selected', el.dataset?.model === selectedModel);
   }
   document.getElementById('btnTestModel').disabled = !selectedModel;
   renderInspector(true);
@@ -2073,7 +2138,7 @@ function renderInspector(inPlaceModels = false) {
   const pr = p.probe || {};
   const b = getEffectiveBadge(p);
   const busy = pr.state === 'scanning' || pr.testing;
-  document.getElementById('heroScanBar').classList.toggle('active', busy);
+  document.getElementById('modelsBox').classList.toggle('busy', busy);
 
   document.getElementById('detName').textContent = p.name;
   document.getElementById('detCodexBadge').style.display = p.is_codex_active ? 'inline-flex' : 'none';
@@ -2097,7 +2162,7 @@ function renderInspector(inPlaceModels = false) {
     ? `${pr.latency_ms} ms · ${pr.checked_at || ''}`
     : (pr.checked_at ? `Checked ${pr.checked_at}` : 'Not scanned');
 
-  document.getElementById('btnActivate').textContent = p.is_codex_active ? `Re-apply ${p.name}` : `Activate ${p.name}`;
+  document.getElementById('btnActivate').textContent = p.is_codex_active ? 'Apply again' : 'Use in Codex';
 
   const btnTP = document.getElementById('btnTestProvider');
   if (pr.testing) {
@@ -2147,7 +2212,7 @@ function renderInspector(inPlaceModels = false) {
 function renderModels() {
   const p = S.providers.find(x => x.id === selectedPid);
   const grid = document.getElementById('modelsGrid');
-  if (!p) { grid.innerHTML = ''; return; }
+  if (!p) { grid.innerHTML = ''; setHtml(document.getElementById('modelFams'), ''); return; }
   const pr = p.probe || {};
   const models = pr.models || [];
   const resMap = pr.model_results || {};
@@ -2157,6 +2222,18 @@ function renderModels() {
   document.getElementById('modelsCount').textContent = Object.keys(resMap).length > 0
     ? `(${okCount} live OK / ${models.length} total)`
     : `(${models.length} listed)`;
+
+  // Makers in this catalog, biggest first; anything unrecognised goes last.
+  const fams = new Map();
+  for (const m of models) {
+    const f = modelFamily(m);
+    if (!fams.has(f.id)) fams.set(f.id, { ...f, n: 0 });
+    fams.get(f.id).n++;
+  }
+  const order = [...fams.values()].sort((a, b) => (a.id === 'other') - (b.id === 'other') || b.n - a.n);
+  const family = fams.has(familyFilter) ? familyFilter : 'all';
+  setHtml(document.getElementById('modelFams'), order.length < 2 ? '' :
+    [{ id: 'all', name: 'All', n: models.length }, ...order].map(f => `<button type="button" data-fam="${f.id}" aria-pressed="${f.id === family}">${f.id === 'all' ? '' : brandIcon(f.id, 15)}${f.name}<span>${f.n}</span></button>`).join(''));
 
   if (models.length === 0) {
     renderedModelsSig = '';
@@ -2170,7 +2247,8 @@ function renderModels() {
   renderedModelsSig = `${p.id}|${models.length}|${models[0] || ''}|${models[models.length - 1] || ''}`;
 
   let hasSel = false;
-  grid.innerHTML = models.filter(m => {
+  const chips = models.filter(m => {
+    if (family !== 'all' && modelFamily(m).id !== family) return false;
     if (q && !m.toLowerCase().includes(q)) return false;
     const mr = resMap[m];
     if (modelFilter === 'ok' && (!mr || mr.state !== 'ok')) return false;
@@ -2188,13 +2266,18 @@ function renderModels() {
       else if (mr.state === 'testing') { stCls = 'st-test'; tag = '...'; }
       else { stCls = 'st-err'; tag = mr.tag || 'FAIL'; }
     }
-    return `
-      <div class="mchip ${stCls} ${isSel ? 'selected' : ''}" data-model="${esc(m)}">
-        <span class="mdot"></span>
+    return { m, html: `
+      <div class="mchip ${stCls} ${isSel ? 'selected' : ''}" role="option" aria-selected="${isSel}" tabindex="0" title="${esc(m)}" data-model="${esc(m)}">
+        <span class="mico">${brandIcon(modelFamily(m).id, 17)}<i class="mdot"></i></span>
         <span>${esc(m)}</span>
         ${tag ? `<span class="mtag">${esc(tag)}</span>` : ''}
-      </div>`;
-  }).join('');
+      </div>` };
+  });
+  const byFam = new Map(order.map(f => [f.id, []]));
+  for (const c of chips) byFam.get(modelFamily(c.m).id).push(c.html);
+  grid.innerHTML = order.filter(f => byFam.get(f.id).length).map(f =>
+    (order.length > 1 && family === 'all' ? `<h4 class="mgroup">${f.name}</h4>` : '') + byFam.get(f.id).join('')
+  ).join('') || '<div class="mnone">No models match.</div>';
   document.getElementById('btnTestModel').disabled = !hasSel || !p.key_count;
 }
 
@@ -2218,23 +2301,23 @@ function renderTraffic() {
   document.getElementById('kpiSyncBadge').textContent = `Codex: ${S.codex_active_provider || S.default_provider || 'none'}`;
 
   const usage = S.model_usage || [];
-  document.getElementById('usageBody').innerHTML = usage.length === 0
+  setHtml(document.getElementById('usageBody'), usage.length === 0
     ? `<tr><td colspan="8" style="color:var(--text-3);text-align:center;padding:18px">No model usage recorded yet.</td></tr>`
     : usage.map(u => `
       <tr>
         <td>${esc(u.provider)}</td>
-        <td>${esc(u.model)}</td>
+        <td>${modelLabel(u.model)}</td>
         <td>${u.selected}</td>
         <td>${u.actual_calls}</td>
         <td style="color:${u.failed > 0 ? '#F87171' : 'var(--text-3)'}">${u.failed}</td>
         <td style="color:var(--text-2)">${(u.input_tokens || u.output_tokens) ? `${fmtTok(u.input_tokens)} / ${fmtTok(u.output_tokens)}` : '-'}</td>
         <td style="color:var(--text-2)">${u.avg_ttft_ms ? `${u.avg_ttft_ms}ms` : '-'}</td>
         <td style="color:var(--text-2)">${esc(u.last_call || '-')}</td>
-      </tr>`).join('');
+      </tr>`).join(''));
 
   const items = (S.activity || []).slice(0, activityLimit);
-  document.getElementById('actBody').innerHTML = items.length === 0
-    ? `<tr><td colspan="9" style="color:var(--text-3);text-align:center;padding:24px">No proxied requests yet. Route Codex or CLI through http://127.0.0.1:8791</td></tr>`
+  setHtml(document.getElementById('actBody'), items.length === 0
+    ? `<tr><td colspan="10" style="color:var(--text-3);text-align:center;padding:24px">No requests yet. Wire a tool in Wiring & Engine to start.</td></tr>`
     : items.map(a => {
       const pending = !a.status;
       const stColor = pending ? '#FACC15' : (a.status === 200 ? '#4ADE80' : '#F87171');
@@ -2245,16 +2328,17 @@ function renderTraffic() {
       return `
       <tr>
         <td style="color:var(--text-2)">${esc(a.time)}</td>
+        <td>${esc(appName(a.client || 'cli'))}</td>
         <td>${esc(a.provider)}${badges}</td>
         <td>${esc(a.selected_model)}</td>
-        <td>${a.swapped ? `<span class="swap-pill">${esc(a.actual_model)}</span>` : esc(a.actual_model || (pending ? '...' : '-'))}</td>
+        <td>${a.swapped ? `<span class="swap-pill">${esc(a.actual_model)}</span>` : (a.actual_model ? modelLabel(a.actual_model) : (pending ? '...' : '-'))}</td>
         <td>${a.calls}</td>
         <td style="color:var(--text-2)">${a.ttft_ms ? `${a.ttft_ms}ms` : (pending ? '...' : '-')}</td>
         <td style="color:var(--text-2)">${tokStr}</td>
         <td style="color:${stColor};font-weight:600">${stText}</td>
         <td style="color:var(--text-2)">${pending ? '...' : Number(a.duration||0).toFixed(2) + 's'}</td>
       </tr>`;
-    }).join('');
+    }).join(''));
 }
 
 const UA = {
@@ -2484,7 +2568,7 @@ function renderTokens() {
 
   document.getElementById('navTokCount').textContent = fmtTokSmart(s.total_tokens || 0);
   document.getElementById('uaKpiCost').textContent = fmtUsd(s.total_cost || 0);
-  document.getElementById('uaKpiCostSub').textContent = s.avg_ttft_ms ? `Avg latency ${s.avg_ttft_ms >= 1000 ? (s.avg_ttft_ms / 1000).toFixed(1) + 's' : s.avg_ttft_ms + 'ms'}` : 'Estimated API value';
+  document.getElementById('uaKpiCostSub').textContent = s.avg_ttft_ms ? `First token in ${s.avg_ttft_ms >= 1000 ? (s.avg_ttft_ms / 1000).toFixed(1) + 's' : s.avg_ttft_ms + 'ms'}` : 'At list API prices';
   document.getElementById('uaKpiReqs').textContent = fmtTokExact(s.total_requests || 0);
   document.getElementById('uaKpiReqsSub').textContent = `${s.success_rate ?? 100}% success · ${s.failed_requests || 0} failed`;
   document.getElementById('uaKpiTok').textContent = fmtTokSmart(s.total_tokens || 0);
@@ -2518,24 +2602,19 @@ function renderUaViz() {
   const buckets = d.buckets || [];
   const metric = UA.metric;
   const mode = d.chart_mode || 'hourly';
-  const mTitle = { cost: 'Est. Cost', requests: 'Requests', tokens: 'Tokens', cache: 'Cache Hit Rate' }[metric] || 'Tokens';
-  const modeLbl = mode === 'heatmap' ? '53-week heatmap' : (mode === 'hourly' ? 'hourly' : 'daily');
-  document.getElementById('uaStageTitle').textContent = `${mTitle} · ${modeLbl}`;
+  const mTitle = { cost: 'Estimated cost', requests: 'Requests', tokens: 'Tokens', cache: 'Cache hit rate' }[metric] || 'Tokens';
+  document.getElementById('useGrid').classList.toggle('year', mode === 'heatmap');
+  document.getElementById('uaStageTitle').textContent = `${mTitle} ${mode === 'heatmap' ? 'over the last year' : mode === 'hourly' ? 'per hour' : 'per day'}`;
+  renderUaArt(d);
   document.getElementById('uaStageMeta').textContent = mode === 'heatmap'
-    ? `${d.start_date} – ${d.end_date} · ${fmtTokSmart(d.summary?.total_tokens || 0)} tokens · Click any day to inspect`
+    ? `${d.start_date} – ${d.end_date} · ${fmtTokSmart(d.summary?.total_tokens || 0)} tokens · Select a day to open it`
     : `${d.start_date}${d.end_date && d.end_date !== d.start_date ? ' – ' + d.end_date : ''} · ${d.sync?.files_scanned || 0} log files synced`;
 
   const el = document.getElementById('uaVizContainer');
   if (mode === 'heatmap') {
     const vals = buckets.map(b => metricValueOf(b, metric));
     const maxV = Math.max(0.0001, ...vals);
-    const palettes = {
-      tokens:   ['rgba(255,255,255,0.045)', 'rgba(56,189,248,0.22)', 'rgba(56,189,248,0.46)', 'rgba(56,189,248,0.74)', '#38BDF8'],
-      cost:     ['rgba(255,255,255,0.045)', 'rgba(251,191,36,0.22)', 'rgba(251,191,36,0.46)', 'rgba(251,191,36,0.74)', '#FBBF24'],
-      requests: ['rgba(255,255,255,0.045)', 'rgba(167,139,250,0.24)', 'rgba(167,139,250,0.48)', 'rgba(167,139,250,0.76)', '#A78BFA'],
-      cache:    ['rgba(255,255,255,0.045)', 'rgba(52,211,153,0.22)', 'rgba(52,211,153,0.46)', 'rgba(52,211,153,0.74)', '#34D399'],
-    };
-    const pal = palettes[metric] || palettes.tokens;
+    const pal = ['#222', '#4a4a4a', '#7d7d7d', '#b8b8b8', '#fafafa'];
     const months = ['<span></span>'];
     for (let w = 0; w < 53; w++) {
       const idx = w * 7;
@@ -2567,30 +2646,37 @@ function renderUaViz() {
     return;
   }
 
-  // Hourly or Daily Bar Chart
-  const vals = buckets.map(b => metricValueOf(b, metric));
-  const maxV = metric === 'cache' ? 100 : Math.max(0.0001, ...vals);
-  const stepLabel = buckets.length > 18 ? 2 : 1;
-  const barsHtml = buckets.map((b, i) => {
-    const v = metricValueOf(b, metric);
-    const pct = v > 0 ? Math.max(3, Math.round((v / maxV) * 100)) : 0;
-    const showLbl = (i % stepLabel === 0) || i === buckets.length - 1;
-    const tip = `${b.key} · ${fmtTokExact(b.tokens)} tokens (Fresh ${fmtTokExact(b.fresh_input)} · Cached ${fmtTokExact(b.cached_input)} · Out ${fmtTokExact(b.output_tokens)}) · ${b.requests} reqs · ${fmtUsd(b.cost)} · ${Number(b.cache_hit_rate||0).toFixed(1)}% cache`;
-    const clickAttr = mode === 'daily' ? `onclick="drillUaDay('${esc(b.key)}')"` : '';
-    return `<div class="ua-bcol" title="${esc(tip)}" ${clickAttr}>
-      <div class="ua-chart-bar m-${metric}" style="height:${pct}%"></div>
-      ${showLbl ? `<span class="ua-blbl">${esc(b.label)}</span>` : ''}
-    </div>`;
-  }).join('');
+  const fmt = metric === 'cost' ? fmtUsd : metric === 'cache' ? (v => `${Math.round(v * 10) / 10}%`) : metric === 'requests' ? fmtTokExact : fmtTokSmart;
+  Ribbon.update(buckets.map(b => ({
+    key: b.key, label: b.label, value: metricValueOf(b, metric),
+    note: metric === 'tokens' ? `${fmtTokSmart(b.output_tokens)} out, ${Math.round(b.cache_hit_rate || 0)}% cached` : `${fmtTokSmart(b.tokens)} tokens, ${fmtTokExact(b.requests)} requests`,
+  })), fmt, mode === 'daily' ? drillUaDay : null, `${metric}|${d.start_date}|${d.end_date}`);
+}
 
-  el.innerHTML = `<div class="ua-bar-layout">
-    <div class="ua-yaxis">
-      <span>${fmtMetricAxis(maxV, metric)}</span>
-      <span>${fmtMetricAxis(maxV / 2, metric)}</span>
-      <span>0</span>
-    </div>
-    <div class="ua-bars">${barsHtml}</div>
-  </div>`;
+// Small pictures inside the usage tiles
+function renderUaArt(d) {
+  const s = d.summary || {}, el = id => document.getElementById(id);
+  const buckets = (d.buckets || []).slice(-53);
+  const bars = key => {
+    const v = buckets.map(b => Number(b[key]) || 0), max = Math.max(...v, 0);
+    return `<span class="art-bars">${v.map(x => `<i style="height:${max ? Math.max(4, x / max * 100) : 4}%" ${x && x === max ? 'class="hi"' : ''}></i>`).join('')}</span>`;
+  };
+  const split = parts => {
+    const sum = parts.reduce((a, p) => a + p[1], 0) || 1;
+    return `<span class="art-split">${parts.filter(p => p[1]).map(p => `<i style="flex:${p[1] / sum};background:${p[2]}"></i>`).join('') || '<i style="flex:1;background:#2a2a2a"></i>'}</span>
+      <span class="art-key">${parts.map(p => `<span><i style="background:${p[2]}"></i>${p[0]}</span>`).join('')}</span>`;
+  };
+  setHtml(el('artCost'), bars('cost'));
+  setHtml(el('artReqs'), split([['OK', (s.total_requests || 0) - (s.failed_requests || 0), '#fafafa'], ['Failed', s.failed_requests || 0, '#f87171']]));
+  setHtml(el('artTok'), split([['Fresh', s.fresh_input || 0, '#fafafa'], ['Cached', s.cached_input || 0, '#8a8a8a'], ['Output', s.output_tokens || 0, '#4f4f4f']]));
+  setHtml(el('artCache'), bars('cache_hit_rate'));
+  const rank = (rows, name) => {
+    const max = rows[0]?.tokens || 1;
+    return rows.slice(0, 5).map(r => `<div class="rank-row"><span title="${esc(r[name])}">${name === 'model' ? modelLabel(r[name], 15) : esc(r[name])}</span><span>${fmtTokSmart(r.tokens)} · ${fmtUsd(r.cost)}</span><div class="bar"><i style="transform:scaleX(${r.tokens / max})"></i></div></div>`).join('')
+      || '<div class="card-sub">Nothing in this period.</div>';
+  };
+  setHtml(el('rankModels'), rank(d.models || [], 'model'));
+  setHtml(el('rankProviders'), rank(d.providers || [], 'provider'));
 }
 
 function renderUaTable() {
@@ -2677,7 +2763,7 @@ function renderSettings() {
   if (repoEl && document.activeElement !== repoEl) repoEl.value = st.update_repo || '';
   if (S.version) {
     const vp = document.getElementById('lblVersionPill');
-    if (vp && !window._updInfo?.isNewer) vp.textContent = 'v' + S.version;
+    if (vp && !window._updInfo?.isNewer) { vp.textContent = 'v' + S.version; vp.parentElement.title = 'Version v' + S.version; }
     const cv = document.getElementById('updCurVer');
     if (cv) cv.textContent = 'v' + S.version;
   }
@@ -2746,6 +2832,7 @@ async function saveQuickKey() {
   const d = await r.json();
   if (!d.ok) { toast(d.message || 'Save failed'); return; }
   inp.value = '';
+  inp.redraw();
   toast(`Saved key for ${p.name} — scanning catalog...`);
   fetchState();
 }
@@ -2829,34 +2916,6 @@ async function checkBalanceSelected() {
   } catch { showToolResult('<span>Balance check failed.</span>', 'var(--red)'); }
 }
 
-async function speedtestSelected(promote = false) {
-  if (!selectedPid) return;
-  showToolResult('<span>Benchmarking primary & mirror endpoints...</span>', 'var(--blue)');
-  try {
-    const r = await fetch('/_api/speedtest/' + encodeURIComponent(selectedPid), {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ promote })
-    });
-    const d = await r.json();
-    const res = d.results || [];
-    const summary = res.map(x => {
-      const host = x.url.replace(/^https?:\/\//, '').split('/')[0];
-      const tag = x.ok ? `${x.latency_ms}ms` : (x.status ? `HTTP ${x.status}` : 'ERR');
-      return `<span class="tag ${x.ok ? 't-online' : 't-err'}">${esc(host)}${x.is_primary ? ' ★' : ''}: ${tag}</span>`;
-    }).join(' ');
-    const best = res.find(x => x.ok);
-    const canPromote = best && !best.is_primary && !promote;
-    showToolResult(
-      `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>Speedtest:</span> ${summary || 'No URLs'}</div>`
-      + `<div style="display:flex;gap:6px">`
-      + (canPromote ? `<button class="btn btn-primary btn-sm" onclick="speedtestSelected(true)">Promote Fastest</button>` : '')
-      + `<button class="btn btn-ghost btn-sm" onclick="hideToolResult()">Dismiss</button></div>`,
-      best ? 'var(--green)' : 'var(--red)'
-    );
-    if (d.promoted) { toast('Promoted fastest mirror to primary URL'); fetchState(); }
-  } catch { showToolResult('<span>Speedtest failed.</span>', 'var(--red)'); }
-}
-
 async function verifyIdentitySelected() {
   if (!selectedPid) return;
   const p = S.providers.find(x => x.id === selectedPid);
@@ -2923,8 +2982,8 @@ async function saveSettings() {
   const payload = {
     cooldown_seconds: Number(document.getElementById('setCooldown').value) || 60,
     max_retries: Number(document.getElementById('setRetries').value) || 10,
-    turn_limit_max: Number(document.getElementById('setTurnMax').value) || 80,
-    turn_limit_keep_recent: Number(document.getElementById('setTurnKeep').value) || 30,
+    turn_limit_max: Number(document.getElementById('setTurnMax').value) || 0,
+    turn_limit_keep_recent: Number(document.getElementById('setTurnKeep').value) || 0,
     circuit_failure_threshold: Number(document.getElementById('setBreakerThreshold').value) || 3,
     circuit_cooldown_seconds: Number(document.getElementById('setBreakerCooldown').value) || 90,
   };
@@ -3094,7 +3153,7 @@ const GUIDE_STEPS = [
     title: 'Traffic Telemetry, Privacy & Safe Sharing',
     sub: 'Full visibility into every request, with zero hardcoded keys so you can share the app safely.',
     items: [
-      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Traffic tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges — saved locally with zero hot-path overhead.' },
+      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Routing tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges — saved locally with zero hot-path overhead.' },
       { badge: 'PR', h: 'Outbound Secret Redaction & Env Scanner', p: 'Enable Secret Redaction in Wiring & Engine to mask accidental sk-/ghp_/AWS tokens, and scan for conflicting Windows environment variables.' },
       { badge: 'EX', h: 'Safe Config Export', p: 'Export your provider list with API keys automatically stripped so friends can import your setup safely. Reopen this guide anytime via the ? button.' },
     ]
@@ -3170,7 +3229,8 @@ function openDrawer() {
   const _ph = document.getElementById('presetHint'); if (_ph) _ph.classList.remove('show');
 
   document.getElementById('drawerTitle').textContent = 'Add Provider';
-  ['fId','fName','fSub','fUrl','fEnv','fKeys','fDefModel','fFallback','fMirrors','fHeaders'].forEach(id => document.getElementById(id).value = '');
+  KeyList.load([]);
+  ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('fProtocol').value = 'auto';
   drawerAccent = '#E86A33'; renderSwatches();
   document.body.classList.add('modal-open');
@@ -3186,7 +3246,7 @@ async function editSelected() {
   document.getElementById('fSub').value = p.sub || '';
   document.getElementById('fUrl').value = p.base_url || '';
   document.getElementById('fEnv').value = p.env_key || '';
-  document.getElementById('fKeys').value = (p.keys || []).join('\n');
+  KeyList.load(p.keys || []);
   document.getElementById('fDefModel').value = p.default_model || '';
   document.getElementById('fFallback').value = p.fallback_model || '';
   document.getElementById('fProtocol').value = p.protocol || 'auto';
@@ -3245,6 +3305,7 @@ function scheduleProbeFlush(pid) {
   if (probeRaf) return;
   probeRaf = requestAnimationFrame(() => {
     probeRaf = 0;
+    if (document.body.dataset.tab !== 'providers') { dirtyPids.clear(); Relay.paint(); return; }
     const batch = Array.from(dirtyPids);
     dirtyPids.clear();
     let touchSelected = false;
@@ -3262,7 +3323,7 @@ function scheduleTrafficFlush() {
   trafficRaf = requestAnimationFrame(() => {
     trafficRaf = 0;
     document.getElementById('navReqCount').textContent = S.total_requests || 0;
-    renderTraffic();
+    if (document.body.dataset.tab === 'traffic') { renderTraffic(); Relay.layout(); }
     if (document.body.dataset.tab === 'tokens') fetchUsageAnalytics(false);
   });
 }
@@ -3278,7 +3339,17 @@ function connectSSE() {
           p.probe = msg.data.probe;
           scheduleProbeFlush(msg.data.pid);
         }
+      } else if (msg.kind === 'notice' && msg.data) {
+        Exa.onNotice(msg.data);
+      } else if (msg.kind === 'open' && msg.data) {
+        Exa.goTo(msg.data.pid);
+      } else if (msg.kind === 'checking') {
+        Exa.data.checking = !!msg.data;
+        Exa.paint();
+      } else if (msg.kind === 'flow' && msg.data) {
+        Relay.onFlow(msg.data);
       } else if (msg.kind === 'activity' && msg.data) {
+        if (msg.data.status) { Relay.flows.delete(msg.data.id); Context.soon(); Load.refresh(); }
         const idx = S.activity.findIndex(a => a.id === msg.data.id);
         if (idx >= 0) S.activity[idx] = msg.data;
         else {
@@ -3328,12 +3399,8 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === 'Escape') {
     closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops();
   } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'wiring' };
-    if (tabMap[e.key] && typeof switchTab === 'function') {
-      switchTab(tabMap[e.key]);
-    } else if (tabMap[e.key]) {
-      document.querySelector(`.nav-tab[data-tab="${tabMap[e.key]}"], button[onclick*="${tabMap[e.key]}"]`)?.click();
-    }
+    const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'wiring', '5': 'changelog' };
+    if (tabMap[e.key]) switchView(tabMap[e.key]);
   }
 });
 let _resizeRaf = 0;
@@ -3355,9 +3422,12 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+startComponents();
 fetchState();
-fetchUsageAnalytics(true);
 connectSSE();
+// Reading session logs is the slow part, so it waits until the window is up.
+const later = window.requestIdleCallback ? (f) => requestIdleCallback(f, { timeout: 1500 }) : (f) => setTimeout(f, 600);
+later(() => { Exa.load(); Context.refresh(); if (!UA.data) fetchUsageAnalytics(true); });
 
 window._updInfo = null;
 
@@ -3408,7 +3478,7 @@ async function checkForUpdates(showToast = false) {
 
     if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : '—';
     if (verEl) {
-      verEl.textContent = d.checksum_url ? 'SHA-256 Ready' : (d.asset_url ? 'PE Header' : 'Manual');
+      verEl.textContent = d.checksum_url ? 'SHA-256 Ready' : 'Manual';
       verEl.style.color = d.checksum_url ? 'var(--green)' : 'var(--text-2)';
     }
     if (msgEl) msgEl.textContent = d.message || 'Checked.';
@@ -3425,11 +3495,12 @@ async function checkForUpdates(showToast = false) {
       linkEl.style.display = 'none';
     }
     if (applyBtn) {
-      applyBtn.style.display = (isNewer && d.asset_url) ? 'inline-flex' : 'none';
+      applyBtn.style.display = (isNewer && d.asset_url && d.checksum_url) ? 'inline-flex' : 'none';
     }
     if (pill && pillTxt) {
       pill.classList.toggle('has-update', isNewer);
-      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.3.1'));
+      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.4.0'));
+      pill.title = isNewer ? `Update to v${d.latest_version}` : `Version ${pillTxt.textContent}`;
     }
     if (showToast && d.message) toast(d.message);
   } catch (e) {

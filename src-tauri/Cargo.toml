@@ -1,0 +1,26 @@
+[package]
+name = "exo-switch-ui"
+version = "1.4.0"
+edition = "2021"
+description = "Tauri desktop window for Exo Switch"
+license = "MIT"
+
+# Standalone on purpose: the backend crate in the repo root keeps its own
+# Cargo.lock and never picks up Tauri's dependencies.
+[workspace]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+# custom-protocol embeds shell/ in the binary, so plain `cargo build` is enough
+# (no Node, npm or Tauri CLI needed).
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-single-instance = "2"
+open = "5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

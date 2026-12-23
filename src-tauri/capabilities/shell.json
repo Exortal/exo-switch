@@ -1,0 +1,13 @@
+{
+  "identifier": "shell",
+  "description": "The page bundled with the window: start the backend and use the window buttons.",
+  "windows": ["main"],
+  "permissions": [
+    "allow-start-backend",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
+  ]
+}

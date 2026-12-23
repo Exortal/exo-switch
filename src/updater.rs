@@ -1,14 +1,16 @@
 //! Safe GitHub Releases auto-updater for Exo Switch.
 //! - Checks GitHub Releases API with graceful offline & rate-limit fallbacks
 //! - Restricts downloads strictly to GitHub release asset hosts
-//! - Verifies PE magic bytes and SHA-256 against `SHA256SUMS.txt` (pure Rust, zero extra crates)
-//! - Stages & atomically replaces the running Windows executable on restart
+//! - Verifies PE magic bytes and SHA-256 against `SHA256SUMS.txt` (pure Rust, zero extra crates);
+//!   a download that cannot be verified is never installed
+//! - Runs the release's installer silently, which replaces the proxy and the window together.
+//!   A release without an installer still replaces `exo-switch.exe` on its own.
 
 use crate::config::trace_line;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -53,7 +55,7 @@ pub struct ApplyUpdateResult {
     pub restarting: bool,
 }
 
-fn parse_semver(raw: &str) -> (u64, u64, u64) {
+pub fn parse_semver(raw: &str) -> (u64, u64, u64) {
     let clean = raw
         .trim()
         .trim_start_matches(['v', 'V'])
@@ -116,6 +118,22 @@ fn base_result(repo: &str, state: &str, message: String, ok: bool) -> UpdateChec
         asset_url: String::new(),
         asset_size: 0,
         checksum_url: String::new(),
+    }
+}
+
+/// `ExoSwitch-Setup-v1.4.0.exe`: replaces the proxy and the window together.
+fn is_installer(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.starts_with("exoswitch-setup") && low.ends_with(".exe")
+}
+
+/// Which release file to update from; 0 is not usable. Other .exe files are
+/// ignored on purpose: whatever is chosen here gets run.
+fn asset_rank(name: &str) -> u8 {
+    match name {
+        n if is_installer(n) => 2,
+        "exo-switch.exe" | "exoproxy.exe" => 1,
+        _ => 0,
     }
 }
 
@@ -248,10 +266,7 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
 
             if low.contains("sha256") && (low.ends_with(".txt") || low.ends_with(".sha256")) {
                 checksum_url = dl.to_string();
-            } else if low == "exo-switch.exe"
-                || low == "exoproxy.exe"
-                || (low.ends_with(".exe") && asset_url.is_empty())
-            {
+            } else if asset_rank(&low) > asset_rank(&asset_name.to_lowercase()) {
                 asset_name = name.to_string();
                 asset_url = dl.to_string();
                 asset_size = sz;
@@ -261,7 +276,13 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
 
     let cur_sem = parse_semver(APP_VERSION);
     let lat_sem = parse_semver(&latest_ver);
-    let is_newer = lat_sem > cur_sem;
+    // Versions before 1.4 replace only exo-switch.exe, which leaves the window
+    // out; offer the same version's installer to complete the installation.
+    let window_missing = cfg!(windows)
+        && lat_sem == cur_sem
+        && is_installer(&asset_name)
+        && crate::overlay::window_exe().is_none();
+    let is_newer = lat_sem > cur_sem || window_missing;
 
     UpdateCheckResult {
         ok: true,
@@ -270,7 +291,9 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         } else {
             "up_to_date".to_string()
         },
-        message: if is_newer {
+        message: if window_missing {
+            format!("The Exo Switch window is not installed yet. Install v{} to add it.", latest_ver)
+        } else if is_newer {
             format!("Exo Switch v{} is available (you have v{}).", latest_ver, APP_VERSION)
         } else {
             format!("You are running the latest release (v{}).", APP_VERSION)
@@ -337,62 +360,62 @@ pub async fn download_and_stage_update(
     }
 
     let actual_sha = sha256_hex(&bytes);
-    let mut checksum_verified = false;
-
-    if !req.checksum_url.trim().is_empty() {
-        let cs_resp = client
-            .get(req.checksum_url.trim())
-            .timeout(Duration::from_secs(15))
-            .header("User-Agent", format!("ExoSwitch/{}", APP_VERSION))
-            .send()
-            .await
-            .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?;
-
-        if cs_resp.status().is_success() {
-            let cs_text = cs_resp
-                .text()
-                .await
-                .map_err(|e| format!("Failed to read SHA256SUMS.txt: {}", e))?;
-            if let Some(expected) = find_expected_sha256(&cs_text, &req.asset_name) {
-                if !expected.eq_ignore_ascii_case(&actual_sha) {
-                    return Err(format!(
-                        "SHA-256 mismatch for {}: expected {}, got {}. Update aborted.",
-                        req.asset_name, expected, actual_sha
-                    ));
-                }
-                checksum_verified = true;
-            }
-        }
+    if req.checksum_url.trim().is_empty() {
+        return Err("This release has no SHA256SUMS.txt, so the download cannot be verified. Update aborted.".to_string());
+    }
+    let sums = client
+        .get(req.checksum_url.trim())
+        .timeout(Duration::from_secs(15))
+        .header("User-Agent", format!("ExoSwitch/{}", APP_VERSION))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read SHA256SUMS.txt: {}", e))?;
+    let Some(expected) = find_expected_sha256(&sums, &req.asset_name) else {
+        return Err(format!("SHA256SUMS.txt does not list {}. Update aborted.", req.asset_name));
+    };
+    if !expected.eq_ignore_ascii_case(&actual_sha) {
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {}. Update aborted.",
+            req.asset_name, expected, actual_sha
+        ));
     }
 
     let target_exe = std::env::current_exe()
         .map_err(|e| format!("Could not resolve current executable path: {}", e))?;
-    let staged_path = PathBuf::from(format!("{}.new", target_exe.display()));
+    // The open window watches for this file and shows "updating" while it exists.
+    let marker = PathBuf::from(format!("{}.new", target_exe.display()));
+    let installer = is_installer(&req.asset_name);
+    let staged_path = if installer {
+        fs::write(&marker, b"")
+            .map_err(|e| format!("Failed to write to the install folder: {}", e))?;
+        std::env::temp_dir().join(format!("ExoSwitch-Setup-{}.exe", std::process::id()))
+    } else {
+        marker
+    };
     fs::write(&staged_path, &bytes)
         .map_err(|e| format!("Failed to stage update binary to {}: {}", staged_path.display(), e))?;
 
     trace_line(&format!(
-        "UPDATE_STAGED   | ver={} | sha256={} | verified={}",
-        req.latest_version, actual_sha, checksum_verified
+        "UPDATE_STAGED   | ver={} | sha256={} | installer={}",
+        req.latest_version, actual_sha, installer
     ));
 
     #[cfg(windows)]
     {
-        spawn_windows_self_replace(&target_exe, &staged_path)?;
+        run_after_exit(&swap_script(&target_exe, &staged_path, installer, std::process::id()))?;
         return Ok(ApplyUpdateResult {
             ok: true,
             status: "applying".to_string(),
             message: format!(
-                "Verified update v{} staged ({}). Restarting Exo Switch...",
-                req.latest_version,
-                if checksum_verified {
-                    "SHA-256 verified"
-                } else {
-                    "PE verified"
-                }
+                "Verified update v{} (SHA-256). Restarting Exo Switch...",
+                req.latest_version
             ),
             version: req.latest_version.clone(),
-            checksum_verified,
+            checksum_verified: true,
             sha256: actual_sha,
             staged_path: staged_path.to_string_lossy().to_string(),
             restarting: true,
@@ -410,7 +433,7 @@ pub async fn download_and_stage_update(
                 staged_path.display()
             ),
             version: req.latest_version.clone(),
-            checksum_verified,
+            checksum_verified: true,
             sha256: actual_sha,
             staged_path: staged_path.to_string_lossy().to_string(),
             restarting: false,
@@ -443,18 +466,25 @@ fn find_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String> {
     None
 }
 
-#[cfg(windows)]
-fn spawn_windows_self_replace(target_exe: &PathBuf, staged_exe: &PathBuf) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let pid = std::process::id();
-    let script_path = std::env::temp_dir().join(format!("exo-switch-update-{}.cmd", pid));
-    let target_s = target_exe.to_string_lossy().replace('"', "");
-    let staged_s = staged_exe.to_string_lossy().replace('"', "");
-
-    let script = format!(
+/// Waits for this process to end, then installs. If the installer fails, the
+/// version that is still in place is started again, so the proxy never stays down.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn swap_script(target: &Path, staged: &Path, installer: bool, pid: u32) -> String {
+    // A percent sign in a path would be read as a variable.
+    let clean = |p: &Path| p.to_string_lossy().replace('"', "").replace('%', "%%");
+    let install = if installer {
+        // Closing and restarting Exo Switch is done by installer/ExoSwitch.iss.
+        "for %%D in (\"%TARGET%\") do set \"DIR=%%~dpD\"\r\n\
+         start \"\" /wait \"%STAGED%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR:~0,-1%\"\r\n\
+         if errorlevel 1 start \"\" \"%TARGET%\"\r\n\
+         del /F /Q \"%TARGET%.new\" \"%STAGED%\" >NUL 2>&1\r\n"
+    } else {
+        "move /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1\r\n\
+         if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n"
+    };
+    format!(
         "@echo off\r\n\
+         chcp 65001 >NUL\r\n\
          setlocal\r\n\
          set \"TARGET={target}\"\r\n\
          set \"STAGED={staged}\"\r\n\
@@ -464,23 +494,26 @@ fn spawn_windows_self_replace(target_exe: &PathBuf, staged_exe: &PathBuf) -> Res
            ping -n 1 -w 250 127.0.0.1 >NUL\r\n\
          )\r\n\
          :swap\r\n\
-         move /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1\r\n\
-         if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n\
+         {install}\
          del /F /Q \"%~f0\" >NUL 2>&1\r\n",
-        target = target_s,
-        staged = staged_s,
-        pid = pid,
-    );
+        target = clean(target),
+        staged = clean(staged),
+    )
+}
 
-    fs::write(&script_path, script.as_bytes())
+#[cfg(windows)]
+fn run_after_exit(script: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let path = std::env::temp_dir().join(format!("exo-switch-update-{}.cmd", std::process::id()));
+    fs::write(&path, script)
         .map_err(|e| format!("Failed to write updater helper script: {}", e))?;
-
     std::process::Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
+        .args(["/C", &path.to_string_lossy()])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed to launch updater swap script: {}", e))?;
-
     Ok(())
 }
 
@@ -573,4 +606,27 @@ pub fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(&mut out, "{:08x}", word);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_prefers_the_installer_and_ignores_other_programs() {
+        let pick = |names: &[&str]| names.iter().copied().filter(|n| asset_rank(n) > 0).max_by_key(|n| asset_rank(n)).map(str::to_string);
+        assert_eq!(pick(&["exo-switch.exe", "exoswitch-setup-v1.5.0.exe", "a.zip"]).as_deref(), Some("exoswitch-setup-v1.5.0.exe"));
+        assert_eq!(pick(&["exo-switch-ui.exe", "exo-switch.exe"]).as_deref(), Some("exo-switch.exe"));
+        assert_eq!(pick(&["other.exe", "exo-switch-ui.exe"]), None);
+        assert!(is_installer("ExoSwitch-Setup-v1.4.0.exe"));
+    }
+
+    #[test]
+    fn installer_script_installs_in_place_and_recovers() {
+        let s = swap_script(Path::new(r"C:\Users\a 50% b\ExoSwitch\exo-switch.exe"), Path::new(r"C:\T\s.exe"), true, 42);
+        assert!(s.contains("set \"TARGET=C:\\Users\\a 50%% b\\ExoSwitch\\exo-switch.exe\"\r\n"));
+        assert!(s.contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR:~0,-1%\"\r\n"));
+        assert!(s.contains("if errorlevel 1 start \"\" \"%TARGET%\"\r\n"));
+        assert!(!s.contains("move /Y") && s.lines().all(|l| !l.starts_with(' ')));
+    }
 }

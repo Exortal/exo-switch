@@ -7,22 +7,25 @@ set "INSTALLED_EXE=%INSTALL_DIR%\exo-switch.exe"
 set "INSTALLED_ICO=%INSTALL_DIR%\icon.ico"
 
 echo Stopping any running Exo Switch or old proxy on port 8791...
+taskkill /F /IM exo-switch-ui.exe >nul 2>&1
 taskkill /F /IM exo-switch.exe >nul 2>&1
 powershell.exe -NoProfile -Command "Get-NetTCPConnection -LocalPort 8791 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
-echo Building Exo Switch (Rust Release - LTO Optimized)...
-cargo build --release
-if %ERRORLEVEL% NEQ 0 (
-    echo.
-    echo Build failed. Make sure Rust is installed: https://rustup.rs
-    pause
-    exit /b 1
-)
+echo Building Exo Switch backend (Rust Release - LTO Optimized)...
+cargo build --release --locked
+if errorlevel 1 goto build_failed
+
+echo Building Exo Switch window (Tauri)...
+cargo build --release --locked --manifest-path src-tauri\Cargo.toml --target-dir src-tauri\target
+if errorlevel 1 goto build_failed
 
 echo.
 echo Updating installed Exo Switch in place (%INSTALL_DIR%)...
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
 copy /Y "%~dp0target\release\exo-switch.exe" "%INSTALLED_EXE%" >nul
+if errorlevel 1 goto install_failed
+copy /Y "%~dp0src-tauri\target\release\exo-switch-ui.exe" "%INSTALL_DIR%\exo-switch-ui.exe" >nul
+if errorlevel 1 goto install_failed
 if exist "%~dp0assets\icon.ico" copy /Y "%~dp0assets\icon.ico" "%INSTALLED_ICO%" >nul
 
 rem If an existing Desktop/Start Menu shortcut or taskbar pin pointed to an older exo-switch.exe, update it in place too
@@ -51,3 +54,16 @@ call "%~dp0install-shortcuts.bat" --quiet
 echo Launching updated Exo Switch...
 start "" "%INSTALLED_EXE%"
 endlocal
+exit /b 0
+
+:build_failed
+echo.
+echo Build failed. Make sure Rust is installed: https://rustup.rs
+pause
+exit /b 1
+
+:install_failed
+echo.
+echo Could not copy the new files to %INSTALL_DIR%. Close Exo Switch and run this again.
+pause
+exit /b 1

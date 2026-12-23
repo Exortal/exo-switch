@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Exa</title>
+<link rel="stylesheet" href="/_ui/exa.css" />
+<style>
+  :root { --glow: #8b5cf6; --sans: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; user-select: none; cursor: default; }
+  .exa-pop { position: fixed; right: 24px; bottom: 20px; }
+</style>
+</head>
+<body>
+<div class="exa-pop" id="pop" role="status"></div>
+<script src="/_ui/exa.js"></script>
+<script>
+/* The desktop overlay: shows new notices one by one, then closes itself. */
+const pop = document.getElementById('pop');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const queue = [], known = new Set();
+let now = null, timer = 0;
+
+const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
+const quit = () => (window.__TAURI__ ? window.__TAURI__.window.getCurrentWindow().close() : window.close());
+const wait = (ms) => { clearTimeout(timer); timer = setTimeout(hide, ms); };
+const title = (n) => esc(n.title) + (n.count > 1 ? ` (${n.count} times)` : '');
+
+function show(n) {
+  now = n;
+  pop.innerHTML = `<div class="op-say"><button class="op-text"><b>${title(n)}</b><span>${esc(n.body)}</span></button>
+    <button class="op-x" aria-label="Dismiss"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l14 14M19 5 5 19"/></svg></button></div><span class="op-me">${exaArt(n.mood, 132)}</span>`;
+  pop.offsetWidth;
+  pop.classList.add('show');
+  post('/_api/notices/shown', { id: n.id });
+  wait(n.mood === 'bad' ? 12000 : 8000);
+}
+function hide() {
+  clearTimeout(timer);
+  pop.classList.remove('show');
+  setTimeout(() => { now = null; queue.length ? show(queue.shift()) : quit(); }, 350);
+}
+function add(n) {
+  if (now?.id === n.id) { now = n; pop.querySelector('b').innerHTML = title(n); return; }
+  if (known.has(n.id)) return;
+  known.add(n.id);
+  now ? queue.push(n) : show(n);
+}
+pop.addEventListener('click', (e) => {
+  if (!e.target.closest('button')) return;
+  if (!e.target.closest('.op-x')) { post('/_api/notices/open', { pid: now?.pid || '' }); queue.length = 0; }
+  hide();
+});
+pop.addEventListener('pointerenter', () => clearTimeout(timer));
+pop.addEventListener('pointerleave', () => wait(2500));
+
+const from = Number(new URLSearchParams(location.search).get('from')) || 0;
+new EventSource('/_api/events').onmessage = (e) => {
+  const m = JSON.parse(e.data);
+  if (m.kind === 'notice' && m.data.id >= from) add(m.data);
+};
+fetch('/_api/notices').then((r) => r.json()).then((d) => {
+  d.notices.filter((n) => n.id >= from).reverse().forEach(add);
+  if (!now) quit();
+}).catch(quit);
+</script>
+</body>
+</html>

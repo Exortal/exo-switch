@@ -6,18 +6,18 @@
 
 **High-availability local AI proxy, multi-tool provider switcher, and token analytics dashboard for Windows — built in native Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.2.0-E86A33?style=for-the-badge)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-1.4.0-E86A33?style=for-the-badge)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/Windows-x64-0078D6?style=for-the-badge&logo=windows11&logoColor=white)](#installation--reproducible-build)
 [![Rust](https://img.shields.io/badge/Rust-Native%20LTO-F74C00?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 
-[Why Exo Switch](#-exo-switch-vs-cc-switcher) · [Screenshots](#-interface--live-workflows) · [Quick Start](#-installation--reproducible-build) · [Auto-Updates](#-sha-256-verified-auto-updates) · [Security & Paths](#-security-privacy--exact-file-paths) · [Troubleshooting](#-troubleshooting)
+[Why Exo Switch](#-exo-switch-vs-cc-switcher) · [Screenshots](#-interface--live-workflows) · [Quick Start](#-installation--reproducible-build) · [Auto-Updates](#-sha-256-verified-auto-updates) · [Security & Paths](#-security-privacy--exact-file-paths) · [Troubleshooting](#-troubleshooting) · [Discord](https://discord.gg/mp72DbHSK)
 
 </div>
 
 ---
 
-Exo Switch sits on `127.0.0.1:8791` as a zero-overhead Rust proxy (`axum` + `reqwest` + native Windows WebView2 tray shell) and one-click configuration wirer for **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **DeepSeek Harness**. Instead of just swapping config files and hoping your upstream stays alive, it actively shields long coding sessions from `429 Too Many Requests` storms, dead backup providers, silent model downgrades (`Anti-Luna Guard`), and protocol mismatches.
+Exo Switch sits on `127.0.0.1:8791` as a zero-overhead Rust proxy (`axum` + `reqwest` + system tray, with a Tauri desktop window) and one-click configuration wirer for **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **DeepSeek Harness**. Instead of just swapping config files and hoping your upstream stays alive, it actively shields long coding sessions from `429 Too Many Requests` storms, dead backup providers, silent model downgrades (`Anti-Luna Guard`), and protocol mismatches.
 
 ## Core Capabilities
 
@@ -58,6 +58,15 @@ Exo Switch sits on `127.0.0.1:8791` as a zero-overhead Rust proxy (`axum` + `req
 
 ## Interface & Live Workflows
 
+> The screenshots below are from v1.3. Version 1.4 has a new neutral theme and these additions:
+>
+> - **Routing:** live map from provider to Exo to tool, with token counts while they stream, and a load card measured against your busiest minute.
+> - **Context meters:** how full each wired tool's context window is. Codex and Claude Code are read from their own session logs, other tools from proxied requests.
+> - **Usage:** scrub any day or hour on the chart, with cost, requests, tokens and cache as tiles.
+> - **Server locations:** a map of where your providers answer from. Each server's IP address, never a key, is looked up at geojs.io (or ipwho.is) and kept for a week in `~/ExoProxy/server_locations.json`.
+> - **Appearance:** transparency, accent color and a compact provider list, from the bottom left corner.
+> - **Changelog:** notes from this build plus GitHub Releases.
+
 ### 1. Multi-Provider Switcher & Live Health / Latency Probes
 Switch active providers and models in one click, inspect per-model live probes and response latencies, and see immediately which backup gateways are degraded or offline before traffic hits them.
 
@@ -92,7 +101,7 @@ Check GitHub Releases directly from the topbar version pill or **Wiring & Engine
 
 Both tools help Windows developers manage AI coding providers, but they solve fundamentally different problems: **CC Switcher** focuses on switching client configuration files and basic usage tracking, while **Exo Switch** combines one-click multi-tool wiring with a resilient local routing proxy.
 
-| Capability | Exo Switch (`v1.2.0`) | CC Switcher |
+| Capability | Exo Switch (`v1.4.0`) | CC Switcher |
 | :--- | :--- | :--- |
 | **Local Routing Proxy** | Built-in `127.0.0.1:8791` OpenAI-compatible Rust proxy (`axum` + `reqwest`) with live SSE dashboard | Config-file switcher (traffic goes directly to upstream unless manually proxied) |
 | **429 Rate-Limit Absorption** | Dedicated 30-retry / 180s absorption loop, full `Retry-After` / reset header parsing, shared pacer backoff, multi-key rotation | Surface upstream `429` directly to the coding client |
@@ -103,20 +112,22 @@ Both tools help Windows developers manage AI coding providers, but they solve fu
 | **Multi-Tool Wiring** | One-click wiring for Codex (`config.toml` + automatic first-time backup), Claude Code, OpenCode, Gemini CLI, DeepSeek Harness | Primarily Claude Code / Codex config management |
 | **Historical Token Analytics** | Native local log scanner across Codex, Claude, Gemini, and Exo Proxy logs (including pre-install history) | Built-in usage viewer for supported tool logs |
 | **Auto-Update Verification** | GitHub Releases checker + strict GitHub host allowlist + pure-Rust RFC 6234 `SHA256SUMS.txt` verification + atomic Windows self-replace | Standard manual or installer-based updates |
-| **Runtime Architecture** | Single native Rust binary (`lto = "fat"`, 2 worker threads, Windows WebView2 shell + System Tray) | Desktop wrapper / multi-file runtime |
+| **Runtime Architecture** | Native Rust backend (`lto = "fat"`, 2 worker threads, System Tray) + separate Tauri window that uses no RAM once closed | Desktop wrapper / multi-file runtime |
 
 ---
 
 ## Installation & Reproducible Build
 
 ### Option A — Download a Prebuilt Release (Windows x64)
-1. Download `exo-switch.exe` (or `exo-switch-v1.2.0-windows-x64.zip`) and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page.
+1. Download `ExoSwitch-Setup-v<version>.exe` and `SHA256SUMS.txt` from the [GitHub Releases](../../releases) page. It installs for your user only and needs no administrator rights.
 2. Verify the checksum in PowerShell:
    ```powershell
-   Get-FileHash .\exo-switch.exe -Algorithm SHA256
+   Get-FileHash .\ExoSwitch-Setup-v*.exe -Algorithm SHA256
    Get-Content .\SHA256SUMS.txt
    ```
-3. Run `exo-switch.exe`. The app launches its Liquid Glass desktop window, binds `http://127.0.0.1:8791`, and stays in the Windows System Tray when closed.
+3. Run it. The app opens its Tauri window, binds `http://127.0.0.1:8791`, and stays in the Windows System Tray when closed.
+
+Prefer no installer? Extract `exo-switch-v<version>-windows-x64.zip` and run `exo-switch.exe`, keeping `exo-switch-ui.exe` next to it.
 
 ### Option B — Build from Source (Reproducible Release Profile)
 **Prerequisites:** Windows 10/11 x64, [Rust toolchain](https://rustup.rs) (MSVC), and Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
@@ -130,8 +141,12 @@ Or build manually with Cargo using the exact release flags defined in `Cargo.tom
 
 ```powershell
 cargo build --release --locked
-# Output binary: target\release\exo-switch.exe
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+# Output: target\release\exo-switch.exe          (proxy, API, dashboard, tray)
+#         src-tauri\target\release\exo-switch-ui.exe (Tauri window)
 ```
+
+Keep both files in the same folder. `exo-switch.exe` opens `exo-switch-ui.exe` as its window; if that file is missing it falls back to an Edge/Chrome app window. Closing the window leaves the proxy running in the tray. The in-app updater replaces `exo-switch.exe` only.
 
 ---
 
@@ -144,8 +159,8 @@ Exo Switch includes a minimal, zero-extra-dependency updater (`src/updater.rs`):
 3. **Cryptographic Verification (`POST /_api/update/apply`):**
    - Enforces a strict HTTPS download host allowlist (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`).
    - Validates the downloaded binary starts with the Windows PE `MZ` header.
-   - Computes a pure-Rust RFC 6234 SHA-256 digest and verifies it against the release's `SHA256SUMS.txt` before touching the running executable.
-4. **Atomic Self-Replace:** Stages the verified binary next to the current executable and launches a detached Windows `cmd` helper that waits for the process to exit, swaps the binary, and relaunches Exo Switch.
+   - Computes a pure-Rust RFC 6234 SHA-256 digest and verifies it against the release's `SHA256SUMS.txt`. A release without a matching checksum is refused.
+4. **Silent Install:** Runs the verified `ExoSwitch-Setup` installer silently once the app has exited, which replaces the proxy and the window together and starts Exo Switch again. If the installer fails, the current version is started again. Releases without an installer replace `exo-switch.exe` on its own.
 
 ---
 
@@ -210,7 +225,7 @@ EXO_SWITCH_REPO=Exortal/exo-switch
 This repository ships with both GitHub Actions automation and a local PowerShell release CLI:
 
 - **Continuous Integration (`.github/workflows/ci.yml`):** Runs on every push/PR to `main` — audits the repo for leaked keys or personal paths and verifies a clean Windows release build.
-- **Automated Releases (`.github/workflows/release.yml`):** Triggers on `v*.*.*` tags or manual `workflow_dispatch` (including a `dry_run` mode). Builds `exo-switch.exe` with fat LTO, packages `exo-switch-v<version>-windows-x64.zip`, generates `SHA256SUMS.txt` and structured `RELEASE_NOTES.md`, uploads workflow artifacts, and publishes the GitHub Release via `softprops/action-gh-release@v2`.
+- **Automated Releases (`.github/workflows/release.yml`):** Triggers on `v*.*.*` tags or manual `workflow_dispatch` (including a `dry_run` mode). Builds `exo-switch.exe` with fat LTO, builds the installer from `installer/ExoSwitch.iss`, packages `exo-switch-v<version>-windows-x64.zip`, generates `SHA256SUMS.txt` and structured `RELEASE_NOTES.md`, uploads workflow artifacts, and publishes the GitHub Release via `softprops/action-gh-release@v2`.
 - **Local CLI Release (`scripts/release.ps1`):** Supports `-DryRun` for local pre-flight hygiene + build + checksum verification before publishing with `gh release create`.
 
 ---

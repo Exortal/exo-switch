@@ -41,9 +41,16 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
 
       - name: Cargo check & clippy
-        run: cargo check --all-targets
+        run: cargo test
 
       - name: Cargo release build
         run: cargo build --release
+
+      - name: Tauri window release build
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
