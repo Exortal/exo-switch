@@ -171,6 +171,17 @@ Check for updates anytime from the topbar or **Wiring & Engine → Updates**:
 
 <br />
 
+## Coming from CC Switch
+
+Bring your [CC Switch](https://github.com/farion1231/cc-switch) providers along instead of retyping them. In **Wiring & Engine → Import from CC Switch**, pick either:
+
+- the **SQL backup** CC Switch writes under *Settings → Data → Export SQL Backup* (CC Switch 3.10 and newer), or
+- its older **`config.json`** from `~/.cc-switch`.
+
+The file is read by the local proxy and never uploaded. Codex, Claude Code and OpenCode providers come across with their base URL, API keys, wire protocol, default model, static headers and alternate endpoints (as mirror URLs). A field CC Switch has no counterpart for starts at its Exo Switch default, and one Exo Switch has no place for is left behind. Providers already in Exo Switch are never overwritten, and anything that could not be imported is listed with its reason.
+
+<br />
+
 ## Build from Source
 
 **Prerequisites:** Windows 10/11 x64, [Rust (MSVC)](https://rustup.rs), and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only needed to build the `.exe` installer).

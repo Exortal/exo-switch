@@ -1649,6 +1649,16 @@
               <input type="file" id="importFileInput" accept=".json" style="display:none" onchange="importConfigFile(this)" />
             </div>
           </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Import from CC Switch</div>
+              <div class="sys-desc">Brings over the providers of a CC Switch SQL backup (CC Switch &rarr; Settings &rarr; Data &rarr; Export SQL Backup) or its older <code>config.json</code>: base URL, API keys, protocol, default model, headers and alternate endpoints. Providers already in Exo Switch are never overwritten.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" onclick="document.getElementById('ccSwitchFileInput').click()">Import from CC Switch</button>
+              <input type="file" id="ccSwitchFileInput" accept=".sql,.json,application/sql,application/json,text/plain" style="display:none" onchange="importCcSwitchFile(this)" />
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1768,6 +1778,17 @@
       <pre class="trace-pre scroll" id="traceBox">Loading trace...</pre>
     </div>
   </div>
+</div>
+
+<!-- CC Switch Import Report Modal -->
+<div class="overlay overlay-center" id="ccImportBg" onclick="if(event.target===this)closeCcSwitchReport()">
+ <div class="modal" style="max-width:620px;height:auto;max-height:82vh">
+ <div class="modal-head">
+ <h3 id="ccImportTitle">CC Switch import</h3>
+ <button class="btn btn-sm btn-ghost" onclick="closeCcSwitchReport()">Close</button>
+ </div>
+ <div class="modal-body scroll" id="ccImportBody" style="overflow:auto"></div>
+ </div>
 </div>
 
 <!-- First-Launch Interactive Guide Modal -->
@@ -3113,6 +3134,40 @@ async function importConfigFile(input) {
     input.value = '';
   }
 }
+async function importCcSwitchFile(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    // The file goes to the proxy exactly as CC Switch wrote it.
+    const r = await fetch('/_api/import/cc-switch', { method: 'POST', headers: {'Content-Type':'text/plain'}, body: await file.text() });
+    const d = await r.json();
+    if (!d.ok) { toast(d.message || 'Import failed'); return; }
+    showCcSwitchReport(d);
+    if (d.imported || d.updated) fetchState();
+  } catch {
+    toast('Could not import that file');
+  } finally {
+    input.value = '';
+  }
+}
+function showCcSwitchReport(d) {
+  const line = (name, detail, color) => `<div style="display:flex;gap:10px;align-items:baseline;font-size:12px;line-height:1.55">
+    <span style="flex-shrink:0;color:${color}">${esc(name)}</span>
+    <span style="color:var(--text-2);word-break:break-word">${esc(detail)}</span></div>`;
+  const part = (title, color, rows) => rows.length ? `<div style="display:flex;flex-direction:column;gap:2px">
+    <div style="font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:${color};margin-bottom:4px">${title}</div>${rows.join('')}</div>` : '';
+  document.getElementById('ccImportTitle').textContent = `CC Switch import: ${d.imported || 0} imported, ${d.updated || 0} updated, ${d.skipped || 0} skipped`;
+  document.getElementById('ccImportBody').innerHTML =
+    part('Imported', 'var(--green)', (d.imported_providers || []).map(p => line(p.name, `${p.app} → ${p.id}`, 'var(--green)'))) +
+    part('Keys added', 'var(--green)', (d.updated_providers || []).map(p => line(p.name, p.detail, 'var(--green)'))) +
+    part('Skipped', 'var(--amber)', (d.skipped_providers || []).map(p => line(p.name, `${p.app} · ${p.reason}`, 'var(--amber)')));
+  document.body.classList.add('modal-open');
+  document.getElementById('ccImportBg').classList.add('open');
+}
+function closeCcSwitchReport() {
+  document.body.classList.remove('modal-open');
+  document.getElementById('ccImportBg').classList.remove('open');
+}
 async function restorePresets() {
   const r = await fetch('/_api/providers/restore-presets', { method: 'POST' });
   const d = await r.json();
@@ -3397,7 +3452,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '/' && !inField) {
     e.preventDefault(); document.getElementById('txtSearch')?.focus();
   } else if (e.key === 'Escape') {
-    closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops();
+    closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops(); closeCcSwitchReport();
   } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'wiring', '5': 'changelog' };
     if (tabMap[e.key]) switchView(tabMap[e.key]);

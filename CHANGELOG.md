@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### New
+- **Import from CC Switch**: bring providers over from a CC Switch SQL backup or its legacy `config.json` — base URL, API keys, wire protocol, default model, headers and alternate endpoints — without overwriting existing providers
+
 ## v2.0.0 | 2026-12-24 | Native Tauri Desktop, Live Traffic Map & Full-App Installer
 
 A ground-up evolution of Exo Switch: native desktop window, live token routing & world map, concurrent multi-stream proxy, Exa Anti-Luna overlay, new v2.0 brand identity, and a one-click Windows installer with full-app silent updates.

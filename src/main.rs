@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anti_luna;
+mod cc_switch;
 mod changelog;
 mod config;
 mod features;
@@ -1010,6 +1011,75 @@ async fn api_import(
     Json(json!({ "ok": true, "imported": imported_count }))
 }
 
+/// Imports providers from a CC Switch SQL backup or its legacy `config.json`.
+/// The body is the file as CC Switch wrote it, so a multi-megabyte backup needs
+/// no JSON wrapping.
+async fn api_import_cc_switch(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let parsed = tokio::task::spawn_blocking(move || {
+        crate::cc_switch::read(&String::from_utf8_lossy(&body))
+    })
+    .await;
+    let providers = match parsed {
+        Ok(Ok(providers)) => providers,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "message": "The import could not run." })),
+            )
+                .into_response()
+        }
+    };
+    let report = state.update_config(|cfg| {
+        let report = crate::cc_switch::merge_into(cfg, &providers);
+        let _ = save_config(cfg);
+        report
+    });
+    for p in &report.imported {
+        crate::config::trace_line(&format!(
+            "CC_SWITCH_ADD   | app={:<7} | {} -> {}",
+            p.app, p.name, p.id
+        ));
+    }
+    for p in &report.updated {
+        crate::config::trace_line(&format!(
+            "CC_SWITCH_KEYS  | {:<11} | {}",
+            p.id, p.detail
+        ));
+    }
+    for s in &report.skipped {
+        crate::config::trace_line(&format!(
+            "CC_SWITCH_SKIP  | app={:<7} | {} | {}",
+            s.app, s.name, s.reason
+        ));
+    }
+    let (imported, updated, skipped) = (
+        report.imported.len(),
+        report.updated.len(),
+        report.skipped.len(),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "imported": imported,
+            "updated": updated,
+            "skipped": skipped,
+            "default_provider": report.default_provider,
+            "imported_providers": report.imported,
+            "updated_providers": report.updated,
+            "skipped_providers": report.skipped,
+        })),
+    )
+        .into_response()
+}
+
 async fn api_env_conflicts() -> Json<Value> {
     Json(json!({ "ok": true, "conflicts": scan_env_conflicts() }))
 }
@@ -1515,6 +1585,7 @@ async fn main() {
         .route("/_api/verify-identity/:pid", post(api_verify_identity))
         .route("/_api/export", get(api_export))
         .route("/_api/import", post(api_import))
+        .route("/_api/import/cc-switch", post(api_import_cc_switch))
         .route("/_api/env-conflicts", get(api_env_conflicts))
         .route("/_api/env-conflicts/clear", post(api_clear_env_conflicts))
         .route("/_api/autostart", post(api_autostart))
