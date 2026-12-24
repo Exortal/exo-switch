@@ -736,8 +736,6 @@ enum Skip {
     UnsupportedBaseUrl(String),
     /// Nothing to authenticate with: OAuth and sign-in providers keep no static key.
     NoApiKey,
-    /// Gemini CLI only speaks its native API, which Exo Switch has no route for.
-    GeminiNative,
     UnsupportedApp,
     /// A wire format Exo Switch has no protocol mode for.
     UnsupportedFormat(String),
@@ -753,10 +751,9 @@ impl Skip {
                 format!("Exo Switch routes base URLs ending in /v1 only (got {url})")
             }
             Skip::NoApiKey => "no API key stored (sign-in providers are not importable)".into(),
-            Skip::GeminiNative => {
-                "Gemini-native endpoint; Exo Switch routes OpenAI and Anthropic formats only".into()
+            Skip::UnsupportedApp => {
+                "only Codex, Claude Code, OpenCode and Gemini CLI providers import".into()
             }
-            Skip::UnsupportedApp => "only Codex, Claude Code and OpenCode providers import".into(),
             Skip::UnsupportedFormat(fmt) => {
                 format!("{fmt} is not a wire format Exo Switch speaks")
             }
@@ -815,13 +812,14 @@ fn header_lines(raw: &str) -> impl Iterator<Item = (String, String)> + '_ {
 }
 
 /// `meta.apiFormat`, the upstream's own wire format, as an Exo Switch protocol
-/// mode. `None` covers Gemini-native and anything CC Switch adds later.
+/// mode. Unknown formats remain an explicit import error.
 fn api_format_protocol(fmt: &str) -> Option<&'static str> {
     match fmt.trim().to_ascii_lowercase().as_str() {
         "anthropic" => Some("anthropic"),
         // "openai" is what CC Switch 3.x wrote for the very same format.
         "openai_chat" | "openai" => Some("chat_completions"),
         "openai_responses" => Some("responses"),
+        "gemini" | "gemini_native" | "gemini-native" => Some("gemini"),
         _ => None,
     }
 }
@@ -1026,6 +1024,32 @@ fn from_claude(p: &CcProvider) -> Result<Partial, Skip> {
     Ok(out)
 }
 
+/// Google's own API, for a Gemini CLI setup that names no other endpoint.
+const GOOGLE_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+/// The versioned path Gemini CLI always puts in front of `models/…`.
+const GEMINI_URL_SUFFIX: &str = "/v1beta";
+
+/// Gemini CLI keeps its key and endpoint in an `env` map, like Claude Code.
+fn from_gemini(p: &CcProvider) -> Result<Partial, Skip> {
+    let env = p.settings.get("env");
+    let mut out = Partial {
+        base_url: non_empty(env.and_then(|e| e.get("GOOGLE_GEMINI_BASE_URL")))
+            .unwrap_or_else(|| GOOGLE_GEMINI_BASE_URL.to_string()),
+        keys: first_non_empty(env, &["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+            .into_iter()
+            .collect(),
+        protocol: Some("gemini".to_string()),
+        ..Partial::default()
+    };
+    // A base URL already on a versioned path is whole; any other gets the
+    // one Gemini CLI calls.
+    let typed = out.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if !typed.ends_with("/v1beta") && !typed.ends_with("/v1alpha") {
+        out.url_suffix = Some(GEMINI_URL_SUFFIX.to_string());
+    }
+    Ok(out)
+}
+
 /// OpenCode stores `apiKey` as `{env:NAME}`, `{file:path}` or the key itself.
 fn resolve_secret(value: Option<String>) -> Option<String> {
     let value = value?;
@@ -1088,7 +1112,7 @@ fn convert(p: &CcProvider) -> Result<Partial, Skip> {
         "codex" => from_codex(p)?,
         "claude" => from_claude(p)?,
         "opencode" => from_opencode(p)?,
-        "gemini" => return Err(Skip::GeminiNative),
+        "gemini" => from_gemini(p)?,
         _ => return Err(Skip::UnsupportedApp),
     };
     // What CC Switch's own proxy adds on every route.
@@ -1120,16 +1144,22 @@ fn convert(p: &CcProvider) -> Result<Partial, Skip> {
         return Err(Skip::NoBaseUrl);
     }
     let on_v1 = p.app == "claude" || raw.to_ascii_lowercase().ends_with("/v1");
-    let suffix = if on_v1 { DEFAULT_URL_SUFFIX } else { "" };
-    out.url_suffix = (!on_v1).then(String::new);
-    out.base_url = normalize_base_url_with(&raw, suffix);
+    let suffix = out.url_suffix.clone().unwrap_or_else(|| {
+        if on_v1 {
+            DEFAULT_URL_SUFFIX.to_string()
+        } else {
+            String::new()
+        }
+    });
+    out.url_suffix = (suffix != DEFAULT_URL_SUFFIX).then_some(suffix.clone());
+    out.base_url = normalize_base_url_with(&raw, &suffix);
     out.mirror_urls = Vec::new();
     for url in &p.endpoints {
         let raw = url.trim().trim_end_matches('/');
         if on_v1 && p.app != "claude" && sits_on_another_path(raw) {
             continue;
         }
-        let normalized = normalize_base_url_with(raw, suffix);
+        let normalized = normalize_base_url_with(raw, &suffix);
         if !normalized.is_empty()
             && normalized != out.base_url
             && !out.mirror_urls.contains(&normalized)
@@ -1240,7 +1270,8 @@ fn app_rank(app: &str) -> u8 {
         "codex" => 0,
         "claude" => 1,
         "opencode" => 2,
-        _ => 3,
+        "gemini" => 3,
+        _ => 4,
     }
 }
 
@@ -1727,25 +1758,16 @@ INSERT INTO providers(id, app_type, name, settings_config) VALUES ('p2', 'openco
             Err(Skip::NoBaseUrl)
         );
         assert_eq!(
-            with(
-                "gemini",
-                json!({ "env": { "GEMINI_API_KEY": "k" } }),
-                json!({})
-            ),
-            Err(Skip::GeminiNative)
-        );
-        assert_eq!(
             with("kimi", json!({ "provider": {} }), json!({})),
             Err(Skip::UnsupportedApp)
         );
-        assert_eq!(
-            with(
-                "claude",
-                json!({ "env": { "ANTHROPIC_AUTH_TOKEN": "k" } }),
-                json!({ "apiFormat": "gemini_native" })
-            ),
-            Err(Skip::UnsupportedFormat("gemini_native".into()))
-        );
+        let gemini_format = with(
+            "claude",
+            json!({ "env": { "ANTHROPIC_AUTH_TOKEN": "k" } }),
+            json!({ "apiFormat": "gemini_native" }),
+        )
+        .unwrap();
+        assert_eq!(gemini_format.protocol.as_deref(), Some("gemini"));
         assert_eq!(
             with("opencode", json!({ "npm": "@ai-sdk/google" }), json!({})),
             Err(Skip::UnsupportedFormat("@ai-sdk/google".into()))
@@ -1800,7 +1822,7 @@ INSERT INTO providers(id, app_type, name, settings_config) VALUES ('p2', 'openco
         }
         assert_eq!(
             ids(&report.imported),
-            ["custom", "custom2"],
+            ["custom", "custom2", "geminiprovider"],
             "a taken name gets a number, the dashboard's way"
         );
         assert_eq!(
@@ -1810,10 +1832,6 @@ INSERT INTO providers(id, app_type, name, settings_config) VALUES ('p2', 'openco
                 (
                     "claude provider",
                     "same endpoint already imported as custom"
-                ),
-                (
-                    "gemini provider",
-                    "Gemini-native endpoint; Exo Switch routes OpenAI and Anthropic formats only"
                 ),
             ]
         );
@@ -1841,7 +1859,7 @@ INSERT INTO providers(id, app_type, name, settings_config) VALUES ('p2', 'openco
             ("custom2", "custom2"),
             "CC Switch's active Codex provider becomes the default when there is none"
         );
-        assert_eq!(cfg.providers.len(), 4);
+        assert_eq!(cfg.providers.len(), 5);
     }
 
     #[test]
@@ -1898,6 +1916,36 @@ INSERT INTO providers(id, app_type, name, settings_config) VALUES ('p2', 'openco
             (e.sub.as_str(), e.accent.as_str(), e.fallback_model.as_str()),
             ("relay.example.com - Custom", "#E86A33", "")
         );
+    }
+
+    #[test]
+    fn gemini_providers_import_for_gemini_cli() {
+        let relay = |base_url: &str| {
+            provider(
+                "gemini",
+                json!({ "env": { "GOOGLE_GEMINI_BASE_URL": base_url, "GEMINI_API_KEY": "test-key-gemini-1" } }),
+                json!({}),
+            )
+        };
+        // Google's API when none is named, on the path Gemini CLI calls.
+        let google = convert(&provider("gemini", json!({ "env": { "GEMINI_API_KEY": "test-key-gemini-2" } }), json!({}))).unwrap();
+        assert_eq!(google.base_url, "https://generativelanguage.googleapis.com/v1beta");
+        assert_eq!(google.protocol.as_deref(), Some("gemini"));
+        assert_eq!(google.url_suffix.as_deref(), Some("/v1beta"));
+        assert_eq!(google.keys, ["test-key-gemini-2"]);
+
+        let bare = convert(&relay("https://relay.example.com")).unwrap();
+        assert_eq!(bare.base_url, "https://relay.example.com/v1beta");
+        assert_eq!(bare.url_suffix.as_deref(), Some("/v1beta"));
+        // One already on a versioned path is taken as typed.
+        let typed = convert(&relay("https://relay.example.com/v1beta/")).unwrap();
+        assert_eq!(typed.base_url, "https://relay.example.com/v1beta");
+        assert_eq!(typed.url_suffix.as_deref(), Some(""));
+
+        // A mirror on a bare host gets the same versioned path.
+        let mut with_mirror = relay("https://relay.example.com");
+        with_mirror.endpoints = vec!["https://backup.example.com".into()];
+        assert_eq!(convert(&with_mirror).unwrap().mirror_urls, ["https://backup.example.com/v1beta"]);
     }
 
     #[test]

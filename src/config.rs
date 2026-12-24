@@ -162,6 +162,39 @@ impl ProviderEntry {
     pub fn resolved_mirror_url(&self, mirror: &str) -> String {
         normalize_base_url_with(mirror, self.url_suffix())
     }
+
+    /// The first credential that is not blank, as it is saved. What goes to a
+    /// place that takes one value, such as a harness's environment.
+    pub fn primary_credential(&self) -> &str {
+        self.keys
+            .iter()
+            .map(|k| k.trim())
+            .find(|k| !k.is_empty())
+            .unwrap_or("")
+    }
+}
+
+/// A provider's credentials are a list of API keys, OAuth access tokens, or
+/// both. A token carries a marker, `oauth:<token>`, `oauth://<token>` or
+/// `bearer:<token>`, so that one list can hold the two kinds and rotate
+/// through them together.
+pub fn credential_is_oauth(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("oauth:") || lower.starts_with("bearer:") || lower.starts_with("oauth://")
+}
+
+/// What is actually sent for a saved credential: the key or the token, with
+/// the marker (and anything else written in front of it) taken off.
+pub fn credential_token(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["oauth://", "oauth:", "bearer:", "apikey:", "api-key:"] {
+        if let Some(head) = trimmed.get(..prefix.len()) {
+            if trimmed.len() > prefix.len() && head.eq_ignore_ascii_case(prefix) {
+                return trimmed[prefix.len()..].trim();
+            }
+        }
+    }
+    trimmed
 }
 
 fn default_accent() -> String {
@@ -204,6 +237,13 @@ pub struct ProxyConfig {
     pub circuit_failure_threshold: u32,
     #[serde(default = "default_circuit_cooldown")]
     pub circuit_cooldown_seconds: u64,
+    /// Rotate to another credential after an authentication or rate-limit
+    /// failure when a provider has more than one credential.
+    #[serde(default = "default_true")]
+    pub key_rotation_enabled: bool,
+    /// How long a credential that returned 401/403 stays out of rotation.
+    #[serde(default = "default_key_failure_cooldown")]
+    pub key_failure_cooldown_seconds: u64,
     /// Optional outbound secret/API-key redaction before sending prompts to third-party relays.
     #[serde(default)]
     pub privacy_filter_enabled: bool,
@@ -249,6 +289,9 @@ fn default_circuit_threshold() -> u32 {
 fn default_circuit_cooldown() -> u64 {
     90
 }
+fn default_key_failure_cooldown() -> u64 {
+    900
+}
 
 impl Default for ProxyConfig {
     fn default() -> Self {
@@ -267,6 +310,8 @@ impl Default for ProxyConfig {
             failover_queue: Vec::new(),
             circuit_failure_threshold: default_circuit_threshold(),
             circuit_cooldown_seconds: default_circuit_cooldown(),
+            key_rotation_enabled: true,
+            key_failure_cooldown_seconds: default_key_failure_cooldown(),
             privacy_filter_enabled: false,
             update_repo: String::new(),
             notify_luna: true,
@@ -654,6 +699,33 @@ mod tests {
 
     fn entry(fields: serde_json::Value) -> ProviderEntry {
         serde_json::from_value(fields).unwrap()
+    }
+
+    #[test]
+    fn a_credential_is_a_key_or_a_marked_token() {
+        for raw in ["oauth://access-token", "oauth:access-token", "OAuth:access-token", "bearer:access-token"] {
+            assert_eq!(credential_token(raw), "access-token", "{raw}");
+            assert!(credential_is_oauth(raw), "{raw}");
+        }
+        for raw in ["api-key", "apikey:api-key", "  api-key  "] {
+            assert_eq!(credential_token(raw), "api-key", "{raw}");
+            assert!(!credential_is_oauth(raw), "{raw}");
+        }
+        // A marker on its own is not a credential, and is left as typed.
+        assert_eq!(credential_token("oauth:"), "oauth:");
+    }
+
+    #[test]
+    fn the_primary_credential_is_the_first_one_that_is_not_blank() {
+        let none = entry(json!({ "name": "n", "base_url": "https://relay.example.com" }));
+        assert_eq!(none.primary_credential(), "");
+
+        let several = entry(json!({
+            "name": "n", "base_url": "https://relay.example.com",
+            "keys": ["  ", "oauth:access-token", "api-key"]
+        }));
+        assert_eq!(several.primary_credential(), "oauth:access-token");
+        assert_eq!(credential_token(several.primary_credential()), "access-token");
     }
 
     #[test]

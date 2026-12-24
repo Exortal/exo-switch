@@ -1103,7 +1103,7 @@
       <div class="workspace">
         <aside class="sidebar">
           <div class="side-head">
-            <div class="side-top"><span>Providers</span><button type="button" class="side-btn" id="btnRail" onclick="Look.set('rail', !Look.state.rail)" title="Collapse or expand (Ctrl+B)" aria-label="Collapse or expand provider list"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.700" aria-hidden="true"><rect x="3.500" y="4.500" width="17" height="15" rx="3.500"/><path d="M9.500 4.500v15"/></svg></button></div>
+            <div class="side-top"><span>Providers</span><button type="button" class="side-btn" id="btnRail" onclick="Look.set('rail', !Look.state.rail)" title="Collapse or expand (Ctrl+B)" aria-label="Collapse or expand provider list"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.700" aria-hidden="true"><rect x="3.500" y="4.500" width="17" height="15" rx="3.500"/><path d="M9.500 4.500v15"/></svg></button><button type="button" class="side-btn" id="btnSelect" onclick="Batch.toggle()" aria-pressed="false" title="Select providers"></button></div>
             <div class="search-box">
               <input id="txtSearch" type="text" placeholder="Search providers or models..." oninput="renderProviderList()" />
               <span class="kbd">/</span>
@@ -1117,6 +1117,16 @@
             <div class="side-actions">
               <button class="btn btn-sm" onclick="scanAll()">Scan Catalogs</button>
               <button class="btn btn-sm" id="btnTestAll" onclick="toggleTestAll()">Test All Live</button>
+            </div>
+            <!-- Shown instead of the two buttons above while providers are selected. -->
+            <div class="side-batch" id="sideBatch">
+              <div class="side-batch-top"><span id="batchCount">Nothing ticked</span><button type="button" class="side-batch-done" id="btnBatchDone" onclick="Batch.leave()">Done</button></div>
+              <div class="side-batch-acts">
+                <button type="button" class="btn btn-sm" id="btnBatchAll" onclick="Batch.pickListed()">All listed</button>
+                <button type="button" class="btn btn-sm" id="btnBatchScan" onclick="Batch.scan()">Scan</button>
+                <button type="button" class="btn btn-sm" id="btnBatchTest" onclick="Batch.test()">Test</button>
+                <button type="button" class="btn btn-sm btn-danger" id="btnBatchRemove" onclick="Batch.remove()">Remove</button>
+              </div>
             </div>
           </div>
           <div class="provider-list scroll" id="providerList"></div>
@@ -1567,6 +1577,19 @@
             <div class="field"><label>Circuit Breaker Failure Threshold (consecutive errors)</label><input id="setBreakerThreshold" type="number" min="1" max="20" /></div>
             <div class="field"><label>Circuit Breaker Cooldown (seconds)</label><input id="setBreakerCooldown" type="number" min="10" max="600" /></div>
           </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Rotate provider credentials on failure</div>
+              <div class="sys-desc">When a provider has several API keys or OAuth access tokens, move to the next credential after a 401, 403, or rate limit and keep an auth-failed credential out of rotation for the cooldown below.</div>
+            </div>
+            <div class="toggle-pill" onclick="toggleBoolSetting('key_rotation_enabled')">
+              <div class="switch on" id="swKeyRotation"></div>
+              <span id="lblKeyRotation">Enabled</span>
+            </div>
+          </div>
+          <div class="settings-grid" style="padding-top:0">
+            <div class="field"><label>Auth-failed credential cooldown (seconds)</label><input id="setKeyFailureCooldown" type="number" min="30" max="86400" /></div>
+          </div>
         </div>
 
         <!-- Proxy Engine Settings -->
@@ -1735,6 +1758,7 @@
           <button type="button" class="preset-pill" data-preset="claude" onclick="applyProviderPreset('claude')"><svg class="brand-i" width="14" height="14" fill="currentColor" aria-hidden="true"><use href="/_ui/brands.svg#claude"/></svg>Claude</button>
           <button type="button" class="preset-pill" data-preset="deepseek" onclick="applyProviderPreset('deepseek')"><svg class="brand-i" width="14" height="14" fill="currentColor" aria-hidden="true"><use href="/_ui/brands.svg#deepseek"/></svg>DeepSeek</button>
           <button type="button" class="preset-pill" data-preset="openrouter" onclick="applyProviderPreset('openrouter')"><svg class="brand-i" width="14" height="14" fill="currentColor" aria-hidden="true"><use href="/_ui/brands.svg#openrouter"/></svg>OpenRouter</button>
+          <button type="button" class="preset-pill" data-preset="gemini" onclick="applyProviderPreset('gemini')">Gemini</button>
         </div>
         <div class="preset-hint" id="presetHint"></div>
       </div>
@@ -1747,16 +1771,17 @@
         <label>Accent Color</label>
         <div class="swatches" id="swatchRow"></div>
       </div>
-      <div class="field"><label>API keys (Exo rotates between them)</label><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /></div>
+      <div class="field"><label>Credentials (API keys and OAuth access tokens)</label><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another credential</button><div class="field-hint">Exo rotates these per provider. Choose <code>OAuth</code> for an access token. Tokens are sent as <code>Authorization: Bearer …</code>; API keys use the provider's normal key header.</div><input type="hidden" id="fKeys" /></div>
       <div class="field"><label>Default Model (optional)</label><input id="fDefModel" placeholder="Leave blank to keep current Codex model" /></div>
       <div class="field"><label>Fallback Model (Luna models stripped automatically)</label><input id="fFallback" placeholder="Optional fallback on 400/404" /></div>
       <div class="field">
         <label>Upstream Protocol Mode</label>
         <select id="fProtocol">
-          <option value="auto">Auto (Responses + Chat Completions + Anthropic Bridge)</option>
+          <option value="auto">Auto (Responses + Chat + Anthropic + Gemini Bridges)</option>
           <option value="responses">OpenAI /v1/responses Only</option>
           <option value="chat_completions">Chat Completions — DeepSeek / OpenAI (Bridged to Codex)</option>
           <option value="anthropic">Anthropic /v1/messages — Claude (Bridged to Codex)</option>
+          <option value="gemini">Gemini generateContent — Google AI Studio &amp; Gemini relays (Bridged to Codex)</option>
         </select>
       </div>
       <div class="field"><label>Mirror Base URLs (optional, one per line for Speedtest)</label><textarea id="fMirrors" rows="2" placeholder="https://mirror1.example.com/v1&#10;https://mirror2.example.com/v1"></textarea></div>
@@ -1882,7 +1907,7 @@ let S = {
   settings: {
     cooldown_seconds: 60, turn_limit_max: 0, turn_limit_keep_recent: 0, max_retries: 10,
     auto_failover: true, strict_model_failover: true, failover_queue: [],
-    circuit_failure_threshold: 3, circuit_cooldown_seconds: 90, privacy_filter_enabled: false, update_repo: ''
+    circuit_failure_threshold: 3, circuit_cooldown_seconds: 90, key_rotation_enabled: true, key_failure_cooldown_seconds: 900, privacy_filter_enabled: false, update_repo: ''
   },
   breakers: [], providers: [], model_usage: [], activity: [], trace: [],
   total_requests: 0, total_actual_calls: 0, in_progress: 0, failed_requests: 0,
@@ -2097,11 +2122,21 @@ function renderProviderList() {
     setHtml(list, `<div style="padding:18px 10px;text-align:center;color:var(--text-2);font-size:13px">No providers match.<br><button class="btn btn-sm" style="margin-top:10px" onclick="restorePresets()">Restore default presets</button></div>`);
     return;
   }
+  if (Batch.on) Batch.sync();
   BranchedMenu.render(list, shown, selectedPid, p => {
     const b = getEffectiveBadge(p);
+    // While providers are being selected, a tick takes the status dot's place.
+    const mark = `<span class="pmark" style="--c:${esc(p.accent)}">${esc(p.name.replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2))}${
+      Batch.on ? `<i class="ptick" aria-hidden="true">${icon('check', 10)}</i>` : `<i class="pdot ${b.dot}"></i>`
+    }</span>`;
+    const tag = `<span class="tag ${b.cls}">${p.is_codex_active ? 'Codex' : b.state === 'nokey' ? '' : esc(b.label)}</span>`;
+    if (Batch.on) {
+      const picked = Batch.has(p.id);
+      return `<div class="prow${picked ? ' picked' : ''}" role="checkbox" aria-checked="${picked}" tabindex="-1" data-pid="${esc(p.id)}" title="${esc(p.name)}">${mark}<span class="prow-name">${esc(p.name)}</span>${tag}</div>`;
+    }
     return `<div class="prow" role="button" tabindex="-1" data-pid="${esc(p.id)}" title="${esc(p.name)}: ${esc(computeProviderFooter(p))}">
-      <span class="pmark" style="--c:${esc(p.accent)}">${esc(p.name.replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2))}<i class="pdot ${b.dot}"></i></span><span class="prow-name">${esc(p.name)}</span>
-      <span class="tag ${b.cls}">${p.is_codex_active ? 'Codex' : b.state === 'nokey' ? '' : esc(b.label)}</span>
+      ${mark}<span class="prow-name">${esc(p.name)}</span>
+      ${tag}
       <button class="prow-del" data-del-pid="${esc(p.id)}" data-del-name="${esc(p.name)}" title="Remove ${esc(p.name)}" aria-label="Remove ${esc(p.name)}">&times;</button>
     </div>`;
   });
@@ -2160,6 +2195,8 @@ document.getElementById('providerList').addEventListener('click', (e) => {
   if (head) { BranchedMenu.toggle(head); return; }
   const row = e.target.closest('.prow');
   if (!row) return;
+  // A click ticks a provider while several are being selected.
+  if (Batch.on) { Batch.flip(row.dataset.pid || ''); return; }
   const nextPid = row.dataset.pid || '';
   if (nextPid === selectedPid) return;
   selectedPid = nextPid;
@@ -2807,11 +2844,14 @@ function renderSettings() {
   setVal('setTurnKeep', st.turn_limit_keep_recent);
   setVal('setBreakerThreshold', st.circuit_failure_threshold);
   setVal('setBreakerCooldown', st.circuit_cooldown_seconds);
+  setVal('setKeyFailureCooldown', st.key_failure_cooldown_seconds);
 
   document.getElementById('swAutoFailover').classList.toggle('on', !!st.auto_failover);
   document.getElementById('lblAutoFailover').textContent = st.auto_failover ? 'Enabled' : 'Off';
   document.getElementById('swStrictModel').classList.toggle('on', !!st.strict_model_failover);
   document.getElementById('lblStrictModel').textContent = st.strict_model_failover ? 'Strict' : 'Relaxed';
+  document.getElementById('swKeyRotation').classList.toggle('on', !!st.key_rotation_enabled);
+  document.getElementById('lblKeyRotation').textContent = st.key_rotation_enabled ? 'Enabled' : 'Off';
   document.getElementById('swPrivacy').classList.toggle('on', !!st.privacy_filter_enabled);
   document.getElementById('lblPrivacy').textContent = st.privacy_filter_enabled ? 'Active' : 'Off';
   const repoEl = document.getElementById('setUpdateRepo');
@@ -3041,6 +3081,7 @@ async function saveSettings() {
     turn_limit_keep_recent: Number(document.getElementById('setTurnKeep').value) || 0,
     circuit_failure_threshold: Number(document.getElementById('setBreakerThreshold').value) || 3,
     circuit_cooldown_seconds: Number(document.getElementById('setBreakerCooldown').value) || 90,
+    key_failure_cooldown_seconds: Number(document.getElementById('setKeyFailureCooldown').value) || 900,
   };
   await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
   toast('Engine & circuit breaker settings saved');
@@ -3055,6 +3096,7 @@ async function toggleBoolSetting(key) {
   const labels = {
     auto_failover: next ? 'Auto-Failover enabled' : 'Auto-Failover paused',
     strict_model_failover: next ? 'Strict Model Lock ON (no silent downgrades)' : 'Strict Model Lock relaxed',
+    key_rotation_enabled: next ? 'Credential rotation enabled' : 'Credential rotation paused',
     privacy_filter_enabled: next ? 'Outbound Secret Redaction enabled' : 'Outbound Secret Redaction off',
   };
   toast(labels[key] || 'Setting updated');
@@ -3517,7 +3559,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '/' && !inField) {
     e.preventDefault(); document.getElementById('txtSearch')?.focus();
   } else if (e.key === 'Escape') {
-    closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops(); closeCcSwitchReport(); closeModelAgents();
+    closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops(); closeCcSwitchReport(); closeModelAgents(); Batch.leave();
   } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'wiring', '5': 'changelog' };
     if (tabMap[e.key]) switchView(tabMap[e.key]);
@@ -3692,6 +3734,11 @@ const PROVIDER_PRESETS = {
     name: 'OpenRouter', sub: 'Multi-model gateway (Claude, DeepSeek, GPT)',
     url: 'https://openrouter.ai/api/v1', env: 'OPENROUTER_API_KEY', proto: 'auto', accent: '#A855F7',
     hint: 'Run Claude, DeepSeek, or GPT models through one key. Select any model after saving and click <b>Activate</b>.'
+  },
+  gemini: {
+    name: 'Gemini', sub: 'Google Gemini generateContent',
+    url: 'https://generativelanguage.googleapis.com', suffix: '/v1beta', env: 'GEMINI_API_KEY', proto: 'gemini', accent: '#38BDF8',
+    hint: 'Uses Gemini <code>generateContent</code> and <code>streamGenerateContent</code>. Gemini CLI can be wired from this provider, while Exo bridges it to Responses for Codex.'
   }
 };
 
@@ -3711,10 +3758,12 @@ function applyProviderPreset(key) {
   const fUrl = document.getElementById('fUrl');
   const fEnv = document.getElementById('fEnv');
   const fProto = document.getElementById('fProtocol');
+  const fSuffix = document.getElementById('fSuffix');
   if (p.name) fName.value = p.name;
   if (p.sub) fSub.value = p.sub;
   if (p.url) fUrl.value = p.url;
   if (p.env) fEnv.value = p.env;
+  if (p.suffix) fSuffix.value = p.suffix;
   if (fProto) fProto.value = p.proto;
   if (typeof drawerAccent !== 'undefined') {
     drawerAccent = p.accent;

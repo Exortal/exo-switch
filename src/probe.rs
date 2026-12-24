@@ -125,6 +125,8 @@ fn parse_sorted_models(body: &str) -> Vec<String> {
                     .or_else(|| it.get("name").and_then(|v| v.as_str()));
                 if let Some(m) = mid {
                     let clean = m.trim();
+                    let clean = crate::wire::gemini::bare_model(clean);
+                    let clean = clean.as_str();
                     if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
                         raw_list.push(clean.to_string());
                     }
@@ -263,7 +265,14 @@ async fn invoke_relay_request(
                 "application/json"
             }),
         );
-        if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+        // Gemini takes its key in a header of its own.
+        let oauth = crate::config::credential_is_oauth(api_key);
+        let token = crate::config::credential_token(api_key);
+        if !oauth && (crate::wire::gemini::is_gemini_endpoint(&entry.resolved_base_url()) || crate::wire::gemini::is_generate_url(url)) {
+            if let Ok(kv) = reqwest::header::HeaderValue::from_str(token) {
+                hdrs.insert("x-goog-api-key", kv);
+            }
+        } else if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
             hdrs.insert(reqwest::header::AUTHORIZATION, av);
         }
         hdrs.insert(
@@ -287,8 +296,8 @@ async fn invoke_relay_request(
             || bl.contains("anthropic.com")
             || bl.contains("routixai")
         {
-            if !api_key.is_empty() {
-                if let Ok(xv) = reqwest::header::HeaderValue::from_str(api_key) {
+            if !oauth && !token.is_empty() {
+                if let Ok(xv) = reqwest::header::HeaderValue::from_str(token) {
                     hdrs.insert("x-api-key", xv);
                 }
             }
@@ -384,10 +393,14 @@ pub async fn test_single_model_raw(
     let base_l = base_clean.to_ascii_lowercase();
     let m_l = m.to_ascii_lowercase();
 
-    let prefer_anthropic = entry.protocol.eq_ignore_ascii_case("anthropic")
-        || base_l.contains("anthropic.com")
-        || base_l.contains("routixai");
-    let prefer_chat = !prefer_anthropic
+    let prefer_gemini = entry.protocol.eq_ignore_ascii_case("gemini")
+        || crate::wire::gemini::is_gemini_endpoint(&base);
+    let prefer_anthropic = !prefer_gemini
+        && (entry.protocol.eq_ignore_ascii_case("anthropic")
+            || base_l.contains("anthropic.com")
+            || base_l.contains("routixai"));
+    let prefer_chat = !prefer_gemini
+        && !prefer_anthropic
         && (entry.protocol.eq_ignore_ascii_case("chat_completions")
             || base_l.contains("deepseek.com"));
 
@@ -409,7 +422,27 @@ pub async fn test_single_model_raw(
     })
     .to_string();
 
-    let r = if prefer_anthropic {
+    let gem_url = crate::wire::gemini::generate_url(base_clean, &m, false);
+    let gem_payload = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "Reply with OK." }] }],
+        "generationConfig": { "maxOutputTokens": 16 }
+    })
+    .to_string();
+
+    let r = if prefer_gemini {
+        invoke_relay_request(
+            client,
+            entry,
+            &gem_url,
+            reqwest::Method::POST,
+            api_key,
+            Some(gem_payload.clone()),
+            15,
+            false,
+            1,
+        )
+        .await
+    } else if prefer_anthropic {
         invoke_relay_request(
             client,
             entry,
@@ -562,7 +595,11 @@ pub async fn test_single_model_raw(
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| e.to_string());
                     }
-                    if let Some(sm) = v.get("model").and_then(|x| x.as_str()) {
+                    if let Some(sm) = v
+                        .get("model")
+                        .or_else(|| v.get("modelVersion"))
+                        .and_then(|x| x.as_str())
+                    {
                         served = sm.to_string();
                     }
                 }

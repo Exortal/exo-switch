@@ -3,8 +3,8 @@ use crate::anti_luna::{
     scan_sse_lines, strip_luna_from_models_json,
 };
 use crate::config::{
-    resolve_active_provider, resolve_provider_display_name, trace_line,
-    ProviderEntry, ProxyConfig,
+    credential_is_oauth, credential_token, resolve_active_provider,
+    resolve_provider_display_name, trace_line, ProviderEntry, ProxyConfig,
 };
 use crate::features::{
     anthropic_json_to_responses_json, chat_json_to_responses_json, extract_tokens_from_sse_line,
@@ -14,11 +14,27 @@ use crate::features::{
     PersistedUsageStats, TokenUsage,
 };
 
+/// How a Responses request reaches a provider that speaks something else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BridgeMode {
     None,
     Chat,
     Anthropic,
+    Gemini,
+}
+
+/// Gemini takes its key in a header of its own, and would read the usual
+/// `Authorization` header as a sign-in instead: the two cannot both go.
+fn apply_gemini_headers(headers: &mut reqwest::header::HeaderMap, credential: &str) {
+    // An OAuth access token can only ever be a bearer, so that is what stays.
+    if credential_is_oauth(credential) {
+        headers.remove("x-goog-api-key");
+        return;
+    }
+    headers.remove(reqwest::header::AUTHORIZATION);
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(credential_token(credential)) {
+        headers.insert("x-goog-api-key", value);
+    }
 }
 
 static CLAUDE_ALIAS_MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -102,7 +118,12 @@ fn apply_anthropic_compat_headers(
         return;
     }
     if !api_key.is_empty() {
-        if let Ok(hv) = reqwest::header::HeaderValue::from_str(api_key) {
+        if credential_is_oauth(api_key) {
+            headers.remove("x-api-key");
+            if let Ok(hv) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", credential_token(api_key))) {
+                headers.insert(reqwest::header::AUTHORIZATION, hv);
+            }
+        } else if let Ok(hv) = reqwest::header::HeaderValue::from_str(credential_token(api_key)) {
             headers.insert("x-api-key", hv);
         }
     }
@@ -1479,7 +1500,7 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
             out.append(hn, hv);
         }
     }
-    if let Ok(auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+    if let Ok(auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", credential_token(api_key))) {
         out.insert(reqwest::header::AUTHORIZATION, auth);
     }
     if !has_ua {
@@ -1758,6 +1779,10 @@ pub async fn proxy_forward(
                 || base_l.contains("deepseek.com")
             {
                 BridgeMode::Chat
+            } else if entry.protocol.eq_ignore_ascii_case("gemini")
+                || crate::wire::gemini::is_gemini_endpoint(&base_url)
+            {
+                BridgeMode::Gemini
             } else {
                 BridgeMode::None
             }
@@ -1776,6 +1801,14 @@ pub async fn proxy_forward(
             }
             BridgeMode::Chat => {
                 if let Some(bridged) = responses_to_chat_completions(&base_body) {
+                    req_body = bridged;
+                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                } else {
+                    bridge_mode = BridgeMode::None;
+                }
+            }
+            BridgeMode::Gemini => {
+                if let Some(bridged) = crate::wire::gemini::from_responses(&base_body, &sent_model) {
                     req_body = bridged;
                     state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
                 } else {
@@ -1823,11 +1856,17 @@ pub async fn proxy_forward(
             let eff_sub = match bridge_mode {
                 BridgeMode::Chat => "chat/completions",
                 BridgeMode::Anthropic => "messages",
+                BridgeMode::Gemini => "models",
                 BridgeMode::None => clean_sub,
             };
-            let mut target_url = format!("{}/{}", base_url.trim_end_matches('/'), eff_sub);
+            // A Gemini call names its model, and whether it streams, in the path.
+            let mut target_url = if bridge_mode == BridgeMode::Gemini {
+                crate::wire::gemini::generate_url(&base_url, &sent_model, is_stream)
+            } else {
+                format!("{}/{}", base_url.trim_end_matches('/'), eff_sub)
+            };
             if let Some(q) = uri.query() {
-                if !q.is_empty() {
+                if !q.is_empty() && bridge_mode != BridgeMode::Gemini {
                     target_url.push('?');
                     target_url.push_str(q);
                 }
@@ -1836,6 +1875,9 @@ pub async fn proxy_forward(
             let mut up_headers = build_upstream_headers(&headers, &slot.key);
             apply_provider_headers(&mut up_headers, entry, &base_url);
             apply_anthropic_compat_headers(&mut up_headers, &slot.key, eff_sub, &base_url, &sent_model);
+            if bridge_mode == BridgeMode::Gemini {
+                apply_gemini_headers(&mut up_headers, &slot.key);
+            }
 
             if let Some(id) = rec_id {
                 state.record_attempt(id, &sent_model);
@@ -1915,6 +1957,18 @@ pub async fn proxy_forward(
                                             continue;
                                         }
                                     }
+                                    if crate::wire::gemini::is_gemini_endpoint(&base_url) {
+                                        if let Some(bridged) = crate::wire::gemini::from_responses(&base_body, &sent_model) {
+                                            bridge_mode = BridgeMode::Gemini;
+                                            req_body = bridged;
+                                            state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                            trace_line(&format!(
+                                                "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to generateContent (Gemini)",
+                                                cand_pid, status_u16
+                                            ));
+                                            continue;
+                                        }
+                                    }
                                     if let Some(bridged) = responses_to_chat_completions(&base_body) {
                                         bridge_mode = BridgeMode::Chat;
                                         req_body = bridged;
@@ -1980,15 +2034,34 @@ pub async fn proxy_forward(
                                 req_body = match bridge_mode {
                                     BridgeMode::Chat => responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b),
                                     BridgeMode::Anthropic => responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b),
+                                    BridgeMode::Gemini => crate::wire::gemini::from_responses(&mapped_b, &sent_model).unwrap_or(mapped_b),
                                     BridgeMode::None => mapped_b,
                                 };
                                 continue;
                             }
                             if matches!(status_u16, 401 | 403) {
-                                bad_keys.insert(slot.key.clone());
+                                let active_keys = entry
+                                    .keys
+                                    .iter()
+                                    .map(|k| k.trim())
+                                    .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
+                                    .count();
+                                if cfg_snap.key_rotation_enabled && active_keys > 1 {
+                                    bad_keys.insert(slot.key.clone());
+                                    if let Ok(mut m) = slot.meta.lock() {
+                                        m.cooldown_until = now_secs()
+                                            + cfg_snap.key_failure_cooldown_seconds as f64;
+                                    }
+                                    provider_failed = true;
+                                    attempt += 1;
+                                    trace_line(&format!(
+                                        "CREDENTIAL_FAIL  | pid={:<11} | HTTP {} | rotating credential",
+                                        cand_pid, status_u16
+                                    ));
+                                    continue;
+                                }
                                 provider_failed = true;
-                                attempt += 1;
-                                continue;
+                                break;
                             }
                             if status_u16 == 429 {
                                 provider_failed = true;
@@ -2017,7 +2090,7 @@ pub async fn proxy_forward(
                                 {
                                     break;
                                 }
-                                if active_keys > 1 {
+                                if cfg_snap.key_rotation_enabled && active_keys > 1 {
                                     let key_cd = delay.clamp(5.0, cooldown_sec.max(15.0).min(60.0));
                                     if let Ok(mut m) = slot.meta.lock() {
                                         m.cooldown_until = now_secs() + key_cd;
@@ -2254,6 +2327,86 @@ pub async fn proxy_forward(
                                     conv.input_tokens,
                                     conv.output_tokens,
                                 );
+                            });
+
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(
+                                    axum::http::header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                )
+                                .header(
+                                    axum::http::header::CACHE_CONTROL,
+                                    HeaderValue::from_static("no-cache"),
+                                )
+                                .body(Body::from_stream(ReceiverStream::new(rx)))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                });
+                        }
+
+                        if bridge_mode == BridgeMode::Gemini {
+                            // Streaming translation: Gemini SSE -> Responses API SSE
+                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+                            let state_bg = state.clone();
+                            let sent_m_bg = sent_model.clone();
+                            let pid_bg = cand_pid.clone();
+                            tokio::spawn(async move {
+                                let _seat = seat;
+                                let mut conv = crate::wire::gemini::FromGemini::new(&sent_m_bg);
+                                let usage = |conv: &crate::wire::gemini::FromGemini| TokenUsage {
+                                    input: conv.usage.0,
+                                    output: conv.usage.1,
+                                    cached: conv.usage.2,
+                                };
+                                let mut carry = String::new();
+                                'gbridge: while let Some(chunk_res) = stream.next().await {
+                                    match chunk_res {
+                                        Ok(chunk) => {
+                                            carry.push_str(&String::from_utf8_lossy(&chunk));
+                                            while let Some(pos) = carry.find('\n') {
+                                                let line = carry[..pos].to_string();
+                                                carry.drain(..=pos);
+                                                let out_bytes = conv.push_line(&line);
+                                                if is_luna_model(&conv.model) {
+                                                    state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
+                                                    trace_line(&format!(
+                                                        "LUNA_BLOCKED    | pid={:<11} | dir=gemini_stream   | model={}",
+                                                        pid_bg, conv.model
+                                                    ));
+                                                    let ev = json!({
+                                                        "type": "error",
+                                                        "error": {
+                                                            "message": format!("Blocked banned Luna model '{}'", conv.model),
+                                                            "type": "luna_blocked"
+                                                        }
+                                                    });
+                                                    let _ = tx.send(Ok(Bytes::from(format!("event: error\ndata: {}\n\n", ev)))).await;
+                                                    state_bg.finish_request(rec_id, 502, &conv.model);
+                                                    return;
+                                                }
+                                                if !out_bytes.is_empty()
+                                                    && tx.send(Ok(Bytes::from(out_bytes))).await.is_err()
+                                                {
+                                                    state_bg.finish_request_usage(rec_id, 200, &conv.model, usage(&conv));
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break 'gbridge,
+                                    }
+                                }
+                                if !carry.trim().is_empty() {
+                                    let rem = conv.push_line(&carry);
+                                    if !rem.is_empty() {
+                                        let _ = tx.send(Ok(Bytes::from(rem))).await;
+                                    }
+                                }
+                                let tail = conv.finish();
+                                if !tail.is_empty() {
+                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
+                                }
+                                state_bg.finish_request_usage(rec_id, 200, &conv.model, usage(&conv));
                             });
 
                             return Response::builder()
@@ -2702,6 +2855,12 @@ pub async fn proxy_forward(
                                         final_bytes = Bytes::from(vec);
                                     }
                                 }
+                                BridgeMode::Gemini => {
+                                    let wrapped = crate::wire::gemini::answer_to_responses(&val, &sent_model);
+                                    if let Ok(vec) = serde_json::to_vec(&wrapped) {
+                                        final_bytes = Bytes::from(vec);
+                                    }
+                                }
                                 BridgeMode::None => {}
                             }
                         }
@@ -2750,6 +2909,18 @@ pub async fn proxy_forward(
                                     bridge_mode = BridgeMode::Anthropic;
                                     req_body = bridged;
                                     state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                    continue;
+                                }
+                            }
+                            if crate::wire::gemini::is_gemini_endpoint(&base_url) {
+                                if let Some(bridged) = crate::wire::gemini::from_responses(&base_body, &sent_model) {
+                                    bridge_mode = BridgeMode::Gemini;
+                                    req_body = bridged;
+                                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                    trace_line(&format!(
+                                        "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to generateContent (Gemini)",
+                                        cand_pid, status_u16
+                                    ));
                                     continue;
                                 }
                             }
@@ -2808,16 +2979,35 @@ pub async fn proxy_forward(
                         req_body = match bridge_mode {
                             BridgeMode::Chat => responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b),
                             BridgeMode::Anthropic => responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b),
+                            BridgeMode::Gemini => crate::wire::gemini::from_responses(&mapped_b, &sent_model).unwrap_or(mapped_b),
                             BridgeMode::None => mapped_b,
                         };
                         continue;
                     }
 
                     if matches!(status_u16, 401 | 403) {
-                        bad_keys.insert(slot.key.clone());
+                        let active_keys = entry
+                            .keys
+                            .iter()
+                            .map(|k| k.trim())
+                            .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
+                            .count();
+                        if cfg_snap.key_rotation_enabled && active_keys > 1 {
+                            bad_keys.insert(slot.key.clone());
+                            if let Ok(mut m) = slot.meta.lock() {
+                                m.cooldown_until = now_secs()
+                                    + cfg_snap.key_failure_cooldown_seconds as f64;
+                            }
+                            provider_failed = true;
+                            attempt += 1;
+                            trace_line(&format!(
+                                "CREDENTIAL_FAIL  | pid={:<11} | HTTP {} | rotating credential",
+                                cand_pid, status_u16
+                            ));
+                            continue;
+                        }
                         provider_failed = true;
-                        attempt += 1;
-                        continue;
+                        break;
                     }
                     if status_u16 == 429 {
                         provider_failed = true;
@@ -2846,7 +3036,7 @@ pub async fn proxy_forward(
                         {
                             break;
                         }
-                        if active_keys > 1 {
+                        if cfg_snap.key_rotation_enabled && active_keys > 1 {
                             let key_cd = delay.clamp(5.0, cooldown_sec.max(15.0).min(60.0));
                             if let Ok(mut m) = slot.meta.lock() {
                                 m.cooldown_until = now_secs() + key_cd;
@@ -2944,4 +3134,48 @@ pub async fn proxy_forward(
         last_body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bearer(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn an_oauth_credential_is_sent_as_a_bearer_on_every_protocol() {
+        // Responses and Chat Completions.
+        let oauth = build_upstream_headers(&HeaderMap::new(), "oauth:access-token");
+        assert_eq!(bearer(&oauth).as_deref(), Some("Bearer access-token"));
+
+        // Gemini keeps the bearer and drops its own key header; an API key does the opposite.
+        let mut gemini = oauth.clone();
+        apply_gemini_headers(&mut gemini, "oauth:access-token");
+        assert_eq!(bearer(&gemini).as_deref(), Some("Bearer access-token"));
+        assert!(gemini.get("x-goog-api-key").is_none());
+
+        // Anthropic's `x-api-key` is for API keys only.
+        let mut anthropic = HeaderMap::new();
+        apply_anthropic_compat_headers(&mut anthropic, "Bearer:access-token", "messages", "https://relay.example.com", "m");
+        assert_eq!(bearer(&anthropic).as_deref(), Some("Bearer access-token"));
+        assert!(anthropic.get("x-api-key").is_none());
+    }
+
+    #[test]
+    fn an_api_key_goes_in_each_protocols_own_header() {
+        let mut gemini = build_upstream_headers(&HeaderMap::new(), "api-key");
+        apply_gemini_headers(&mut gemini, "api-key");
+        assert_eq!(gemini.get("x-goog-api-key").and_then(|v| v.to_str().ok()), Some("api-key"));
+        assert!(gemini.get(reqwest::header::AUTHORIZATION).is_none());
+
+        let mut anthropic = HeaderMap::new();
+        apply_anthropic_compat_headers(&mut anthropic, "api-key", "messages", "https://relay.example.com", "m");
+        assert_eq!(anthropic.get("x-api-key").and_then(|v| v.to_str().ok()), Some("api-key"));
+        assert!(anthropic.get(reqwest::header::AUTHORIZATION).is_none());
+    }
 }

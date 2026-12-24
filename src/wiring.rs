@@ -82,9 +82,10 @@ pub fn wire_codex(
         if get_user_env_var("EXO_PROXY_KEY").is_empty() {
             set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
         }
-    } else if let Some(first_key) = entry.keys.first() {
-        if !first_key.trim().is_empty() {
-            set_user_env_var(&env_key_name, first_key);
+    } else {
+        let credential = entry.primary_credential();
+        if !credential.is_empty() {
+            set_user_env_var(&env_key_name, crate::config::credential_token(credential));
         }
     }
 
@@ -659,7 +660,9 @@ pub fn wire_gemini_cli(cfg: &ProxyConfig, target_pid: Option<&str>) -> Result<St
     let Some((pid, _, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    let local_url = format!("{}/p/{}/v1", base_local_url(), pid);
+    // Gemini CLI puts `/v1beta/models/<model>:generateContent` after this, and
+    // Exo Switch answers it in Gemini's own format whatever the provider speaks.
+    let local_url = format!("{}/p/{}", base_local_url(), pid);
     let path = gemini_env_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create .gemini dir failed: {}", e))?;
@@ -669,12 +672,17 @@ pub fn wire_gemini_cli(cfg: &ProxyConfig, target_pid: Option<&str>) -> Result<St
         .lines()
         .filter(|l| {
             let t = l.trim();
-            !t.starts_with("OPENAI_BASE_URL=") && !t.starts_with("OPENAI_API_KEY=")
+            // Older versions pointed Gemini CLI at the OpenAI-compatible route,
+            // which it cannot speak.
+            !t.starts_with("OPENAI_BASE_URL=")
+                && !t.starts_with("OPENAI_API_KEY=")
+                && !t.starts_with("GOOGLE_GEMINI_BASE_URL=")
+                && !t.starts_with("GEMINI_API_KEY=")
         })
         .map(|l| l.to_string())
         .collect();
-    lines.push(format!("OPENAI_BASE_URL={}", local_url));
-    lines.push("OPENAI_API_KEY=exo-local-key".to_string());
+    lines.push(format!("GOOGLE_GEMINI_BASE_URL={}", local_url));
+    lines.push("GEMINI_API_KEY=exo-local-key".to_string());
     crate::config::atomic_write_file(&path, format!("{}\n", lines.join("\n")).as_bytes())
         .map_err(|e| format!("write ~/.gemini/.env failed: {}", e))?;
     trace_line(&format!("WIRE_GEMINI     | pid={:<11} | url={}", pid, local_url));

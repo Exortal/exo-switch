@@ -1772,12 +1772,7 @@ pub async fn check_provider_balance(
     client: &reqwest::Client,
     entry: &ProviderEntry,
 ) -> BalanceResult {
-    let key = entry
-        .keys
-        .iter()
-        .map(|k| k.trim())
-        .find(|k| !k.is_empty())
-        .unwrap_or("");
+    let key = crate::config::credential_token(entry.primary_credential());
     if key.is_empty() {
         return BalanceResult {
             ok: false,
@@ -1911,13 +1906,7 @@ pub async fn speedtest_provider_mirrors(
         }
     }
 
-    let key = entry
-        .keys
-        .iter()
-        .map(|k| k.trim())
-        .find(|k| !k.is_empty())
-        .unwrap_or("")
-        .to_string();
+    let key = crate::config::credential_token(entry.primary_credential()).to_string();
 
     let mut handles = Vec::with_capacity(urls.len());
     for (url, is_primary) in urls {
@@ -1992,12 +1981,7 @@ pub async fn verify_model_identity(
     entry: &ProviderEntry,
     model: &str,
 ) -> IdentityCheckResult {
-    let key = entry
-        .keys
-        .iter()
-        .map(|k| k.trim())
-        .find(|k| !k.is_empty())
-        .unwrap_or("");
+    let key = crate::config::credential_token(entry.primary_credential());
     if key.is_empty() {
         return IdentityCheckResult {
             verdict: "error".into(),

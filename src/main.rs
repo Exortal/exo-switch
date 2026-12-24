@@ -2,6 +2,7 @@
 
 mod agents_md;
 mod anti_luna;
+mod wire;
 mod cc_switch;
 mod changelog;
 mod config;
@@ -85,7 +86,7 @@ async fn route_named_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    live::forward(state, Some(provider_id), subpath, method, uri, headers, body).await
+    wire::serve(state, Some(provider_id), subpath, method, uri, headers, body).await
 }
 
 async fn route_default_provider(
@@ -96,7 +97,38 @@ async fn route_default_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    live::forward(state, None, subpath, method, uri, headers, body).await
+    wire::serve(state, None, subpath, method, uri, headers, body).await
+}
+
+async fn route_named_gemini_models(
+    State(state): State<Arc<AppState>>,
+    Path((provider_id, subpath)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    wire::serve(
+        state,
+        Some(provider_id),
+        format!("models/{subpath}"),
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn route_default_gemini_models(
+    State(state): State<Arc<AppState>>,
+    Path(subpath): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    wire::serve(state, None, format!("models/{subpath}"), method, uri, headers, body).await
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +405,8 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "failover_queue": cfg_snap.failover_queue,
             "circuit_failure_threshold": cfg_snap.circuit_failure_threshold,
             "circuit_cooldown_seconds": cfg_snap.circuit_cooldown_seconds,
+            "key_rotation_enabled": cfg_snap.key_rotation_enabled,
+            "key_failure_cooldown_seconds": cfg_snap.key_failure_cooldown_seconds,
             "privacy_filter_enabled": cfg_snap.privacy_filter_enabled,
             "update_repo": resolved_update_repo(&cfg_snap.update_repo),
             "notify_luna": cfg_snap.notify_luna,
@@ -441,6 +475,8 @@ struct SettingsReq {
     failover_queue: Option<Vec<String>>,
     circuit_failure_threshold: Option<u32>,
     circuit_cooldown_seconds: Option<u64>,
+    key_rotation_enabled: Option<bool>,
+    key_failure_cooldown_seconds: Option<u64>,
     privacy_filter_enabled: Option<bool>,
     update_repo: Option<String>,
     notify_luna: Option<bool>,
@@ -493,6 +529,12 @@ async fn api_settings(
         }
         if let Some(v) = req.circuit_cooldown_seconds {
             cfg.circuit_cooldown_seconds = v.clamp(10, 600);
+        }
+        if let Some(v) = req.key_rotation_enabled {
+            cfg.key_rotation_enabled = v;
+        }
+        if let Some(v) = req.key_failure_cooldown_seconds {
+            cfg.key_failure_cooldown_seconds = v.clamp(30, 86_400);
         }
         if let Some(v) = req.notify_luna {
             cfg.notify_luna = v;
@@ -743,7 +785,7 @@ async fn api_save_provider(
             .or_else(|| prev.as_ref().map(|p| p.protocol.clone()))
             .unwrap_or_else(|| "auto".to_string());
         let protocol = match protocol_raw.as_str() {
-            "responses" | "chat_completions" | "anthropic" => protocol_raw,
+            "responses" | "chat_completions" | "anthropic" | "gemini" => protocol_raw,
             _ => "auto".to_string(),
         };
         let mirror_urls = mirrors_opt
@@ -759,7 +801,7 @@ async fn api_save_provider(
             .unwrap_or_default();
 
         let primary_key = keys.first().cloned().unwrap_or_default();
-        let env_pair = (env_key.clone(), primary_key);
+        let env_pair = (env_key.clone(), crate::config::credential_token(&primary_key).to_string());
 
         cfg.providers.insert(
             pid.clone(),
@@ -1098,6 +1140,8 @@ async fn api_import(
         cfg.strict_model_failover = req.config.strict_model_failover;
         cfg.circuit_failure_threshold = req.config.circuit_failure_threshold.clamp(1, 20);
         cfg.circuit_cooldown_seconds = req.config.circuit_cooldown_seconds.clamp(10, 600);
+        cfg.key_rotation_enabled = req.config.key_rotation_enabled;
+        cfg.key_failure_cooldown_seconds = req.config.key_failure_cooldown_seconds.clamp(30, 86_400);
         cfg.privacy_filter_enabled = req.config.privacy_filter_enabled;
         cfg.failover_queue = req
             .config
@@ -1709,6 +1753,12 @@ async fn main() {
         .route("/_api/test-provider/:pid", post(api_test_provider))
         .route("/_api/test-model/:pid", post(api_test_model))
         .route("/_api/test-all", post(api_test_all))
+        .route("/p/:provider_id/v1beta/*subpath", any(route_named_provider))
+        .route("/p/:provider_id/v1alpha/*subpath", any(route_named_provider))
+        .route("/p/:provider_id/models/*subpath", any(route_named_gemini_models))
+        .route("/v1beta/*subpath", any(route_default_provider))
+        .route("/v1alpha/*subpath", any(route_default_provider))
+        .route("/models/*subpath", any(route_default_gemini_models))
         .route("/p/:provider_id/v1/*subpath", any(route_named_provider))
         .route("/v1/*subpath", any(route_default_provider))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))

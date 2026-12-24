@@ -105,8 +105,8 @@ Wire Codex Desktop, Claude Code, OpenCode, Gemini CLI, DeepSeek Harness, and Win
       Never fails over into a dead backup—candidates must pass live model probes, while runtime faults trip an exponential circuit breaker (<code>90s → 6m → 18m → 1h</code>). Auto-check alerts you to new/missing models, outages, and recoveries.
     </td>
     <td width="50%" valign="top">
-      <h3>Universal Claude &amp; DeepSeek Bridge</h3>
-      Run Anthropic (<code>/v1/messages</code>) and DeepSeek (<code>/v1/chat/completions</code>) providers natively inside Codex Desktop through Exo's built-in streaming protocol bridge.
+      <h3>Universal protocol bridges</h3>
+      Run Anthropic (<code>/v1/messages</code>), Gemini (<code>generateContent</code>), and DeepSeek (<code>/v1/chat/completions</code>) providers natively inside Codex Desktop through Exo's built-in streaming protocol bridges.
     </td>
   </tr>
 </table>
@@ -178,7 +178,7 @@ Bring your [CC Switch](https://github.com/farion1231/cc-switch) providers along 
 - the **SQL backup** CC Switch writes under *Settings → Data → Export SQL Backup* (CC Switch 3.10 and newer), or
 - its older **`config.json`** from `~/.cc-switch`.
 
-The file is read by the local proxy and never uploaded. Codex, Claude Code and OpenCode providers come across with their base URL, API keys, wire protocol, default model, static headers and alternate endpoints (as mirror URLs). A field CC Switch has no counterpart for starts at its Exo Switch default, and one Exo Switch has no place for is left behind. Providers already in Exo Switch are never overwritten, and anything that could not be imported is listed with its reason.
+The file is read by the local proxy and never uploaded. Codex, Claude Code, OpenCode and Gemini CLI providers come across with their base URL, credentials, wire protocol, default model, static headers and alternate endpoints (as mirror URLs). A field CC Switch has no counterpart for starts at its Exo Switch default, and one Exo Switch has no place for is left behind. Providers already in Exo Switch are never overwritten, and anything that could not be imported is listed with its reason.
 
 Base URLs that do not end in `/v1`, such as `…/plan/v3`, come across exactly as typed. Every provider has a **URL suffix** (`/v1` by default, under *Edit Provider*): it is what gets appended to the base URL and its mirrors when missing, another path can be set instead, and leaving it blank uses the URL as is.
 
@@ -191,7 +191,13 @@ A harness's `AGENTS.md` tells the model how to work. Exo Switch adds a note laye
 - **Provider AGENTS.md** (*Edit Provider*) is for the endpoint: it stops at 100 turns a session, it drops images over 1 MB, it needs a particular working style to stay under its rate limit.
 - **Model AGENTS.md** (select a model in the catalog, then **Model AGENTS.md**) is for one model's habits: it keeps failing the same task the same way, or it stands in for another model whose response shape it should copy.
 
-Notes are shipped in front of everything else the harness sends, so they come ahead of harness-level `AGENTS.md` on every request that provider or model serves, whichever of the Responses, Chat Completions and Anthropic formats the upstream speaks. On failover, the notes of the provider that actually answers are the ones shipped. A blank note removes it, and models that carry one are marked in the catalog.
+Notes are shipped in front of everything else the harness sends, so they come ahead of harness-level `AGENTS.md` on every request that provider or model serves, whichever of the Responses, Chat Completions, Anthropic, and Gemini formats the upstream speaks. On failover, the notes of the provider that actually answers are the ones shipped. A blank note removes it, and models that carry one are marked in the catalog.
+
+## Multiple credentials and batch actions
+
+Each provider can hold several credentials in one list. Plain entries are API keys. Entries prefixed with `oauth:`, `oauth://` or `bearer:` are OAuth access tokens and are sent as `Authorization: Bearer …`. Exo rotates credentials after an authentication failure or rate limit when **Credential rotation** is enabled in **Wiring & Engine**. A credential that returns 401 or 403 is cooled down for the configured period before it is tried again. The setting applies to API keys and OAuth tokens together.
+
+The checklist button in the provider sidebar turns the list into a multi-select batch view. Tick providers, then use **Scan**, **Test**, or **Remove** together; **All listed** selects the visible rows, or clears them when every visible row is already ticked. **Done** or `Escape` leaves selection mode, and the individual provider controls remain available for smaller runs.
 
 <br />
 
