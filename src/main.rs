@@ -20,10 +20,11 @@ mod wiring;
 
 use crate::anti_luna::is_luna_model;
 use crate::config::{
-    base_local_url, codex_backup_path, codex_config_path, is_auto_start_enabled, load_config,
-    local_host, local_port, normalize_base_url, read_trace_tail, resolve_provider_display_name,
-    resolved_update_repo, save_config, set_auto_start, set_user_env_var, slugify_provider_id,
-    ProviderEntry, ProxyConfig,
+    base_local_url, clean_url_suffix, codex_backup_path, codex_config_path,
+    is_auto_start_enabled, load_config, local_host, local_port, normalize_base_url_with,
+    read_trace_tail, resolve_provider_display_name, resolved_update_repo, save_config,
+    set_auto_start, set_user_env_var, slugify_provider_id, ProviderEntry, ProxyConfig,
+    DEFAULT_URL_SUFFIX,
 };
 use crate::updater::{
     check_latest_release, download_and_stage_update, is_valid_repo_slug, ApplyUpdateReq,
@@ -335,6 +336,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "extra_headers": entry.extra_headers,
                 "protocol": if entry.protocol.is_empty() { "auto" } else { &entry.protocol },
                 "mirror_urls": entry.mirror_urls,
+                "url_suffix": entry.url_suffix,
                 "agents_md": !entry.agents_md.trim().is_empty(),
                 "agents_md_models": entry
                     .model_agents_md
@@ -605,9 +607,15 @@ struct SaveProviderReq {
     mirror_urls: Option<Value>,
     /// Provider-wide AGENTS.md notes. Left out, the provider keeps the ones it has.
     agents_md: Option<String>,
+    /// The path the base URL ends in. Left out, the provider keeps its own.
+    url_suffix: Option<String>,
 }
 
-fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Option<Vec<String>> {
+fn parse_string_lines_or_array(
+    val: Option<Value>,
+    normalize_urls: bool,
+    suffix: &str,
+) -> Option<Vec<String>> {
     let raw: Vec<String> = match val? {
         Value::String(s) => s
             .lines()
@@ -626,7 +634,7 @@ fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Opti
     }
     let mut out = Vec::new();
     for item in raw {
-        let u = normalize_base_url(&item);
+        let u = normalize_base_url_with(&item, suffix);
         if !u.is_empty() && !out.contains(&u) {
             out.push(u);
         }
@@ -639,7 +647,39 @@ async fn api_save_provider(
     Json(req): Json<SaveProviderReq>,
 ) -> Response {
     let name = req.name.trim().to_string();
-    let base_url = normalize_base_url(&req.base_url);
+    let pid = req
+        .id
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| slugify_provider_id(&name));
+
+    // The suffix is what the base URL is expected to end in. Left out, the
+    // provider keeps the one it had.
+    let url_suffix = match req.url_suffix.as_deref() {
+        Some(raw) => match clean_url_suffix(raw) {
+            Ok(suffix) => Some(suffix),
+            Err(message) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "message": message })),
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let url_suffix = url_suffix.unwrap_or_else(|| {
+        state
+            .config_snapshot()
+            .providers
+            .get(&pid)
+            .map(|p| p.url_suffix.clone())
+            .unwrap_or_else(|| DEFAULT_URL_SUFFIX.to_string())
+    });
+
+    let base_url = normalize_base_url_with(&req.base_url, &url_suffix);
     if name.is_empty() || base_url.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -648,8 +688,8 @@ async fn api_save_provider(
             .into_response();
     }
 
-    let keys = parse_string_lines_or_array(req.keys, false).unwrap_or_default();
-    let mirrors_opt = parse_string_lines_or_array(req.mirror_urls, true);
+    let keys = parse_string_lines_or_array(req.keys, false, "").unwrap_or_default();
+    let mirrors_opt = parse_string_lines_or_array(req.mirror_urls, true, &url_suffix);
 
     let mut fallback = req.fallback_model.unwrap_or_default().trim().to_string();
     if is_luna_model(&fallback) {
@@ -669,14 +709,6 @@ async fn api_save_provider(
         },
         None => None,
     };
-
-    let pid = req
-        .id
-        .as_deref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| slugify_provider_id(&name));
 
     let env_sync = state.update_config(|cfg| {
         let prev = cfg.providers.get(&pid).cloned();
@@ -745,6 +777,7 @@ async fn api_save_provider(
                 mirror_urls,
                 agents_md,
                 model_agents_md,
+                url_suffix,
             },
         );
         if cfg.default_provider.is_empty() {
@@ -928,14 +961,16 @@ async fn api_speedtest(
                 let best_url = best.url.clone();
                 state.update_config(|cfg| {
                     if let Some(p) = cfg.providers.get_mut(&pid) {
-                        let old_primary = normalize_base_url(&p.base_url);
+                        let suffix = p.url_suffix().to_string();
+                        let old_primary = p.resolved_base_url();
                         p.base_url = best_url.clone();
-                        p.mirror_urls.retain(|u| normalize_base_url(u) != best_url);
+                        p.mirror_urls
+                            .retain(|u| normalize_base_url_with(u, &suffix) != best_url);
                         if !old_primary.is_empty()
                             && !p
                                 .mirror_urls
                                 .iter()
-                                .any(|u| normalize_base_url(u) == old_primary)
+                                .any(|u| normalize_base_url_with(u, &suffix) == old_primary)
                         {
                             p.mirror_urls.push(old_primary);
                         }
@@ -1045,7 +1080,7 @@ async fn api_import(
             cfg.providers.clear();
         }
         for (pid, mut entry) in req.config.providers {
-            entry.base_url = normalize_base_url(&entry.base_url);
+            entry.base_url = entry.resolved_base_url();
             if entry.base_url.is_empty() {
                 continue;
             }

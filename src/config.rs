@@ -42,7 +42,12 @@ pub fn resolved_update_repo(cfg_repo: &str) -> String {
             return trimmed.to_string();
         }
     }
-    let t = cfg_repo.trim(); if !t.is_empty() { t.to_string() } else { "Exortal/exo-switch".to_string() }
+    let t = cfg_repo.trim();
+    if !t.is_empty() {
+        t.to_string()
+    } else {
+        "Exortal/exo-switch".to_string()
+    }
 }
 
 pub fn base_local_url() -> String {
@@ -78,7 +83,10 @@ pub fn codex_backup_path() -> PathBuf {
 }
 
 pub fn opencode_config_path() -> PathBuf {
-    home_dir().join(".config").join("opencode").join("opencode.json")
+    home_dir()
+        .join(".config")
+        .join("opencode")
+        .join("opencode.json")
 }
 
 pub fn claude_settings_path() -> PathBuf {
@@ -124,6 +132,36 @@ pub struct ProviderEntry {
     /// The same, per model, keyed by model id.
     #[serde(default)]
     pub model_agents_md: BTreeMap<String, String>,
+    /// The path `base_url` ends in. `/v1` unless a provider says otherwise; a
+    /// blank keeps the base URL exactly as typed.
+    #[serde(default = "default_url_suffix")]
+    pub url_suffix: String,
+}
+
+/// What a base URL ends in unless a provider says otherwise.
+pub const DEFAULT_URL_SUFFIX: &str = "/v1";
+
+fn default_url_suffix() -> String {
+    DEFAULT_URL_SUFFIX.to_string()
+}
+
+impl ProviderEntry {
+    /// The suffix this provider's base URL is expected to end in. `/v1` unless
+    /// one was set (the serde default covers configs that predate the field),
+    /// and nothing at all once it was blanked out.
+    pub fn url_suffix(&self) -> &str {
+        self.url_suffix.trim().trim_end_matches('/')
+    }
+
+    /// The base URL every request to this provider starts from.
+    pub fn resolved_base_url(&self) -> String {
+        normalize_base_url_with(&self.base_url, self.url_suffix())
+    }
+
+    /// The same for one of its mirrors, which share the primary's suffix.
+    pub fn resolved_mirror_url(&self, mirror: &str) -> String {
+        normalize_base_url_with(mirror, self.url_suffix())
+    }
 }
 
 fn default_accent() -> String {
@@ -301,7 +339,9 @@ pub fn slugify_provider_id(name: &str) -> String {
     }
 }
 
-pub fn normalize_base_url(url: &str) -> String {
+/// Makes `url` absolute and ends it in `suffix`: the provider's own. A blank
+/// suffix leaves the path alone, so a base URL off `/v1` stays where it is.
+pub fn normalize_base_url_with(url: &str, suffix: &str) -> String {
     let mut u = url.trim().trim_end_matches('/').to_string();
     if u.is_empty() {
         return String::new();
@@ -310,10 +350,32 @@ pub fn normalize_base_url(url: &str) -> String {
     if !low.starts_with("http://") && !low.starts_with("https://") {
         u = format!("https://{}", u);
     }
-    if !u.to_lowercase().ends_with("/v1") {
-        u.push_str("/v1");
+    let suffix = clean_url_suffix(suffix).unwrap_or_default();
+    if !suffix.is_empty() && !u.to_lowercase().ends_with(&suffix.to_lowercase()) {
+        u.push_str(&suffix);
     }
     u
+}
+
+/// A suffix as stored: trimmed, starting with a slash, never ending in one.
+/// Blank is valid and means "append nothing".
+pub fn clean_url_suffix(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim().trim_end_matches('/').to_string();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    if !s.starts_with('/') {
+        s.insert(0, '/');
+    }
+    let bad = s.len() > 64
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || s.contains("://")
+        || s.contains('?')
+        || s.contains('#');
+    if bad {
+        return Err("The URL suffix is a path such as /v1 or /plan/v3, or blank.".to_string());
+    }
+    Ok(s)
 }
 
 pub fn extract_host(url: &str) -> String {
@@ -437,8 +499,8 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
 
 pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
     let path = config_path();
-    let body = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("serialize config failed: {}", e))?;
+    let body =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize config failed: {}", e))?;
     atomic_write_file(&path, format!("{}\n", body).as_bytes())
 }
 
@@ -552,7 +614,11 @@ pub fn resolve_active_provider<'a>(
     }
     if let Some(ep) = explicit_pid {
         if let Some(e) = cfg.providers.get(ep) {
-            return Some((ep.to_string(), e, resolve_provider_display_name(ep, Some(e))));
+            return Some((
+                ep.to_string(),
+                e,
+                resolve_provider_display_name(ep, Some(e)),
+            ));
         }
         for (k, e) in &cfg.providers {
             if k.eq_ignore_ascii_case(ep) {
@@ -579,4 +645,99 @@ pub fn resolve_active_provider<'a>(
         .iter()
         .next()
         .map(|(k, e)| (k.clone(), e, resolve_provider_display_name(k, Some(e))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(fields: serde_json::Value) -> ProviderEntry {
+        serde_json::from_value(fields).unwrap()
+    }
+
+    #[test]
+    fn base_urls_end_in_the_provider_suffix() {
+        // The default: what providers have always had done to them.
+        assert_eq!(
+            normalize_base_url_with("https://relay.example.com", "/v1"),
+            "https://relay.example.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url_with("https://relay.example.com/api/v1/", "/v1"),
+            "https://relay.example.com/api/v1"
+        );
+        assert_eq!(
+            normalize_base_url_with("relay.example.com/v1/", "/v1"),
+            "https://relay.example.com/v1"
+        );
+
+        // Another suffix is ensured the same way.
+        assert_eq!(
+            normalize_base_url_with("https://relay.example.com", "/plan/v3"),
+            "https://relay.example.com/plan/v3"
+        );
+        assert_eq!(
+            normalize_base_url_with("https://relay.example.com/plan/v3", "/plan/v3/"),
+            "https://relay.example.com/plan/v3"
+        );
+
+        // Blank: the URL is used exactly as typed.
+        assert_eq!(
+            normalize_base_url_with("https://relay.example.com/plan/v3", ""),
+            "https://relay.example.com/plan/v3"
+        );
+        assert_eq!(
+            normalize_base_url_with("https://relay.example.com", "  "),
+            "https://relay.example.com"
+        );
+        assert_eq!(normalize_base_url_with("  ", "/v1"), "");
+    }
+
+    #[test]
+    fn a_missing_suffix_is_the_default_and_a_blank_one_is_not() {
+        // A config written before the field existed.
+        let old = entry(json!({ "name": "A", "base_url": "https://a.example.com" }));
+        assert_eq!((old.url_suffix.as_str(), old.url_suffix()), ("/v1", "/v1"));
+        assert_eq!(old.resolved_base_url(), "https://a.example.com/v1");
+
+        // Blanked out on purpose: nothing is ever appended.
+        let blank = entry(json!({
+            "name": "B",
+            "base_url": "https://b.example.com/plan/v3",
+            "url_suffix": ""
+        }));
+        assert_eq!(blank.url_suffix(), "");
+        assert_eq!(blank.resolved_base_url(), "https://b.example.com/plan/v3");
+        assert_eq!(
+            blank.resolved_mirror_url("https://m.example.com/plan/v3/"),
+            "https://m.example.com/plan/v3"
+        );
+
+        // Mirrors share the primary's suffix.
+        let custom = entry(
+            json!({ "name": "C", "base_url": "https://c.example.com/paas/v4", "url_suffix": "/v4" }),
+        );
+        assert_eq!(
+            custom.resolved_mirror_url("https://m.example.com/paas"),
+            "https://m.example.com/paas/v4"
+        );
+    }
+
+    #[test]
+    fn suffixes_are_cleaned_or_rejected() {
+        assert_eq!(clean_url_suffix(" v1/ ").unwrap(), "/v1");
+        assert_eq!(clean_url_suffix("/plan/v3").unwrap(), "/plan/v3");
+        assert_eq!(clean_url_suffix("///").unwrap(), "");
+        for bad in [
+            "/two words",
+            "/v1?x=1",
+            "/v1#f",
+            "https://x.example.com",
+            "/a\nb",
+        ] {
+            assert!(clean_url_suffix(bad).is_err(), "{bad:?}");
+        }
+        assert!(clean_url_suffix(&format!("/{}", "a".repeat(80))).is_err());
+    }
 }

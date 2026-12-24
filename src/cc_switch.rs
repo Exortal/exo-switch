@@ -14,8 +14,9 @@
 //! alternate endpoints are carried over.
 
 use crate::config::{
-    derive_name_from_url, extract_host, get_user_env_var, normalize_base_url,
+    derive_name_from_url, extract_host, get_user_env_var, normalize_base_url_with,
     resolve_provider_display_name, slugify_provider_id, ProviderEntry, ProxyConfig,
+    DEFAULT_URL_SUFFIX,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -730,8 +731,8 @@ enum Skip {
     UnreadableCodexConfig,
     /// No base URL to route to.
     NoBaseUrl,
-    /// Exo Switch appends `/v1` to every base URL, so anything else would be
-    /// routed to a different endpoint than CC Switch used.
+    /// The endpoint has a shape Exo Switch cannot call, such as a Claude
+    /// provider whose full URL is not a `/messages` one.
     UnsupportedBaseUrl(String),
     /// Nothing to authenticate with: OAuth and sign-in providers keep no static key.
     NoApiKey,
@@ -773,6 +774,8 @@ struct Partial {
     default_model: String,
     extra_headers: BTreeMap<String, String>,
     mirror_urls: Vec<String>,
+    /// Set only when the provider's base URL is not a `/v1` one.
+    url_suffix: Option<String>,
 }
 
 /// `value` when it is a non-empty string.
@@ -1066,6 +1069,16 @@ fn from_opencode(p: &CcProvider) -> Result<Partial, Skip> {
     Ok(out)
 }
 
+/// Whether an endpoint clearly sits on a path other than `/v1`, such as
+/// `https://host/plan/v3`. A bare host does not: `/v1` is simply appended.
+fn sits_on_another_path(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower
+        .splitn(4, '/')
+        .nth(3)
+        .is_some_and(|_| !lower.ends_with("/v1"))
+}
+
 /// Everything CC Switch knows about one provider, or why it cannot be imported.
 fn convert(p: &CcProvider) -> Result<Partial, Skip> {
     if !p.settings.is_object() {
@@ -1097,32 +1110,26 @@ fn convert(p: &CcProvider) -> Result<Partial, Skip> {
         return Err(Skip::NoApiKey);
     }
 
-    // Exo Switch appends `/v1` to every base URL. Claude Code does the same in
-    // front of its `/messages`, so any shape still lands on the same endpoint.
-    // Codex and OpenCode call `<base_url>/responses` and `/chat/completions`
-    // directly, so only a `/v1` base survives that unchanged.
-    let raw = out.base_url.trim().trim_end_matches('/');
+    // Exo Switch ends every base URL in a suffix, `/v1` by default. Claude Code
+    // puts `/v1` in front of its own `/messages`, so the default fits any base
+    // URL it has. Codex and OpenCode call `<base_url>/responses` and
+    // `/chat/completions` directly: when their base URL is not a `/v1` one, it
+    // is kept exactly as written.
+    let raw = out.base_url.trim().trim_end_matches('/').to_string();
     if raw.is_empty() {
         return Err(Skip::NoBaseUrl);
     }
-    let routable = |url: &str| {
-        p.app == "claude"
-            || url
-                .trim()
-                .trim_end_matches('/')
-                .to_ascii_lowercase()
-                .ends_with("/v1")
-    };
-    if !routable(raw) {
-        return Err(Skip::UnsupportedBaseUrl(raw.to_string()));
-    }
-    out.base_url = normalize_base_url(raw);
+    let on_v1 = p.app == "claude" || raw.to_ascii_lowercase().ends_with("/v1");
+    let suffix = if on_v1 { DEFAULT_URL_SUFFIX } else { "" };
+    out.url_suffix = (!on_v1).then(String::new);
+    out.base_url = normalize_base_url_with(&raw, suffix);
     out.mirror_urls = Vec::new();
     for url in &p.endpoints {
-        if !routable(url) {
+        let raw = url.trim().trim_end_matches('/');
+        if on_v1 && p.app != "claude" && sits_on_another_path(raw) {
             continue;
         }
-        let normalized = normalize_base_url(url);
+        let normalized = normalize_base_url_with(raw, suffix);
         if !normalized.is_empty()
             && normalized != out.base_url
             && !out.mirror_urls.contains(&normalized)
@@ -1144,6 +1151,9 @@ impl Partial {
         put("name", Value::String(name));
         put("sub", Value::String(format!("{host} - Custom")));
         put("base_url", Value::String(self.base_url));
+        if let Some(suffix) = &self.url_suffix {
+            put("url_suffix", Value::String(suffix.clone()));
+        }
         if !self.env_key.is_empty() {
             put("env_key", Value::String(self.env_key));
         }
@@ -1245,7 +1255,7 @@ pub fn merge_into(cfg: &mut ProxyConfig, providers: &[CcProvider]) -> ImportRepo
     let mut routed: HashMap<String, String> = cfg
         .providers
         .iter()
-        .map(|(pid, e)| (normalize_base_url(&e.base_url), pid.clone()))
+        .map(|(pid, e)| (e.resolved_base_url(), pid.clone()))
         .filter(|(url, _)| !url.is_empty())
         .collect();
     let mut created: HashSet<String> = HashSet::new();
@@ -1280,7 +1290,10 @@ pub fn merge_into(cfg: &mut ProxyConfig, providers: &[CcProvider]) -> ImportRepo
             })
         };
 
-        let url = normalize_base_url(&partial.base_url);
+        let url = normalize_base_url_with(
+            &partial.base_url,
+            partial.url_suffix.as_deref().unwrap_or(DEFAULT_URL_SUFFIX),
+        );
         if let Some(pid) = routed.get(&url).cloned() {
             if created.contains(&pid) {
                 skipped(
@@ -1680,12 +1693,14 @@ INSERT INTO providers(id, app_type, name, settings_config) VALUES ('p2', 'openco
     fn providers_exo_switch_cannot_route_are_skipped_with_the_reason() {
         let with =
             |app: &str, settings: Value, meta: Value| convert(&provider(app, settings, meta));
-        // Codex calls `<base_url>/responses`, so only a `/v1` base survives Exo Switch's own `/v1`.
+        // A Claude endpoint stored as a full URL that is no `/messages` one.
         assert_eq!(
-            convert(&codex("Plan", "https://relay.example.com/plan/v3")),
-            Err(Skip::UnsupportedBaseUrl(
-                "https://relay.example.com/plan/v3".into()
-            ))
+            with(
+                "claude",
+                json!({ "env": { "ANTHROPIC_AUTH_TOKEN": "k", "ANTHROPIC_BASE_URL": "https://relay.example.com" } }),
+                json!({ "isFullUrl": true })
+            ),
+            Err(Skip::UnsupportedBaseUrl("https://relay.example.com".into()))
         );
         assert_eq!(
             with(
@@ -1876,12 +1891,43 @@ INSERT INTO providers(id, app_type, name, settings_config) VALUES ('p2', 'openco
         assert_eq!(
             e.mirror_urls,
             ["https://mirror.example.com/v1"],
-            "neither the primary nor an unroutable endpoint is a mirror"
+            "neither the primary nor an endpoint on another path is a mirror"
         );
         // Nothing CC Switch has no say in differs from a hand-added provider.
         assert_eq!(
             (e.sub.as_str(), e.accent.as_str(), e.fallback_model.as_str()),
             ("relay.example.com - Custom", "#E86A33", "")
+        );
+    }
+
+    #[test]
+    fn base_urls_off_v1_import_exactly_as_written() {
+        // Codex calls `<base_url>/responses` itself, so `plan/v3` is the whole path.
+        let plan = convert(&codex("Plan", "https://relay.example.com/plan/v3/")).unwrap();
+        assert_eq!(plan.base_url, "https://relay.example.com/plan/v3");
+        assert_eq!(plan.url_suffix.as_deref(), Some(""));
+        // A `/v1` base keeps the default.
+        let plain = convert(&codex("Plain", "https://relay.example.com/v1")).unwrap();
+        assert_eq!(plain.base_url, "https://relay.example.com/v1");
+        assert_eq!(plain.url_suffix, None);
+
+        let mut cfg = ProxyConfig::default();
+        let mut p = codex("Plan", "https://relay.example.com/plan/v3");
+        p.endpoints = vec![
+            "https://mirror.example.com/plan/v3".into(),
+            "https://other.example.com/v1".into(),
+        ];
+        merge_into(&mut cfg, &[p]);
+        let e = &cfg.providers["plan"];
+        assert_eq!(e.url_suffix, "", "blank, so nothing is ever appended");
+        assert_eq!(e.resolved_base_url(), "https://relay.example.com/plan/v3");
+        // Alternate endpoints come across exactly as CC Switch listed them.
+        assert_eq!(
+            e.mirror_urls,
+            [
+                "https://mirror.example.com/plan/v3",
+                "https://other.example.com/v1",
+            ]
         );
     }
 

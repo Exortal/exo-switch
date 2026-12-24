@@ -243,6 +243,7 @@ pub fn set_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_URL_SUFFIX;
     use crate::features::{responses_to_anthropic_messages, responses_to_chat_completions};
     use std::collections::BTreeMap;
 
@@ -259,6 +260,7 @@ mod tests {
             extra_headers: BTreeMap::new(),
             protocol: "auto".into(),
             mirror_urls: Vec::new(),
+            url_suffix: DEFAULT_URL_SUFFIX.to_string(),
             agents_md: agents_md.into(),
             model_agents_md: models
                 .iter()

@@ -493,6 +493,8 @@
   .wire-card code { font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--bg-input); padding: 1px 5px; border-radius: 4px; }
   .settings-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; padding: 15px; }
   .field label { display: block; font-size: 11.5px; color: var(--text-2); font-weight: 500; margin-bottom: 5px; }
+  .field-hint { font-size: 11px; color: var(--text-3); line-height: 1.5; margin-top: 5px; }
+  .field-hint code { font-family: var(--mono); color: var(--text-2); }
   .field input, .field textarea {
     width: 100%; background: var(--bg-input); border: 1px solid var(--line); border-radius: 6px;
     color: var(--text); padding: 7px 10px; font-size: 12px; font-family: var(--mono); outline: none;
@@ -1738,7 +1740,8 @@
       </div>
       <div class="field"><label>Provider Name</label><input id="fName" placeholder="e.g. 12ZX, Claude, DeepSeek, Custom Relay" /></div>
       <div class="field"><label>Subtitle / Note</label><input id="fSub" placeholder="e.g. api.example.com - Relay" /></div>
-      <div class="field"><label>API Base URL (auto-appends /v1)</label><input id="fUrl" placeholder="https://api.example.com/v1" /></div>
+      <div class="field"><label>API Base URL</label><input id="fUrl" placeholder="https://api.example.com/v1" /></div>
+      <div class="field"><label>URL Suffix</label><input id="fSuffix" placeholder="/v1" /><div class="field-hint">Appended to the base URL and its mirrors when missing. Nearly every provider uses <code>/v1</code>; set another path such as <code>/plan/v3</code>, or leave this blank to use the base URL exactly as typed.</div></div>
       <div class="field"><label>Environment Variable Key Name</label><input id="fEnv" placeholder="MY_PROVIDER_API_KEY" /></div>
       <div class="field">
         <label>Accent Color</label>
@@ -3343,6 +3346,7 @@ function openDrawer() {
   document.getElementById('drawerTitle').textContent = 'Add Provider';
   KeyList.load([]);
   ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders','fAgentsMd'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('fSuffix').value = '/v1';
   document.getElementById('fProtocol').value = 'auto';
   drawerAccent = '#E86A33'; renderSwatches();
   document.body.classList.add('modal-open');
@@ -3357,6 +3361,7 @@ async function editSelected() {
   document.getElementById('fName').value = p.name || '';
   document.getElementById('fSub').value = p.sub || '';
   document.getElementById('fUrl').value = p.base_url || '';
+  document.getElementById('fSuffix').value = p.url_suffix ?? '/v1';
   document.getElementById('fEnv').value = p.env_key || '';
   KeyList.load(p.keys || []);
   document.getElementById('fDefModel').value = p.default_model || '';
@@ -3388,6 +3393,7 @@ async function saveProvider() {
     name: document.getElementById('fName').value.trim(),
     sub: document.getElementById('fSub').value.trim(),
     base_url: document.getElementById('fUrl').value.trim(),
+    url_suffix: document.getElementById('fSuffix').value.trim(),
     env_key: document.getElementById('fEnv').value.trim(),
     accent: drawerAccent,
     keys: document.getElementById('fKeys').value,

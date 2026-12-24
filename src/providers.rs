@@ -274,6 +274,7 @@ pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
                     mirror_urls: Vec::new(),
                     agents_md: String::new(),
                     model_agents_md: BTreeMap::new(),
+                    url_suffix: crate::config::DEFAULT_URL_SUFFIX.to_string(),
                 },
             );
         }

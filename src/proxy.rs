@@ -3,7 +3,7 @@ use crate::anti_luna::{
     scan_sse_lines, strip_luna_from_models_json,
 };
 use crate::config::{
-    normalize_base_url, resolve_active_provider, resolve_provider_display_name, trace_line,
+    resolve_active_provider, resolve_provider_display_name, trace_line,
     ProviderEntry, ProxyConfig,
 };
 use crate::features::{
@@ -1581,7 +1581,7 @@ pub async fn proxy_forward(
             .into_response();
     };
 
-    let primary_base = normalize_base_url(&primary_entry.base_url);
+    let primary_base = primary_entry.resolved_base_url();
     if primary_base.is_empty() || !primary_entry.keys.iter().any(|k| !k.trim().is_empty()) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1696,7 +1696,7 @@ pub async fn proxy_forward(
         let Some(entry) = cfg_snap.providers.get(cand_pid) else {
             continue;
         };
-        let base_url = normalize_base_url(&entry.base_url);
+        let base_url = entry.resolved_base_url();
         if base_url.is_empty() || !entry.keys.iter().any(|k| !k.trim().is_empty()) {
             continue;
         }

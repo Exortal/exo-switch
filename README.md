@@ -180,6 +180,8 @@ Bring your [CC Switch](https://github.com/farion1231/cc-switch) providers along 
 
 The file is read by the local proxy and never uploaded. Codex, Claude Code and OpenCode providers come across with their base URL, API keys, wire protocol, default model, static headers and alternate endpoints (as mirror URLs). A field CC Switch has no counterpart for starts at its Exo Switch default, and one Exo Switch has no place for is left behind. Providers already in Exo Switch are never overwritten, and anything that could not be imported is listed with its reason.
 
+Base URLs that do not end in `/v1`, such as `…/plan/v3`, come across exactly as typed. Every provider has a **URL suffix** (`/v1` by default, under *Edit Provider*): it is what gets appended to the base URL and its mirrors when missing, another path can be set instead, and leaving it blank uses the URL as is.
+
 <br />
 
 ## AGENTS.md per Provider and per Model

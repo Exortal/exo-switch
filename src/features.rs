@@ -8,7 +8,7 @@
 
 use crate::anti_luna::{extract_model_from_value, is_luna_model};
 use crate::config::{
-    delete_user_env_var, get_user_env_var, normalize_base_url, trace_line, usage_stats_path,
+    delete_user_env_var, get_user_env_var, trace_line, usage_stats_path,
     ProviderEntry, ProxyConfig,
 };
 use crate::probe::ProviderProbeState;
@@ -258,7 +258,7 @@ pub fn pick_failover_candidates(
         let Some(entry) = cfg.providers.get(&bpid) else {
             continue;
         };
-        if normalize_base_url(&entry.base_url).is_empty()
+        if entry.resolved_base_url().is_empty()
             || !entry.keys.iter().any(|k| !k.trim().is_empty())
         {
             continue;
@@ -1786,8 +1786,11 @@ pub async fn check_provider_balance(
             detail: "Add an API key first to check balance.".into(),
         };
     }
-    let base = normalize_base_url(&entry.base_url);
-    let root = base.trim_end_matches("/v1").trim_end_matches('/');
+    let base = entry.resolved_base_url();
+    let root = base
+        .strip_suffix(entry.url_suffix())
+        .unwrap_or(&base)
+        .trim_end_matches('/');
     let candidates = [
         format!("{}/dashboard/billing/credit_grants", base),
         format!("{}/v1/dashboard/billing/credit_grants", root),
@@ -1896,13 +1899,13 @@ pub async fn speedtest_provider_mirrors(
     client: &reqwest::Client,
     entry: &ProviderEntry,
 ) -> Vec<MirrorSpeedResult> {
-    let primary = normalize_base_url(&entry.base_url);
+    let primary = entry.resolved_base_url();
     let mut urls: Vec<(String, bool)> = Vec::new();
     if !primary.is_empty() {
         urls.push((primary.clone(), true));
     }
     for m in &entry.mirror_urls {
-        let norm = normalize_base_url(m);
+        let norm = entry.resolved_mirror_url(m);
         if !norm.is_empty() && !urls.iter().any(|(u, _)| u == &norm) {
             urls.push((norm, false));
         }
@@ -2006,7 +2009,7 @@ pub async fn verify_model_identity(
         };
     }
 
-    let base = normalize_base_url(&entry.base_url);
+    let base = entry.resolved_base_url();
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let mut hdrs = reqwest::header::HeaderMap::new();
     if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key)) {

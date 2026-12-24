@@ -1,4 +1,4 @@
-use crate::config::{normalize_base_url, ProviderEntry};
+use crate::config::ProviderEntry;
 use crate::proxy::{apply_provider_headers, AppState};
 use crate::wiring::read_codex_root_value;
 use chrono::Local;
@@ -379,7 +379,7 @@ pub async fn test_single_model_raw(
     model_name: &str,
 ) -> ModelProbeResult {
     let m = model_name.trim().to_string();
-    let base = normalize_base_url(&entry.base_url);
+    let base = entry.resolved_base_url();
     let base_clean = base.trim_end_matches('/');
     let base_l = base_clean.to_ascii_lowercase();
     let m_l = m.to_ascii_lowercase();
@@ -692,7 +692,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         return;
     }
 
-    let base = normalize_base_url(&entry.base_url);
+    let base = entry.resolved_base_url();
     let url = format!("{}/models", base.trim_end_matches('/'));
     let m_res = invoke_relay_request(
         &state.client,
@@ -969,7 +969,7 @@ pub async fn test_provider_models(state: Arc<AppState>, pid: String, run_id: u64
     push_probe_state(&state, &pid);
 
     if models_to_test.is_empty() {
-        let base = normalize_base_url(&entry.base_url);
+        let base = entry.resolved_base_url();
         let url = format!("{}/models", base.trim_end_matches('/'));
         let m_res = invoke_relay_request(
             &state.client,

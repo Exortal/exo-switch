@@ -5,6 +5,7 @@
 ### New
 - **Import from CC Switch**: bring providers over from a CC Switch SQL backup or its legacy `config.json` — base URL, API keys, wire protocol, default model, headers and alternate endpoints — without overwriting existing providers
 - **AGENTS.md per provider and per model**: notes about an endpoint's limits or a model's habits, shipped ahead of your harness's own `AGENTS.md` on every request — across Responses, Chat Completions and Anthropic formats, and on failover
+- **URL suffix per provider**: base URLs on paths other than `/v1` (such as `/plan/v3`) are used exactly as typed instead of getting `/v1` appended, and import from CC Switch that way
 
 ### Fixed
 - Choosing "Anthropic /v1/messages" as a provider's protocol now survives saving the provider
