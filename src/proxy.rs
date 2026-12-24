@@ -1723,6 +1723,30 @@ pub async fn proxy_forward(
         };
         let mut base_body = req_body.clone();
 
+        // Operator notes about this provider or model go in front of everything
+        // the harness sends. They are added here, before any bridging, so that
+        // every protocol carries them in its own prompt slot.
+        if track_inference {
+            if let Some(notes) = crate::agents_md::compose(entry, &selected_model, &sent_model) {
+                let format = crate::agents_md::WireFormat::from_subpath(clean_sub);
+                if let Some(with_notes) =
+                    crate::agents_md::inject(&base_body, format, &notes.text)
+                {
+                    base_body = with_notes;
+                    req_body = base_body.clone();
+                    let scope = match (&notes.model, notes.provider) {
+                        (Some(model), true) => format!("provider + model {model}"),
+                        (Some(model), false) => format!("model {model}"),
+                        (None, _) => "provider".to_string(),
+                    };
+                    trace_line(&format!(
+                        "AGENTS_MD       | pid={:<11} | shipped {} notes ahead of the harness prompt",
+                        cand_pid, scope
+                    ));
+                }
+            }
+        }
+
         let base_l = base_url.to_ascii_lowercase();
         let mut bridge_mode = if track_inference && clean_sub.eq_ignore_ascii_case("responses") {
             if entry.protocol.eq_ignore_ascii_case("anthropic")

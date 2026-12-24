@@ -272,6 +272,8 @@ pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
                     extra_headers,
                     protocol: "auto".to_string(),
                     mirror_urls: Vec::new(),
+                    agents_md: String::new(),
+                    model_agents_md: BTreeMap::new(),
                 },
             );
         }

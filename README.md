@@ -182,6 +182,17 @@ The file is read by the local proxy and never uploaded. Codex, Claude Code and O
 
 <br />
 
+## AGENTS.md per Provider and per Model
+
+A harness's `AGENTS.md` tells the model how to work. Exo Switch adds a note layer for what the harness cannot know: the route a request takes.
+
+- **Provider AGENTS.md** (*Edit Provider*) is for the endpoint: it stops at 100 turns a session, it drops images over 1 MB, it needs a particular working style to stay under its rate limit.
+- **Model AGENTS.md** (select a model in the catalog, then **Model AGENTS.md**) is for one model's habits: it keeps failing the same task the same way, or it stands in for another model whose response shape it should copy.
+
+Notes are shipped in front of everything else the harness sends, so they come ahead of harness-level `AGENTS.md` on every request that provider or model serves, whichever of the Responses, Chat Completions and Anthropic formats the upstream speaks. On failover, the notes of the provider that actually answers are the ones shipped. A blank note removes it, and models that carry one are marked in the catalog.
+
+<br />
+
 ## Build from Source
 
 **Prerequisites:** Windows 10/11 x64, [Rust (MSVC)](https://rustup.rs), and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only needed to build the `.exe` installer).

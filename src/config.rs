@@ -117,6 +117,13 @@ pub struct ProviderEntry {
     /// Optional mirror base URLs for multi-mirror speedtest
     #[serde(default)]
     pub mirror_urls: Vec<String>,
+    /// Notes about this provider, shipped ahead of the harness's own AGENTS.md
+    /// on every request it serves.
+    #[serde(default)]
+    pub agents_md: String,
+    /// The same, per model, keyed by model id.
+    #[serde(default)]
+    pub model_agents_md: BTreeMap<String, String>,
 }
 
 fn default_accent() -> String {

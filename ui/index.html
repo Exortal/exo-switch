@@ -372,7 +372,7 @@
   }
   .models-title { font-size: 12px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 6px; }
   .models-count { font-family: var(--mono); font-size: 11px; color: var(--text-3); font-weight: 400; }
-  .models-tools { display: flex; align-items: center; gap: 5px; }
+  .models-tools { display: flex; align-items: center; justify-content: flex-end; gap: 5px; flex-wrap: wrap; }
   .models-tools input {
     background: var(--bg-input); border: 1px solid var(--line); border-radius: 5.5px;
     color: var(--text); font-size: 11.5px; padding: 4px 8px; width: 165px; outline: none;
@@ -394,6 +394,8 @@
   .mchip.st-warn { border-color: rgba(234, 179, 8, 0.34); }
   .mchip.st-err { border-color: rgba(239, 68, 68, 0.28); }
   .mchip.st-test { border-color: rgba(59, 130, 246, 0.4); }
+  .mnote { width: 13px; height: 13px; flex-shrink: 0; color: var(--brand); }
+  .mnote svg { width: 13px; height: 13px; display: block; }
   .mdot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); flex-shrink: 0; }
   .st-ok .mdot { background: var(--green); }
   .st-warn .mdot { background: var(--amber); }
@@ -1191,6 +1193,7 @@
                 Models <span class="models-count" id="modelsCount">(0 listed)</span>
               </div>
               <div class="models-tools">
+                <button class="btn btn-sm" id="btnModelAgents" onclick="editModelAgents()" disabled title="AGENTS.md note shipped ahead of your harness's AGENTS.md for the selected model">Model AGENTS.md</button>
                 <button class="btn btn-sm" id="mflt-all" onclick="setModelFilter('all')">All</button>
                 <button class="btn btn-sm" id="mflt-ok" onclick="setModelFilter('ok')">Live OK</button>
                 <button class="btn btn-sm" id="mflt-fail" onclick="setModelFilter('fail')">Failed</button>
@@ -1755,6 +1758,7 @@
       </div>
       <div class="field"><label>Mirror Base URLs (optional, one per line for Speedtest)</label><textarea id="fMirrors" rows="2" placeholder="https://mirror1.example.com/v1&#10;https://mirror2.example.com/v1"></textarea></div>
       <div class="field"><label>Extra Headers (one per line as Header: Value)</label><textarea id="fHeaders" rows="3" placeholder="X-ExosAI-Client: codex"></textarea></div>
+      <div class="field"><label>Provider AGENTS.md (shipped before your harness's AGENTS.md)</label><textarea id="fAgentsMd" rows="6" placeholder="# This relay&#10;- Stops at 100 turns a session: wrap up by turn 90.&#10;- Drops images over 1 MB: describe them in text instead of attaching them."></textarea></div>
     </div>
     <div class="modal-foot">
       <button class="btn" onclick="closeDrawer()">Cancel</button>
@@ -1788,6 +1792,24 @@
  <button class="btn btn-sm btn-ghost" onclick="closeCcSwitchReport()">Close</button>
  </div>
  <div class="modal-body scroll" id="ccImportBody" style="overflow:auto"></div>
+ </div>
+</div>
+
+<!-- Model AGENTS.md Modal -->
+<div class="overlay overlay-center" id="modelAgentsBg" onclick="if(event.target===this)closeModelAgents()">
+ <div class="modal" style="max-width:620px;height:auto;max-height:82vh">
+ <div class="modal-head">
+ <h3 id="modelAgentsTitle">Model AGENTS.md</h3>
+ <button class="btn btn-sm btn-ghost" onclick="closeModelAgents()">Close</button>
+ </div>
+ <div class="modal-body">
+ <div class="field"><textarea id="modelAgentsText" rows="12" placeholder="# This model&#10;- Keeps forgetting the changelog: check it before declaring a task done."></textarea></div>
+ <div style="font-size:11.5px;color:var(--text-3);line-height:1.5">Shipped before your harness's AGENTS.md on every request this model serves. Use it for what the harness cannot know: a mistake it keeps repeating, or a response shape it should copy from another model. Leave it blank to remove the note.</div>
+ </div>
+ <div class="modal-foot">
+ <button class="btn btn-ghost" onclick="saveModelAgents(true)">Remove Note</button>
+ <button class="btn btn-primary" onclick="saveModelAgents(false)">Save Note</button>
+ </div>
  </div>
 </div>
 
@@ -2091,6 +2113,7 @@ function patchModelsInPlace(p) {
   const pr = p.probe || {};
   const models = pr.models || [];
   const resMap = pr.model_results || {};
+  const noted = new Set((p.agents_md_models || []).map(m => m.toLowerCase()));
   const q = (document.getElementById('txtModelFilter').value || '').trim();
   const sig = `${p.id}|${models.length}|${models[0] || ''}|${models[models.length - 1] || ''}`;
   if (modelFilter !== 'all' || q || sig !== renderedModelsSig) { renderModels(); return; }
@@ -2118,6 +2141,8 @@ function patchModelsInPlace(p) {
       if (!tagEl) { tagEl = document.createElement('span'); tagEl.className = 'mtag'; chip.appendChild(tagEl); }
       if (tagEl.textContent !== tag) tagEl.textContent = tag;
     } else if (tagEl) tagEl.remove();
+    // A note is the one thing that can change while the catalog stays the same.
+    if (noted.has(m.toLowerCase()) !== !!chip.querySelector('.mnote')) { renderModels(); return; }
   }
 }
 
@@ -2150,6 +2175,7 @@ document.getElementById('modelsGrid').addEventListener('click', (e) => {
     el.setAttribute('aria-selected', el.dataset?.model === selectedModel);
   }
   document.getElementById('btnTestModel').disabled = !selectedModel;
+  document.getElementById('btnModelAgents').disabled = !selectedModel;
   renderInspector(true);
 });
 
@@ -2230,6 +2256,7 @@ function renderInspector(inPlaceModels = false) {
   if (inPlaceModels) patchModelsInPlace(p); else renderModels();
 }
 
+const MODEL_NOTE_ICON = '<i class="mnote" title="Has an AGENTS.md note" aria-label="Has an AGENTS.md note"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 1.75h5.5L13 5.25v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1Z"/><path d="M9.5 1.75v3.5H13M5.5 8.5h5M5.5 11h3"/></svg></i>';
 function renderModels() {
   const p = S.providers.find(x => x.id === selectedPid);
   const grid = document.getElementById('modelsGrid');
@@ -2237,6 +2264,7 @@ function renderModels() {
   const pr = p.probe || {};
   const models = pr.models || [];
   const resMap = pr.model_results || {};
+  const noted = new Set((p.agents_md_models || []).map(m => m.toLowerCase()));
   const q = (document.getElementById('txtModelFilter').value || '').trim().toLowerCase();
 
   const okCount = Object.values(resMap).filter(r => r.state === 'ok').length;
@@ -2263,6 +2291,7 @@ function renderModels() {
       : (pr.state === 'scanning' ? 'Fetching /v1/models catalog...' : 'No models listed yet. Click Refresh or Scan Catalogs.');
     grid.innerHTML = `<div style="color:var(--text-3);font-size:12px;padding:6px">${esc(msg)}</div>`;
     document.getElementById('btnTestModel').disabled = true;
+    document.getElementById('btnModelAgents').disabled = true;
     return;
   }
   renderedModelsSig = `${p.id}|${models.length}|${models[0] || ''}|${models[models.length - 1] || ''}`;
@@ -2291,6 +2320,7 @@ function renderModels() {
       <div class="mchip ${stCls} ${isSel ? 'selected' : ''}" role="option" aria-selected="${isSel}" tabindex="0" title="${esc(m)}" data-model="${esc(m)}">
         <span class="mico">${brandIcon(modelFamily(m).id, 17)}<i class="mdot"></i></span>
         <span>${esc(m)}</span>
+        ${noted.has(m.toLowerCase()) ? MODEL_NOTE_ICON : ''}
         ${tag ? `<span class="mtag">${esc(tag)}</span>` : ''}
       </div>` };
   });
@@ -2300,6 +2330,7 @@ function renderModels() {
     (order.length > 1 && family === 'all' ? `<h4 class="mgroup">${f.name}</h4>` : '') + byFam.get(f.id).join('')
   ).join('') || '<div class="mnone">No models match.</div>';
   document.getElementById('btnTestModel').disabled = !hasSel || !p.key_count;
+  document.getElementById('btnModelAgents').disabled = !hasSel;
 }
 
 function fmtTok(n) {
@@ -3168,6 +3199,32 @@ function closeCcSwitchReport() {
   document.body.classList.remove('modal-open');
   document.getElementById('ccImportBg').classList.remove('open');
 }
+async function editModelAgents() {
+  if (!selectedPid || !selectedModel) return;
+  const r = await fetch('/_api/provider/' + encodeURIComponent(selectedPid));
+  const d = await r.json();
+  const notes = d.model_agents_md || {};
+  const stored = Object.keys(notes).find(k => k.toLowerCase() === selectedModel.toLowerCase());
+  const p = S.providers.find(x => x.id === selectedPid);
+  document.getElementById('modelAgentsTitle').textContent = `AGENTS.md for ${selectedModel} on ${p?.name || selectedPid}`;
+  document.getElementById('modelAgentsText').value = stored ? notes[stored] : '';
+  document.body.classList.add('modal-open');
+  document.getElementById('modelAgentsBg').classList.add('open');
+  document.getElementById('modelAgentsText').focus();
+}
+async function saveModelAgents(remove) {
+  const text = remove ? '' : document.getElementById('modelAgentsText').value;
+  const r = await fetch(`/_api/provider/${encodeURIComponent(selectedPid)}/agents-md`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ model: selectedModel, text }) });
+  const d = await r.json();
+  if (!d.ok) { toast(d.message || 'Could not save the note'); return; }
+  closeModelAgents();
+  toast(d.set ? 'Saved. It ships ahead of your harness\'s AGENTS.md.' : 'Note removed');
+  fetchState();
+}
+function closeModelAgents() {
+  document.body.classList.remove('modal-open');
+  document.getElementById('modelAgentsBg').classList.remove('open');
+}
 async function restorePresets() {
   const r = await fetch('/_api/providers/restore-presets', { method: 'POST' });
   const d = await r.json();
@@ -3285,7 +3342,7 @@ function openDrawer() {
 
   document.getElementById('drawerTitle').textContent = 'Add Provider';
   KeyList.load([]);
-  ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders'].forEach(id => document.getElementById(id).value = '');
+  ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders','fAgentsMd'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('fProtocol').value = 'auto';
   drawerAccent = '#E86A33'; renderSwatches();
   document.body.classList.add('modal-open');
@@ -3308,6 +3365,7 @@ async function editSelected() {
   document.getElementById('fMirrors').value = (p.mirror_urls || []).join('\n');
   const hdrs = p.extra_headers || {};
   document.getElementById('fHeaders').value = Object.entries(hdrs).map(([k,v]) => `${k}: ${v}`).join('\n');
+  document.getElementById('fAgentsMd').value = p.agents_md || '';
   drawerAccent = p.accent || '#E86A33'; renderSwatches();
   document.body.classList.add('modal-open');
   document.getElementById('drawerBg').classList.add('open');
@@ -3338,6 +3396,7 @@ async function saveProvider() {
     protocol: document.getElementById('fProtocol').value || 'auto',
     mirror_urls: document.getElementById('fMirrors').value,
     extra_headers,
+    agents_md: document.getElementById('fAgentsMd').value,
   };
   const r = await fetch('/_api/provider', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
   const d = await r.json();
@@ -3452,7 +3511,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '/' && !inField) {
     e.preventDefault(); document.getElementById('txtSearch')?.focus();
   } else if (e.key === 'Escape') {
-    closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops(); closeCcSwitchReport();
+    closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops(); closeCcSwitchReport(); closeModelAgents();
   } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'wiring', '5': 'changelog' };
     if (tabMap[e.key]) switchView(tabMap[e.key]);

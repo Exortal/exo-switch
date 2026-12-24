@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agents_md;
 mod anti_luna;
 mod cc_switch;
 mod changelog;
@@ -334,6 +335,13 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "extra_headers": entry.extra_headers,
                 "protocol": if entry.protocol.is_empty() { "auto" } else { &entry.protocol },
                 "mirror_urls": entry.mirror_urls,
+                "agents_md": !entry.agents_md.trim().is_empty(),
+                "agents_md_models": entry
+                    .model_agents_md
+                    .iter()
+                    .filter(|(_, note)| !note.trim().is_empty())
+                    .map(|(model, _)| model)
+                    .collect::<Vec<_>>(),
                 "is_default": pid == cfg_snap.default_provider,
                 "is_codex_active": pid == codex_pid,
                 "route": format!("/p/{}/v1", pid),
@@ -595,6 +603,8 @@ struct SaveProviderReq {
     extra_headers: Option<BTreeMap<String, String>>,
     protocol: Option<String>,
     mirror_urls: Option<Value>,
+    /// Provider-wide AGENTS.md notes. Left out, the provider keeps the ones it has.
+    agents_md: Option<String>,
 }
 
 fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Option<Vec<String>> {
@@ -646,6 +656,20 @@ async fn api_save_provider(
         fallback.clear();
     }
 
+    let agents_md = match req.agents_md.as_deref() {
+        Some(text) => match crate::agents_md::clean_note(text) {
+            Ok(text) => Some(text),
+            Err(message) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "message": message })),
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+
     let pid = req
         .id
         .as_deref()
@@ -693,6 +717,14 @@ async fn api_save_provider(
         let mirror_urls = mirrors_opt
             .or_else(|| prev.as_ref().map(|p| p.mirror_urls.clone()))
             .unwrap_or_default();
+        let agents_md = agents_md
+            .or_else(|| prev.as_ref().map(|p| p.agents_md.clone()))
+            .unwrap_or_default();
+        // Per-model notes have an editor of their own; this payload never carries them.
+        let model_agents_md = prev
+            .as_ref()
+            .map(|p| p.model_agents_md.clone())
+            .unwrap_or_default();
 
         let primary_key = keys.first().cloned().unwrap_or_default();
         let env_pair = (env_key.clone(), primary_key);
@@ -711,6 +743,8 @@ async fn api_save_provider(
                 extra_headers,
                 protocol,
                 mirror_urls,
+                agents_md,
+                model_agents_md,
             },
         );
         if cfg.default_provider.is_empty() {
@@ -735,6 +769,44 @@ async fn api_save_provider(
     });
 
     (StatusCode::OK, Json(json!({ "ok": true, "id": pid }))).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct AgentsMdReq {
+    /// A model id, for that model's note. Left out: the provider-wide note.
+    model: Option<String>,
+    text: Option<String>,
+}
+
+/// Sets or clears one AGENTS.md note on a provider: the provider-wide one, or
+/// a single model's when `model` is given. Nothing else about the provider is
+/// touched, so there is no catalog scan and no key re-sync.
+async fn api_set_agents_md(
+    State(state): State<Arc<AppState>>,
+    Path(pid): Path<String>,
+    body: Option<Json<AgentsMdReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let outcome = state.update_config(|cfg| match cfg.providers.get_mut(&pid) {
+        None => Err((StatusCode::NOT_FOUND, "Provider not found".to_string())),
+        Some(entry) => {
+            let set = crate::agents_md::set_note(
+                entry,
+                req.model.as_deref(),
+                req.text.as_deref().unwrap_or_default(),
+            );
+            if set.is_ok() {
+                let _ = save_config(cfg);
+            }
+            set.map_err(|message| (StatusCode::BAD_REQUEST, message))
+        }
+    });
+    match outcome {
+        Ok(set) => (StatusCode::OK, Json(json!({ "ok": true, "set": set }))).into_response(),
+        Err((status, message)) => {
+            (status, Json(json!({ "ok": false, "message": message }))).into_response()
+        }
+    }
 }
 
 async fn api_delete_provider(
@@ -1578,6 +1650,7 @@ async fn main() {
             "/_api/provider/:pid",
             get(api_get_provider).delete(api_delete_provider),
         )
+        .route("/_api/provider/:pid/agents-md", post(api_set_agents_md))
         .route("/_api/default/:pid", post(api_set_default))
         .route("/_api/activate/:pid", post(api_activate_provider))
         .route("/_api/balance/:pid", post(api_balance))
