@@ -686,7 +686,7 @@ async fn api_save_provider(
             .or_else(|| prev.as_ref().map(|p| p.protocol.clone()))
             .unwrap_or_else(|| "auto".to_string());
         let protocol = match protocol_raw.as_str() {
-            "responses" | "chat_completions" => protocol_raw,
+            "responses" | "chat_completions" | "anthropic" => protocol_raw,
             _ => "auto".to_string(),
         };
         let mirror_urls = mirrors_opt
