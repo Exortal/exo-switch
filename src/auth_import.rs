@@ -11,7 +11,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::fs;
 use std::{collections::HashMap, sync::Arc};
 
 pub const CODEX: &str = "codex-session";
@@ -27,7 +26,13 @@ struct Credential {
 }
 
 #[derive(Clone, Default)]
-pub struct Sessions(HashMap<String, Vec<Credential>>);
+struct Pool {
+    credentials: Vec<Credential>,
+    rotate: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Sessions(HashMap<String, Pool>);
 
 impl std::fmt::Debug for Sessions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,14 +55,18 @@ impl Sessions {
         if !matches!(pid, CODEX | API) || !compatible(pid, entry) {
             return None;
         }
-        Some(pool.iter().map(|c| c.slot.clone()).collect())
+        Some(pool.credentials.iter().map(|c| c.slot.clone()).collect())
+    }
+
+    pub fn rotates(&self, pid: &str) -> bool {
+        self.0.get(pid).is_some_and(|pool| pool.rotate)
     }
 
     pub fn authorize(&self, pid: &str, slot: &str, headers: &mut HeaderMap) -> bool {
         let Some(c) = self
             .0
             .get(pid)
-            .and_then(|pool| pool.iter().find(|c| c.slot == slot))
+            .and_then(|pool| pool.credentials.iter().find(|c| c.slot == slot))
         else {
             return false;
         };
@@ -93,37 +102,14 @@ pub struct Import {
     files: Vec<Value>,
     #[serde(default)]
     model: String,
-}
-
-fn discover_files() -> Vec<Value> {
-    let mut paths = vec![
-        crate::config::home_dir().join(".codex").join("auth.json"),
-        crate::config::home_dir()
-            .join(".config")
-            .join("openai")
-            .join("auth.json"),
-        crate::config::home_dir().join(".openai").join("auth.json"),
-    ];
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        paths.push(
-            std::path::PathBuf::from(appdata)
-                .join("OpenAI")
-                .join("auth.json"),
-        );
-    }
-    let mut files = Vec::new();
-    for path in paths {
-        let Ok(raw) = fs::read_to_string(path) else {
-            continue;
-        };
-        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
-            files.push(value);
-        }
-    }
-    files
+    #[serde(default)]
+    rotate_accounts: bool,
 }
 
 fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
+    if req.files.is_empty() || req.files.len() > 65 {
+        return Err("Choose authentication files or enter credentials explicitly.");
+    }
     let model = req.model.trim();
     if model.len() > 160
         || model
@@ -194,6 +180,8 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
                     extra_headers: Default::default(),
                     protocol: "responses".into(),
                     mirror_urls: Vec::new(),
+                    user_agent: String::new(),
+                    stealth_mode: true,
                 });
             if !compatible(pid, entry) {
                 return Err("Session provider conflicts with an existing provider. No credentials were imported.");
@@ -202,17 +190,19 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
                 entry.default_model = model.into();
             }
             let pool = staged.sessions.0.entry(pid.into()).or_default();
+            pool.rotate = req.rotate_accounts;
             found = true;
             if pool
+                .credentials
                 .iter()
                 .any(|c| c.token == token && c.account == account)
             {
                 continue;
             }
-            if pool.len() >= 64 {
+            if pool.credentials.len() >= 64 {
                 return Err("At most 64 credentials per session provider.");
             }
-            pool.push(Credential {
+            pool.credentials.push(Credential {
                 slot: uuid::Uuid::new_v4().to_string(),
                 token,
                 account,
@@ -228,14 +218,6 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
 }
 
 pub async fn import(State(state): State<Arc<AppState>>, Json(req): Json<Import>) -> Json<Value> {
-    let req = if req.files.is_empty() {
-        Import {
-            files: discover_files(),
-            ..req
-        }
-    } else {
-        req
-    };
     Json(match state.update_config(|cfg| add(cfg, req)) {
         Ok(n) => {
             json!({"ok":true,"imported":n,"message":format!("Added {n} credentials for this session. Select Codex OAuth or OpenAI API in Providers.")})
@@ -250,6 +232,7 @@ mod tests {
     fn fixture() -> Import {
         Import {
             model: "demo".into(),
+            rotate_accounts: true,
             files: vec![
                 json!({"tokens":{"access_token":"synthetic-access-one","account_id":"account-a","refresh_token":"never-import-this"},"OPENAI_API_KEY":null}),
                 json!({"access_token":"synthetic-access-two","account_id":"account-b"}),
@@ -278,11 +261,27 @@ mod tests {
         assert!(h["authorization"].is_sensitive());
     }
     #[test]
+    fn no_implicit_import_and_rotation_is_a_choice() {
+        let mut cfg = ProxyConfig::default();
+        let empty: Import = serde_json::from_value(json!({})).unwrap();
+        assert!(add(&mut cfg, empty).is_err());
+        assert!(cfg.sessions.0.is_empty());
+        let mut req = fixture();
+        req.rotate_accounts = false;
+        add(&mut cfg, req).unwrap();
+        assert!(cfg.providers[CODEX].stealth_mode);
+        assert!(!cfg.sessions.rotates(CODEX));
+        assert_eq!(add(&mut cfg, fixture()), Ok(0));
+        assert!(cfg.providers[CODEX].stealth_mode && cfg.sessions.rotates(CODEX));
+    }
+
+    #[test]
     fn rejects_retargeting_and_refresh_only_imports() {
         let mut cfg = ProxyConfig::default();
         let req = Import {
             files: vec![json!({"tokens":{"refresh_token":"ignored-example"}})],
             model: String::new(),
+            rotate_accounts: false,
         };
         assert!(add(&mut cfg, req).is_err());
         add(&mut cfg, fixture()).unwrap();

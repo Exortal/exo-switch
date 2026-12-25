@@ -1812,6 +1812,9 @@ pub async fn check_provider_balance(
 
     for url in candidates {
         let mut hdrs = reqwest::header::HeaderMap::new();
+        if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_any_ua()) {
+            hdrs.insert(reqwest::header::USER_AGENT, uv);
+        }
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key)) {
             hdrs.insert(reqwest::header::AUTHORIZATION, v);
         }
@@ -1938,6 +1941,9 @@ pub async fn speedtest_provider_mirrors(
         handles.push(tokio::spawn(async move {
             let t0 = Instant::now();
             let mut hdrs = reqwest::header::HeaderMap::new();
+            if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_any_ua()) {
+                hdrs.insert(reqwest::header::USER_AGENT, uv);
+            }
             if !key_cl.is_empty() {
                 if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key_cl))
                 {
@@ -2022,6 +2028,9 @@ pub async fn verify_model_identity(
     let base = normalize_base_url(&entry.base_url);
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let mut hdrs = reqwest::header::HeaderMap::new();
+    if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_any_ua()) {
+        hdrs.insert(reqwest::header::USER_AGENT, uv);
+    }
     if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key)) {
         hdrs.insert(reqwest::header::AUTHORIZATION, v);
     }

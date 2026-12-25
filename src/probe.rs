@@ -244,12 +244,13 @@ pub(crate) fn relay_headers(
     stream_mode: bool,
 ) -> reqwest::header::HeaderMap {
     let mut hdrs = reqwest::header::HeaderMap::new();
-    hdrs.insert(
-        reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static(
-            "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64)",
-        ),
-    );
+    let bl = entry.base_url.to_ascii_lowercase();
+    let ul = url.to_ascii_lowercase();
+    let is_anth = entry.protocol.eq_ignore_ascii_case("anthropic")
+        || ul.ends_with("/messages")
+        || bl.contains("anthropic.com")
+        || bl.contains("routixai");
+
     hdrs.insert(
         reqwest::header::ACCEPT,
         reqwest::header::HeaderValue::from_static(if stream_mode {
@@ -258,53 +259,52 @@ pub(crate) fn relay_headers(
             "application/json"
         }),
     );
-    if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
-        hdrs.insert(reqwest::header::AUTHORIZATION, av);
-    }
-    hdrs.insert(
-        reqwest::header::HeaderName::from_static("originator"),
-        reqwest::header::HeaderValue::from_static("codex_cli_rs"),
-    );
     hdrs.insert(
         reqwest::header::CONTENT_TYPE,
         reqwest::header::HeaderValue::from_static("application/json"),
     );
-    if let Ok(sv) = reqwest::header::HeaderValue::from_str(&Uuid::new_v4().to_string()) {
-        hdrs.insert(reqwest::header::HeaderName::from_static("session_id"), sv);
-    }
-    apply_provider_headers(&mut hdrs, entry, &entry.base_url);
     if crate::wire::native_path("models", entry) {
-        hdrs.remove(reqwest::header::AUTHORIZATION);
         if let Ok(value) = reqwest::header::HeaderValue::from_str(api_key) {
             hdrs.insert("x-goog-api-key", value);
         }
+        apply_provider_headers(&mut hdrs, entry, &entry.base_url);
         return hdrs;
     }
-    let bl = entry.base_url.to_ascii_lowercase();
-    let ul = url.to_ascii_lowercase();
-    if entry.protocol.eq_ignore_ascii_case("anthropic")
-        || ul.ends_with("/messages")
-        || bl.contains("anthropic.com")
-        || bl.contains("routixai")
-    {
+    if is_anth {
+        let ua = if bl.contains("routixai") {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string()
+        } else {
+            crate::proxy::last_claude_ua()
+        };
+        if let Ok(uv) = reqwest::header::HeaderValue::from_str(&ua) {
+            hdrs.insert(reqwest::header::USER_AGENT, uv);
+        }
         if !api_key.is_empty() {
             if let Ok(xv) = reqwest::header::HeaderValue::from_str(api_key) {
                 hdrs.insert("x-api-key", xv);
             }
         }
-        if !hdrs.contains_key("anthropic-version") {
-            hdrs.insert(
-                "anthropic-version",
-                reqwest::header::HeaderValue::from_static("2023-06-01"),
-            );
+        hdrs.insert(
+            "anthropic-version",
+            reqwest::header::HeaderValue::from_static("2023-06-01"),
+        );
+    } else {
+        if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_codex_ua()) {
+            hdrs.insert(reqwest::header::USER_AGENT, uv);
+        }
+        if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+            hdrs.insert(reqwest::header::AUTHORIZATION, av);
         }
         hdrs.insert(
-            reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            ),
+            reqwest::header::HeaderName::from_static("originator"),
+            reqwest::header::HeaderValue::from_static("codex_cli_rs"),
         );
+        if let Ok(sv) = reqwest::header::HeaderValue::from_str(&Uuid::new_v4().to_string()) {
+            hdrs.insert(reqwest::header::HeaderName::from_static("session_id"), sv);
+        }
     }
+
+    apply_provider_headers(&mut hdrs, entry, &entry.base_url);
     hdrs
 }
 
@@ -529,6 +529,7 @@ pub async fn test_single_model_raw(
 
         // Auto-fallback probe to /chat/completions (DeepSeek / OpenAI-compat relays)
         if !res.ok
+            && !entry.stealth_mode
             && !entry.protocol.eq_ignore_ascii_case("responses")
             && matches!(res.code, 400 | 404 | 405 | 501)
         {
@@ -601,7 +602,7 @@ pub async fn test_single_model_raw(
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| e.to_string());
                     }
-                    if let Some(sm) = v.get("model").and_then(|x| x.as_str()) {
+                    if let Some(sm) = v.get("model").or_else(|| v.get("modelVersion")).and_then(|x| x.as_str()) {
                         served = sm.to_string();
                     }
                 }
@@ -757,7 +758,8 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         if trim.starts_with("<!doctype") || trim.starts_with("<html") {
             is_html = true;
         } else {
-            let models = parse_sorted_models(&m_res.body);
+            let mut models = parse_sorted_models(&m_res.body);
+            models.retain(|id| !crate::anti_luna::blocked(id, &cfg.blocked_models));
             if !models.is_empty() {
                 let count = models.len();
                 let mut map = state.probe_states.lock().unwrap();
@@ -780,7 +782,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
 
     // Fallback probe on /responses
     let mut fallback_note = String::new();
-    if matches!(
+    if !entry.stealth_mode && matches!(
         m_res.code,
         200 | 400 | 403 | 404 | 405 | 500 | 502 | 503 | 504
     ) {
@@ -789,7 +791,8 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         } else {
             read_codex_root_value("model", "gpt-6.3-astra")
         };
-        let cands = fallback_candidates(&pref);
+        let mut cands = fallback_candidates(&pref);
+        cands.retain(|m| !crate::anti_luna::blocked(m, &cfg.blocked_models));
         let mut hit: Option<ModelProbeResult> = None;
         let mut last_probe: Option<ModelProbeResult> = None;
 
@@ -929,6 +932,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
 }
 
 pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
+    if crate::anti_luna::blocked(&model, &state.config_snapshot().blocked_models) { return; }
     let entry = state.config_snapshot().providers.get(&pid).cloned();
     let Some(entry) = entry else { return };
     let api_key = entry
@@ -1108,6 +1112,7 @@ pub async fn test_provider_models_for_harness(
         }
     }
 
+    models_to_test.retain(|id| !crate::anti_luna::blocked(id, &cfg.blocked_models));
     let total = models_to_test.len();
     let mut consec_429 = 0u32;
     let mut aborted = String::new();

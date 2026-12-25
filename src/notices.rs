@@ -93,7 +93,7 @@ fn push(mood: &'static str, title: String, body: String, pid: &str, group: Strin
         return;
     };
     let cfg = state.config_snapshot();
-    let overlay = cfg.exa_overlay && !cfg.hide_mascot && crate::overlay::can_show();
+    let overlay = cfg.exa_overlay && !cfg.mascot_hidden() && crate::overlay::can_show();
     let tray = {
         let (title, body) = (n.title.clone(), n.body.clone());
         move || crate::tray::notify(&title, &body)

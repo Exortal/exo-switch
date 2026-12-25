@@ -32,17 +32,29 @@ Third-party relays and coding harnesses are great until a `429` storm kills a 20
 
 **Exo Switch** sits locally on a loopback address (normally `127.0.0.1:8791`) as a fast native Rust proxy and Windows System Tray app, paired with a separate Tauri window that uses **zero RAM** the moment you close it. If the preferred port is occupied, the backend reserves an available loopback port, records it under `~/ExoProxy/`, and the desktop window follows it instead of killing or silently failing against the other process. One click wires your CLI and desktop coding tools, and everything stays on your machine.
 
-## Codex history, workspace files, and credentials
+## First launch and migration
 
-Codex wiring uses one stable `custom` model provider id. The dashboard action **Align Codex history** performs the same provider-bucket repair as [codex-threadripper](https://github.com/Wangnov/codex-threadripper) for existing `state_5.sqlite` stores and rollout session metadata. Each store is copied to `ExoProxy/threadripper-backups/` before it is changed.
+First launch opens **Setup** with artwork suppressed. Choose **Hide mascot and desktop artwork** and finish to keep Exa hidden, including the desktop overlay. Palette (primary, secondary and tertiary), corner radius, blur and expressive motion are local to the browser or desktop window profile; mascot visibility and setup completion are saved by the proxy. Returning users can reopen Setup with **?**. Skipping does not import, probe or wire a provider.
 
-The **Import auth.json** action reads supported OpenAI or Codex `auth.json` files from the local profile, keeps access-token/account pairs in an in-memory session-only rotation, and never opens a browser. It does not import refresh tokens, persist bearer tokens, return them through JSON, or write them to the trace log. The session providers are restricted to their official OpenAI endpoints and require the local proxy. The workspace API edits `AGENTS.md`, `AGENTS.override.md`, MCP tables, and named `SKILL.md` files with validation, stale-write detection, atomic writes, and backups; it never executes or uploads them.
+- **Bring providers from CC Switch:** choose the detected SQLite database (opened read-only) or a provider JSON file, including per-app configurations. Provider IDs, selected Codex endpoint, models, supported protocol metadata, keys, mirrors and failover order are used where available. Custom base paths are preserved. Database usage totals are a separate opt-in in Setup. The result counts new, updated, unchanged and skipped entries and those needing credentials. Entries with ambiguous or missing addresses are skipped instead of guessing where to send their keys. This is not a full restore of CC Switch prompts, skills, MCPs, vendor OAuth sessions or opaque metadata.
+- **Connect session accounts:** select OpenAI/Codex `auth.json` files or enter access tokens/account IDs or OpenAI API keys. The app does not search for credential files. It only imports the selected fields, ignores refresh/ID tokens, never opens a browser and does not refresh expired tokens. Credentials stay in memory and can only go to the fixed official endpoints, without redirects. Reimport after restarting or expiry. Codex OAuth uses streaming Responses. The first slot is pinned unless **Allow rotation** is explicitly selected. Importing does not activate an account.
 
-The optional **Decacher** setting adds a fresh `prompt_cache_key` to each Responses inference request. It is intended for quota and billing tests where prompt-cache reuse is undesirable. The **Runaway reasoning guard** is an opt-in circuit breaker for native Responses streams that stop producing visible output: it emits `response.failed` after 96 opaque reasoning items in 30 seconds and never retries a partially delivered response. The proxy accepts native Gemini `generateContent` and `streamGenerateContent` paths, adds the Google API-key header, and can translate Responses requests to a Gemini provider selected with the Gemini protocol mode. It also accepts Anthropic `/v1/messages` traffic and keeps the existing Responses bridges. The existing model filter in the dashboard remains available. CC Switch-style Aggregation is available through `GET /_api/aggregation/catalog` and `POST /_api/aggregation/catalog`; selected model IDs use the `exo/<provider>/<model>` namespace and are routed to the exact provider without silent failover.
+## Routing and workspace tools
 
-**Privacy Guard** is deliberately reversible and per-request: it masks common API keys, bearer/JWT tokens, private keys, cloud tokens, and email addresses before a request enters retries or a third-party relay, then restores placeholders in ordinary text output and SSE deltas. Tool/function executable arguments remain masked by design, and this is not a complete DLP guarantee—review the patterns and provider logs before treating it as a compliance boundary. The generalized model blocker accepts additional exact IDs, filters model catalogs, and can enforce silently by turning off blocked-model notifications while keeping the anti-fallback response.
+| Control | Behavior |
+| --- | --- |
+| Align Codex history | After wiring Codex, quit its clients and review **Align Codex history** in Wiring & Engine. Exo calls the separately installed [codex-threadripper CLI](https://github.com/Wangnov/codex-threadripper) on PATH with the stable `custom` provider. Its backups are in `backups/` beside each database; its rollout journal covers session metadata. Busy or unsafe files can be skipped: check the report before retrying. No chats are moved by Setup. |
+| Edit workspace | On the loopback dashboard, edit Codex MCP tables, `AGENTS.md`, `AGENTS.override.md` and named Codex/shared `SKILL.md` manifests. Edits are validated, checked for stale content and backed up. Exo does not execute a skill or MCP command. These are local workspace files, not per-provider instructions. |
+| Model picker and aggregation | Keep using the dashboard filters and the ordered, model-aware failover queue. **Aggregation** publishes selected IDs at `/v1/models` as `exo/<provider>/<model>`. These pin **both** provider and model; no silent fallback to another relay. Clear the selection to restore ordinary listing. |
+| Wire formats | Clients can use Chat Completions, Responses, Anthropic Messages and Gemini `generateContent` / `streamGenerateContent`. Select a native upstream protocol in the provider editor to bridge other clients. Matching-native paths preserve vendor fields such as signed thinking blocks. Cross-format adapters support ordinary text, streaming and common tool calls, but cannot promise vendor-specific reasoning/signatures or server-tool parity. Token counting requires a matching native provider. |
+| Stealth Protection | Upstream's per-provider strict routing is **not** a redaction filter. In strict Auto mode Exo forwards the incoming protocol; it does not learn a different protocol by probing. It pins the first key, caps retries and skips synthetic activation probes. An explicit upstream protocol is an operator choice to enable the corresponding bridge. |
+| Privacy Guard | Opt-in masking replaces recognized keys, bearer tokens, private keys and emails with per-request placeholders. Exact placeholders are restored in display text (including streamed text); executable tool arguments stay masked. Signed native blocks that would need rewriting are rejected rather than silently corrupted. Images, opaque fields, unrecognized secrets and paraphrased placeholders are not protected or reconstructed. This is not a DLP guarantee. |
+| Decacher | Opt-in fresh `prompt_cache_key` on Responses inference. This can raise costs and quota usage; an upstream can ignore the key or cache independently. |
+| Reasoning-loop guard | The always-on native Responses protection from [upstream #6](https://github.com/Exortal/exo-switch/issues/6) stops repeated empty reasoning events and reports `reasoning_loop_detected`. It does not replay the interrupted stream. |
+| Blocked models | Add exact IDs alongside the built-in Luna rule. Disable **Notify on blocked fallbacks** for quiet enforcement; disallowed models are still blocked and excluded from catalogs. |
+| Provider User-Agent | Set **Upstream User-Agent** under **Edit / Keys** for a provider that documents a particular client header. Blank uses the normal client/compatibility behavior. This changes only a header, not harness capabilities or account permissions. |
 
-The appearance menu can **hide Exa everywhere** (including the overlay), change primary/secondary/tertiary colors, corner radius, backdrop blur, and expressive motion. These visual preferences are local to the browser/Tauri profile; routing settings stay in the proxy config. Every provider route supports OpenAI Responses/Chat Completions, Anthropic Messages, and Gemini `generateContent`/`streamGenerateContent` where the selected provider is native, with bidirectional bridges for providers that speak another format. If the preferred listener port is occupied, Exo keeps the existing process untouched, binds an available local port, and publishes the active port under `~/ExoProxy/` for the desktop window.
+Codex wiring, the workspace editor and history alignment use an absolute `CODEX_HOME` if set, otherwise `~/.codex`. Review the history status report before syncing.
 
 <br />
 
@@ -173,6 +185,14 @@ cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir
 # Outputs:
 #   target\release\exo-switch.exe              (proxy, API, dashboard, tray)
 #   src-tauri\target\release\exo-switch-ui.exe (native Tauri window)
+```
+
+To validate without real providers, credentials, or chat history:
+
+```powershell
+cargo test --locked
+cargo test --locked -- --ignored      # optional: codex-threadripper on PATH, disposable history
+node scripts/smoke-dashboard.mjs      # Node 22+ and Chromium; CHROME_BIN can select a binary
 ```
 
 <br />

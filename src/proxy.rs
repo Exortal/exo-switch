@@ -136,6 +136,53 @@ fn resolve_claude_model_alias(model: &str, body: Bytes) -> (String, Bytes) {
 }
 
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_CODEX_UA: &str = "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64)";
+const DEFAULT_CLAUDE_UA: &str = "claude-cli/2.1.0 (external, cli)";
+
+fn observed_ua_store() -> &'static Mutex<(Option<String>, Option<String>, Option<String>)> {
+    static STORE: OnceLock<Mutex<(Option<String>, Option<String>, Option<String>)>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new((None, None, None)))
+}
+
+pub(crate) fn record_observed_ua(ua: &str) {
+    let trimmed = ua.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if let Ok(mut g) = observed_ua_store().lock() {
+        if low.contains("codex") {
+            g.0 = Some(trimmed.to_string());
+        } else if low.contains("claude") {
+            g.1 = Some(trimmed.to_string());
+        }
+        g.2 = Some(trimmed.to_string());
+    }
+}
+
+pub(crate) fn last_codex_ua() -> String {
+    observed_ua_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.0.clone())
+        .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
+}
+
+pub(crate) fn last_claude_ua() -> String {
+    observed_ua_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.1.clone())
+        .unwrap_or_else(|| DEFAULT_CLAUDE_UA.to_string())
+}
+
+pub(crate) fn last_any_ua() -> String {
+    observed_ua_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.2.clone().or_else(|| g.0.clone()).or_else(|| g.1.clone()))
+        .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
+}
 
 fn apply_anthropic_compat_headers(
     headers: &mut reqwest::header::HeaderMap,
@@ -153,7 +200,12 @@ fn apply_anthropic_compat_headers(
     if !is_anth {
         return;
     }
-    if !api_key.is_empty() {
+    // Preserve single-auth parity: only inject x-api-key if Authorization was not sent
+    // (or when hitting official anthropic.com / routixai which expect x-api-key).
+    let needs_x_api_key = !headers.contains_key(reqwest::header::AUTHORIZATION)
+        || bl.contains("anthropic.com")
+        || bl.contains("routixai");
+    if needs_x_api_key && !api_key.is_empty() {
         if let Ok(hv) = reqwest::header::HeaderValue::from_str(api_key) {
             headers.insert("x-api-key", hv);
         }
@@ -164,32 +216,15 @@ fn apply_anthropic_compat_headers(
             reqwest::header::HeaderValue::from_static("2023-06-01"),
         );
     }
-    headers.insert(
-        reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static(CHROME_UA),
-    );
-}
-
-fn apply_gemini_compat_headers(
-    headers: &mut reqwest::header::HeaderMap,
-    api_key: &str,
-    base_url: &str,
-    path: &str,
-) {
-    let base = base_url.to_ascii_lowercase();
-    if !(base.contains("generativelanguage.googleapis.com")
-        || base.contains("aiplatform.googleapis.com")
-        || path.to_ascii_lowercase().contains("generatecontent"))
-    {
-        return;
-    }
-    if !api_key.is_empty() {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(api_key) {
-            headers.remove(reqwest::header::AUTHORIZATION);
-            headers.insert(
-                reqwest::header::HeaderName::from_static("x-goog-api-key"),
-                value,
-            );
+    // Never overwrite a real client User-Agent (e.g. claude-cli/...) with Chrome UA.
+    if bl.contains("routixai") {
+        headers.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static(CHROME_UA),
+        );
+    } else if !headers.contains_key(reqwest::header::USER_AGENT) {
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&last_claude_ua()) {
+            headers.insert(reqwest::header::USER_AGENT, hv);
         }
     }
 }
@@ -224,7 +259,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
-const HOP_BY_HOP_HEADERS: &[&str] = &[
+const REQ_STRIP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+    "accept-encoding",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "via",
+];
+
+const RESP_STRIP_HEADERS: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -377,7 +431,6 @@ impl AppState {
     pub fn new(cfg: ProxyConfig) -> Arc<Self> {
         let client_builder = || {
             reqwest::Client::builder()
-                .http1_only()
                 .tcp_nodelay(true)
                 .tcp_keepalive(Duration::from_secs(30))
                 .pool_max_idle_per_host(4)
@@ -390,7 +443,14 @@ impl AppState {
             .https_only(true)
             .build()
             .expect("build session client");
-        let client = client_builder().build().expect("build reqwest client");
+        // Never redirect a provider's custom API-key headers to another origin.
+        let client = client_builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 10 && attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })).build().expect("build reqwest client");
 
         let (events_tx, _) = broadcast::channel(256);
 
@@ -1491,6 +1551,11 @@ pub fn apply_provider_headers(
             );
         }
     }
+    if !entry.user_agent.trim().is_empty() {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(entry.user_agent.trim()) {
+            headers.insert(reqwest::header::USER_AGENT, value);
+        }
+    }
 }
 
 fn needs_free_suffix(base_url: &str, entry: &ProviderEntry) -> bool {
@@ -1669,27 +1734,28 @@ fn spoken() -> &'static Mutex<HashMap<String, BridgeMode>> {
 fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::with_capacity(req_headers.len() + 4);
     let mut has_ua = false;
+    let mut client_had_auth = false;
+    let mut client_had_x_api_key = false;
     for (k, v) in req_headers.iter() {
         let kl = k.as_str().to_lowercase();
-        if HOP_BY_HOP_HEADERS.contains(&kl.as_str())
-            || matches!(
-                kl.as_str(),
-                "authorization" | "x-goog-api-key" | "x-api-key" | "cookie" | "proxy-authorization"
-            )
-        {
+        if kl == "authorization" {
+            client_had_auth = true;
             continue;
         }
-        if kl == "x-api-key"
-            && v.to_str()
-                .map(|s| {
-                    s.trim() == crate::config::local_proxy_token() || s.trim() == "exo-local-key"
-                })
-                .unwrap_or(false)
+        if kl == "x-api-key" {
+            client_had_x_api_key = true;
+            continue; // Preserve the auth scheme, never the client's credential.
+        }
+        if matches!(kl.as_str(), "x-goog-api-key" | "cookie" | "chatgpt-account-id")
+            || REQ_STRIP_HEADERS.contains(&kl.as_str())
         {
             continue;
         }
         if kl == "user-agent" {
             has_ua = true;
+            if let Ok(ua_s) = v.to_str() {
+                record_observed_ua(ua_s);
+            }
         }
         if let (Ok(hn), Ok(hv)) = (
             reqwest::header::HeaderName::from_bytes(k.as_str().as_bytes()),
@@ -1698,14 +1764,21 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
             out.append(hn, hv);
         }
     }
-    if let Ok(auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
-        out.insert(reqwest::header::AUTHORIZATION, auth);
+    if client_had_x_api_key && !client_had_auth {
+        if !api_key.is_empty() {
+            if let Ok(hv) = reqwest::header::HeaderValue::from_str(api_key) {
+                out.insert("x-api-key", hv);
+            }
+        }
+    } else if !api_key.is_empty() {
+        if let Ok(auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+            out.insert(reqwest::header::AUTHORIZATION, auth);
+        }
     }
     if !has_ua {
-        out.insert(
-            reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static("codex_cli_rs/0.26.0"),
-        );
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&last_codex_ua()) {
+            out.insert(reqwest::header::USER_AGENT, hv);
+        }
     }
     out
 }
@@ -1714,7 +1787,7 @@ fn copy_response_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(src.len());
     for (k, v) in src.iter() {
         let kl = k.as_str().to_lowercase();
-        if HOP_BY_HOP_HEADERS.contains(&kl.as_str()) {
+        if RESP_STRIP_HEADERS.contains(&kl.as_str()) {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -1725,6 +1798,161 @@ fn copy_response_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
         }
     }
     out
+}
+
+#[derive(Debug)]
+struct ReasoningLoopTrigger {
+    count: usize,
+    dominant_len: usize,
+    dominant_count: usize,
+}
+
+#[derive(Default)]
+struct ReasoningLoopGuard {
+    carry: String,
+    window: VecDeque<(Instant, usize)>,
+}
+
+impl ReasoningLoopGuard {
+    const WINDOW_SECS: u64 = 30;
+    const MIN_CONSECUTIVE: usize = 96;
+    const MIN_SAME_LEN: usize = 84;
+
+    fn reset(&mut self) {
+        self.window.clear();
+    }
+
+    fn feed(&mut self, chunk: &str, now: Instant) -> Option<ReasoningLoopTrigger> {
+        self.carry.push_str(chunk);
+        while let Some(pos) = self.carry.find('\n') {
+            let line = self.carry[..pos].trim_end_matches('\r').to_string();
+            self.carry.drain(..=pos);
+            if let Some(trig) = self.process_line(&line, now) {
+                return Some(trig);
+            }
+        }
+        if self.carry.len() > 512 * 1024 {
+            self.carry.clear();
+        }
+        None
+    }
+
+    fn process_line(&mut self, line: &str, now: Instant) -> Option<ReasoningLoopTrigger> {
+        let data = line.strip_prefix("data:")?.trim();
+        if data.is_empty() || data == "[DONE]" || !data.starts_with('{') {
+            return None;
+        }
+        let interesting = data.contains("output_item.done")
+            || data.contains("output_text")
+            || data.contains("reasoning_summary")
+            || data.contains("function_call")
+            || data.contains("custom_tool_call");
+        if !interesting {
+            return None;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return None;
+        };
+        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done" => {
+                self.reset();
+                return None;
+            }
+            "response.output_item.done" => {
+                let Some(item) = val.get("item") else {
+                    return None;
+                };
+                let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if item_type != "reasoning" {
+                    self.reset();
+                    return None;
+                }
+                let has_summary = item
+                    .get("summary")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|s| {
+                            s.get("text")
+                                .and_then(|t| t.as_str())
+                                .map(|t| !t.trim().is_empty())
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                let has_content = item
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| !arr.is_empty())
+                    .unwrap_or(false);
+                if has_summary || has_content {
+                    self.reset();
+                    return None;
+                }
+                let enc_len = item
+                    .get("encrypted_content")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                if enc_len == 0 {
+                    return None;
+                }
+
+                let cutoff = Duration::from_secs(Self::WINDOW_SECS);
+                while let Some(&(ts, _)) = self.window.front() {
+                    if now.saturating_duration_since(ts) > cutoff {
+                        self.window.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                self.window.push_back((now, enc_len));
+
+                if self.window.len() >= Self::MIN_CONSECUTIVE {
+                    let mut counts: HashMap<usize, usize> = HashMap::new();
+                    let mut best_len = 0usize;
+                    let mut best_cnt = 0usize;
+                    for &(_, l) in &self.window {
+                        let c = counts.entry(l).or_insert(0);
+                        *c += 1;
+                        if *c > best_cnt {
+                            best_cnt = *c;
+                            best_len = l;
+                        }
+                    }
+                    if best_cnt >= Self::MIN_SAME_LEN {
+                        return Some(ReasoningLoopTrigger {
+                            count: self.window.len(),
+                            dominant_len: best_len,
+                            dominant_count: best_cnt,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+impl ReasoningLoopGuard {
+    // Keep the upstream error type for existing clients, including when the
+    // entire loop arrived in the initial peek or the server forced SSE.
+    fn end_event(&mut self, bytes: &[u8]) -> Option<Bytes> {
+        let trigger = self.feed(&String::from_utf8_lossy(bytes), Instant::now())?;
+        trace_line(&format!("REASONING_LOOP  | count={} | same_len={} ({}x)", trigger.count, trigger.dominant_len, trigger.dominant_count));
+        let error = json!({"type":"error","error":{"type":"reasoning_loop_detected","message":
+            format!("Stopped runaway upstream reasoning loop ({} empty items in 30 seconds). Retry manually.", trigger.count)}});
+        Some(Bytes::from(format!("\n\nevent: error\ndata: {error}\n\n")))
+    }
 }
 
 fn feed_sse_token_buffer(buf: &mut String, chunk_txt: &str, acc: &mut TokenUsage) {
@@ -1986,7 +2214,9 @@ async fn forward(
                 .into_response();
         };
         let pid = pid.to_owned();
-        body_bytes = rewrite_request_model(&body_bytes, model);
+        if !is_gemini_path(clean_sub) {
+            body_bytes = rewrite_request_model(&body_bytes, model);
+        }
         req_model_any = model.to_owned();
         (Some(pid), None)
     } else {
@@ -2052,6 +2282,14 @@ async fn forward(
     };
 
     if blocked(&req_model_any, &cfg_snap.blocked_models) {
+        if !crate::anti_luna::is_luna_model(&req_model_any) {
+            // An operator's explicit deny list is not a request to silently
+            // substitute a different (possibly more expensive) model.
+            state.luna_blocks.fetch_add(1, Ordering::Relaxed);
+            state.usage_dirty.store(true, Ordering::Relaxed);
+            state.emit_usage_snapshot();
+            return luna_block_response(&req_model_any, &primary_pid, "outbound", StatusCode::BAD_REQUEST);
+        }
         let Some(upgrade_target) = [
             primary_entry.default_model.trim().to_string(),
             crate::wiring::read_codex_root_value("model", ""),
@@ -2068,7 +2306,9 @@ async fn forward(
             );
         };
 
-        body_bytes = rewrite_request_model(&body_bytes, &upgrade_target);
+        if !is_gemini_path(clean_sub) {
+            body_bytes = rewrite_request_model(&body_bytes, &upgrade_target);
+        }
         if track_inference {
             selected_model = upgrade_target.clone();
         }
@@ -2098,7 +2338,9 @@ async fn forward(
         )
         .filter(|d| !blocked(&d.target, &cfg_snap.blocked_models))
         {
-            body_bytes = rewrite_request_model(&body_bytes, &dec.target);
+            if !is_gemini_path(clean_sub) {
+                body_bytes = rewrite_request_model(&body_bytes, &dec.target);
+            }
             if track_inference {
                 selected_model = dec.target.clone();
             }
@@ -2152,13 +2394,22 @@ async fn forward(
     } else {
         2
     };
-    let shaped_raw = turbo_shape_body(
-        body_bytes,
-        cfg_snap.turn_limit_max,
-        cfg_snap.turn_limit_keep_recent,
-    );
-    let req_method =
-        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
+    let primary_stealth = cfg_snap
+        .providers
+        .get(&primary_pid)
+        .map(|p| p.stealth_mode)
+        .unwrap_or(false);
+    let shaped_raw = if primary_stealth {
+        body_bytes
+    } else {
+        turbo_shape_body(
+            body_bytes,
+            cfg_snap.turn_limit_max,
+            cfg_snap.turn_limit_keep_recent,
+        )
+    };
+    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+        .unwrap_or(reqwest::Method::POST);
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_body =
@@ -2171,7 +2422,7 @@ async fn forward(
         };
         if track_inference
             && (is_gemini_path(clean_sub) || matches!(clean_sub, "messages" | "chat/completions"))
-            && !crate::wire::native_path(clean_sub, entry)
+            && !crate::wire::passthrough_path(clean_sub, entry)
         {
             continue;
         }
@@ -2197,6 +2448,8 @@ async fn forward(
 
         let (mut sent_model, mut req_body) = if qualified {
             (req_model_any.clone(), shaped_raw.clone())
+        } else if track_inference && is_gemini_path(clean_sub) {
+            (selected_model.clone(), shaped_raw.clone())
         } else if track_inference {
             let (m0, b0) = resolve_claude_model_alias(&selected_model, shaped_raw.clone());
             maybe_append_free_suffix(&base_url, entry, &m0, b0)
@@ -2210,28 +2463,18 @@ async fn forward(
         };
         let mut base_body = req_body.clone();
 
-        let base_l = base_url.to_ascii_lowercase();
         let is_gemini_provider = crate::wire::native_path("models", entry);
         let mut bridge_mode = if track_inference && clean_sub.eq_ignore_ascii_case("responses") {
-            if entry.protocol.eq_ignore_ascii_case("anthropic")
-                || base_l.contains("anthropic.com")
-                || base_l.contains("routixai")
-            {
-                BridgeMode::Anthropic
-            } else if entry.protocol.eq_ignore_ascii_case("chat_completions")
-                || base_l.contains("deepseek.com")
-            {
-                BridgeMode::Chat
-            } else if entry.protocol.eq_ignore_ascii_case("responses") {
-                BridgeMode::None
-            } else if is_gemini_provider {
-                BridgeMode::Gemini
-            } else {
-                spoken()
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied())
-                    .unwrap_or(BridgeMode::None)
+            match entry.protocol.as_str() {
+                "gemini" => BridgeMode::Gemini,
+                "anthropic" => BridgeMode::Anthropic,
+                "chat_completions" => BridgeMode::Chat,
+                "responses" => BridgeMode::None,
+                _ if entry.stealth_mode => BridgeMode::None,
+                _ if is_gemini_provider => BridgeMode::Gemini,
+                _ if crate::wire::native_path("messages", entry) => BridgeMode::Anthropic,
+                _ if crate::config::extract_host(&base_url) == "api.deepseek.com" => BridgeMode::Chat,
+                _ => spoken().lock().ok().and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied()).unwrap_or(BridgeMode::None),
             }
         } else {
             BridgeMode::None
@@ -2268,8 +2511,15 @@ async fn forward(
             BridgeMode::None => {}
         }
 
+        // Session consent changes credential selection, not protocol negotiation,
+        // probes, request shaping or any other strict-mode behavior.
+        let pin_key = if session.is_some() { !cfg_snap.sessions.rotates(cand_pid) } else { entry.stealth_mode };
         let max_retries = if is_failover {
             0
+        } else if session.is_some() && !pin_key {
+            base_max_retries.min(keys.len().saturating_sub(1).max(1))
+        } else if entry.stealth_mode {
+            1
         } else if candidates.len() > 1 && cand_idx + 1 < candidates.len() {
             base_max_retries.min(8)
         } else {
@@ -2282,6 +2532,10 @@ async fn forward(
         let mut provider_failed = false;
         let max_429_hits: u32 = if is_failover {
             0
+        } else if session.is_some() && !pin_key {
+            max_retries as u32
+        } else if entry.stealth_mode {
+            1
         } else {
             (max_retries.max(30)) as u32
         };
@@ -2289,7 +2543,12 @@ async fn forward(
         let mut rate_429_hits: u32 = 0;
 
         while attempt <= max_retries {
-            let Some(slot) = state.pick_best_slot(cand_pid, keys, &bad_keys) else {
+            let active_keys: &[String] = if pin_key && !keys.is_empty() {
+                &keys[..1]
+            } else {
+                keys
+            };
+            let Some(slot) = state.pick_best_slot(cand_pid, active_keys, &bad_keys) else {
                 provider_failed = true;
                 break;
             };
@@ -2311,6 +2570,8 @@ async fn forward(
             };
             let mut target_url = if bridge_mode == BridgeMode::Gemini {
                 gemini::generate_url(&base_url, &sent_model, is_stream)
+            } else if gemini::is_count_tokens(eff_sub) {
+                gemini::count_url(&base_url, &sent_model)
             } else if let Some(call) = gemini::parse_call(eff_sub) {
                 let mut url = gemini::generate_url(&base_url, &sent_model, call.stream);
                 if call.stream {
@@ -2324,19 +2585,33 @@ async fn forward(
             if let Some(q) = uri.query() {
                 if !q.is_empty() && bridge_mode != BridgeMode::Gemini {
                     // A Gemini SDK may put its local proxy credential in ?key=.
-                    if is_gemini_path(eff_sub) {
-                        if q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")) {
-                            target_url.push_str("?alt=sse");
+                    if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                        if let Ok(mut url) = reqwest::Url::parse(&target_url) {
+                            let mut input = url.clone();
+                            input.set_query(Some(q));
+                            for (k, v) in input.query_pairs() {
+                                if matches!(k.as_ref(), "alt" | "pageToken" | "pageSize") {
+                                    url.query_pairs_mut().append_pair(&k, &v);
+                                }
+                            }
+                            target_url = url.to_string();
                         }
                     } else {
-                        target_url.push('?');
-                        target_url.push_str(q);
+                        if let Ok(mut url) = reqwest::Url::parse(&target_url) {
+                            let mut input = url.clone();
+                            input.set_query(Some(q));
+                            for (key, value) in input.query_pairs() {
+                                if !matches!(key.to_ascii_lowercase().as_str(), "key" | "api_key" | "access_token") {
+                                    url.query_pairs_mut().append_pair(&key, &value);
+                                }
+                            }
+                            target_url = url.to_string();
+                        }
                     }
                 }
             }
 
             let mut up_headers = build_upstream_headers(&headers, &slot.key);
-            apply_provider_headers(&mut up_headers, entry, &base_url);
             if session.is_some() {
                 if !cfg_snap
                     .sessions
@@ -2352,7 +2627,14 @@ async fn forward(
                     &base_url,
                     &sent_model,
                 );
-                apply_gemini_compat_headers(&mut up_headers, &slot.key, &base_url, eff_sub);
+                if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                    up_headers.remove("x-api-key");
+                    up_headers.remove(reqwest::header::AUTHORIZATION);
+                    if let Ok(value) = HeaderValue::from_str(&slot.key) {
+                        up_headers.insert("x-goog-api-key", value);
+                    }
+                }
+                apply_provider_headers(&mut up_headers, entry, &base_url);
             }
 
             if let Some(id) = rec_id {
@@ -2415,7 +2697,8 @@ async fn forward(
                             let err_lower = String::from_utf8_lossy(&err_bytes).to_lowercase();
 
                             // Auto-bridge /responses -> /chat/completions or /messages (Claude/DeepSeek)
-                            if clean_sub.eq_ignore_ascii_case("responses")
+                            if !entry.stealth_mode
+                                && clean_sub.eq_ignore_ascii_case("responses")
                                 && !entry.protocol.eq_ignore_ascii_case("responses")
                                 && should_bridge_responses_error(status_u16, &err_lower)
                             {
@@ -2546,7 +2829,7 @@ async fn forward(
                                 // Some providers allow one request per key at a time. With
                                 // another answer still running, wait for it instead of giving up.
                                 let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
-                                if !key_busy {
+                                if !key_busy || entry.stealth_mode {
                                     rate_429_hits = rate_429_hits.saturating_add(1);
                                 }
                                 let delay = parse_429_delay_secs(
@@ -2556,7 +2839,7 @@ async fn forward(
                                     &err_lower,
                                     rate_429_hits.max(1),
                                 );
-                                let active_keys = keys
+                                let active_keys_count = active_keys
                                     .iter()
                                     .map(|k| k.trim())
                                     .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
@@ -2567,7 +2850,7 @@ async fn forward(
                                 {
                                     break;
                                 }
-                                if active_keys > 1 {
+                                if active_keys_count > 1 {
                                     let key_cd = delay.clamp(5.0, cooldown_sec.max(15.0).min(60.0));
                                     if let Ok(mut m) = slot.meta.lock() {
                                         m.cooldown_until = now_secs() + key_cd;
@@ -2713,13 +2996,6 @@ async fn forward(
                                         }
                                     }
                                 }
-                                let last = lines.rest();
-                                if !last.trim().is_empty() {
-                                    let rem = conv.push_line(&last);
-                                    if !rem.is_empty() {
-                                        let _ = tx.send(Ok(Bytes::from(rem))).await;
-                                    }
-                                }
                                 let last = conv.push_line(&lines.rest());
                                 if !cut
                                     && !last.is_empty()
@@ -2729,7 +3005,7 @@ async fn forward(
                                 }
                                 let tail = if cut {
                                     conv.fail(
-                                        "Gemini stream interrupted or blocked by model policy",
+                                        "Upstream stream interrupted or blocked by model policy",
                                     )
                                 } else {
                                     conv.finish()
@@ -2833,13 +3109,6 @@ async fn forward(
                                         }
                                     }
                                 }
-                                let last = lines.rest();
-                                if !last.trim().is_empty() {
-                                    let rem = conv.push_line(&last);
-                                    if !rem.is_empty() {
-                                        let _ = tx.send(Ok(Bytes::from(rem))).await;
-                                    }
-                                }
                                 let last = conv.push_line(&lines.rest());
                                 if !cut
                                     && !last.is_empty()
@@ -2849,7 +3118,7 @@ async fn forward(
                                 }
                                 let tail = if cut {
                                     conv.fail(
-                                        "Gemini stream interrupted or blocked by model policy",
+                                        "Upstream stream interrupted or blocked by model policy",
                                     )
                                 } else {
                                     conv.finish()
@@ -2934,7 +3203,7 @@ async fn forward(
                                 }
                                 let tail = if cut {
                                     conv.fail(
-                                        "Gemini stream interrupted or blocked by model policy",
+                                        "Upstream stream interrupted or blocked by model policy",
                                     )
                                 } else {
                                     conv.finish()
@@ -2970,11 +3239,10 @@ async fn forward(
                         }
 
                         // Native Responses SSE streaming path
-                        let mut runaway = (cfg_snap.reasoning_guard_enabled
-                            && clean_sub
+                        let mut runaway = (clean_sub
                                 .trim_end_matches('/')
                                 .eq_ignore_ascii_case("responses"))
-                        .then(crate::runaway::Detector::default);
+                        .then(ReasoningLoopGuard::default);
                         let mut buffered: Vec<Bytes> = Vec::with_capacity(12);
                         let mut carry = String::new();
                         let mut tok_buf = String::new();
@@ -3012,6 +3280,13 @@ async fn forward(
                                             detected_model = dm;
                                         }
                                     }
+                                    // Check before the short/empty-stream retry decision. A
+                                    // whole stuck stream can fit in a single HTTP body chunk.
+                                    if let Some(end) = runaway.as_mut().and_then(|g| g.end_event(&chunk)) {
+                                        state.finish_request_usage(rec_id, 502, &detected_model, stream_tok);
+                                        return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/event-stream"),
+                                            (axum::http::header::CACHE_CONTROL,"no-cache")], end).into_response();
+                                    }
                                     buffered.push(chunk);
                                     if scan.saw_model
                                         || scan.saw_delta
@@ -3036,7 +3311,7 @@ async fn forward(
                         let has_done = peek_text.contains("response.completed")
                             || peek_text.contains("response.done")
                             || peek_text.contains("data: [DONE]");
-                        if (peek_err || (!broke_early && !has_done)) && attempt < max_retries {
+                        if clean_sub == "responses" && (peek_err || (!broke_early && !has_done)) && attempt < max_retries {
                             drop(seat);
                             provider_failed = true;
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -3067,20 +3342,8 @@ async fn forward(
                             let mut final_status: u16 = 200;
                             let mut tok_acc = stream_tok;
 
-                            // Check the initial peek too. The request has already been
-                            // committed to this stream: never re-enter the retry loop.
+                            // Peeked chunks have already passed the same guard.
                             for b in buffered {
-                                if let Some(end) = runaway.as_mut().and_then(|guard| guard.feed(&b))
-                                {
-                                    let _ = tx.send(Ok(end)).await;
-                                    state_bg.finish_request_usage(
-                                        rec_id,
-                                        502,
-                                        &final_model,
-                                        tok_acc,
-                                    );
-                                    return;
-                                }
                                 if tx.send(Ok(b)).await.is_err() {
                                     flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
                                     state_bg.finish_request_usage(
@@ -3103,7 +3366,7 @@ async fn forward(
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
                                         if let Some(end) =
-                                            runaway.as_mut().and_then(|guard| guard.feed(&chunk))
+                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
                                         {
                                             final_status = 502;
                                             let _ = tx.send(Ok(end)).await;
@@ -3293,12 +3556,11 @@ async fn forward(
                         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
                         let state_bg = state.clone();
                         let pid_bg = cand_pid.clone();
-                        let mut runaway = (cfg_snap.reasoning_guard_enabled
-                            && clean_sub
+                        let mut runaway = (clean_sub
                                 .trim_end_matches('/')
                                 .eq_ignore_ascii_case("responses")
                             && matches!(bridge_mode, BridgeMode::None))
-                        .then(crate::runaway::Detector::default);
+                        .then(ReasoningLoopGuard::default);
                         let cfg_snap = cfg_snap.clone();
                         tokio::spawn(async move {
                             let mut late_carry = String::new();
@@ -3311,7 +3573,7 @@ async fn forward(
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
                                         if let Some(end) =
-                                            runaway.as_mut().and_then(|guard| guard.feed(&chunk))
+                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
                                         {
                                             final_status = 502;
                                             let _ = tx.send(Ok(end)).await;
@@ -3502,7 +3764,8 @@ async fn forward(
 
                     let err_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
 
-                    if track_inference
+                    if !entry.stealth_mode
+                        && track_inference
                         && clean_sub.eq_ignore_ascii_case("responses")
                         && !entry.protocol.eq_ignore_ascii_case("responses")
                         && should_bridge_responses_error(status_u16, &err_lower)
@@ -3609,7 +3872,7 @@ async fn forward(
                         // Some providers allow one request per key at a time. With
                         // another answer still running, wait for it instead of giving up.
                         let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
-                        if !key_busy {
+                        if !key_busy || entry.stealth_mode {
                             rate_429_hits = rate_429_hits.saturating_add(1);
                         }
                         let delay = parse_429_delay_secs(
@@ -3619,7 +3882,7 @@ async fn forward(
                             &err_lower,
                             rate_429_hits.max(1),
                         );
-                        let active_keys = keys
+                        let active_keys = active_keys
                             .iter()
                             .map(|k| k.trim())
                             .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
@@ -3727,4 +3990,94 @@ async fn forward(
         last_body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod reasoning_loop_guard_tests {
+    use super::*;
+
+    fn empty_reasoning_event(id: usize, enc_len: usize) -> String {
+        let blob = "A".repeat(enc_len);
+        let payload = json!({
+            "type": "response.output_item.done",
+            "item": {
+                "id": format!("rs_{}", id),
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": blob,
+            }
+        });
+        format!("event: response.output_item.done\ndata: {}\n\n", payload)
+    }
+
+    #[test]
+    fn catches_runaway_empty_reasoning_loop() {
+        let mut g = ReasoningLoopGuard::default();
+        let t0 = Instant::now();
+        let mut triggered = None;
+        for i in 0..100 {
+            let ev = empty_reasoning_event(i, 4108);
+            if let Some(trig) = g.feed(&ev, t0 + Duration::from_millis((i as u64) * 25)) {
+                triggered = Some((i, trig));
+                break;
+            }
+        }
+        let (idx, trig) = triggered.expect("should trigger on 96th identical empty reasoning item");
+        assert_eq!(idx, 95);
+        assert_eq!(trig.count, 96);
+        assert_eq!(trig.dominant_len, 4108);
+        assert_eq!(trig.dominant_count, 96);
+    }
+
+    #[test]
+    fn resets_on_visible_output_or_summary() {
+        let mut g = ReasoningLoopGuard::default();
+        let t0 = Instant::now();
+        for i in 0..80 {
+            assert!(g.feed(&empty_reasoning_event(i, 4108), t0).is_none());
+        }
+        let text_ev = format!(
+            "event: response.output_text.delta\ndata: {}\n\n",
+            json!({"type": "response.output_text.delta", "delta": "Hello"})
+        );
+        assert!(g.feed(&text_ev, t0).is_none());
+        for i in 80..150 {
+            assert!(g.feed(&empty_reasoning_event(i, 4108), t0).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod forwarding_policy_tests {
+    use super::*;
+
+    #[test]
+    fn rebuilds_auth_using_only_the_selected_provider() {
+        let mut input = HeaderMap::new();
+        for name in ["authorization","x-api-key","x-goog-api-key","cookie","proxy-authorization","chatgpt-account-id"] {
+            input.insert(name, HeaderValue::from_static("local-client-only"));
+        }
+        input.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
+        let out = build_upstream_headers(&input, "upstream-only");
+        assert_eq!(out["authorization"], "Bearer upstream-only");
+        assert_eq!(out["user-agent"], "fixture-desktop/1");
+        assert!(!out.values().any(|v| v == "local-client-only"));
+        input.remove("authorization");
+        assert_eq!(build_upstream_headers(&input, "chosen")["x-api-key"], "chosen");
+    }
+
+    #[test]
+    fn explicit_ua_wins_over_compat_and_legacy_headers_for_this_provider_only() {
+        let mut entry: ProviderEntry = serde_json::from_value(json!({"name":"test","base_url":"https://relay.example/v1",
+            "user_agent":"fixture-harness/2", "extra_headers":{"user-agent":"legacy/1"}})).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
+        apply_anthropic_compat_headers(&mut h, "test", "messages", &entry.base_url, "test");
+        apply_provider_headers(&mut h, &entry, &entry.base_url);
+        assert_eq!(h["user-agent"], "fixture-harness/2");
+        assert_eq!(crate::probe::relay_headers(&entry, "https://relay.example/v1/messages", "test", false)["user-agent"], "fixture-harness/2");
+        entry.user_agent.clear();
+        apply_provider_headers(&mut h, &entry, &entry.base_url);
+        assert_eq!(h["user-agent"], "legacy/1");
+    }
 }

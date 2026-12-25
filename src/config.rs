@@ -31,12 +31,8 @@ fn active_addr() -> std::net::SocketAddr {
     crate::endpoint::client_addr(*ACTIVE_ADDR.get_or_init(crate::endpoint::preferred))
 }
 
-pub fn local_proxy_token() -> String {
-    std::env::var("EXO_PROXY_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "exo-local-key".to_string())
+pub fn listener_is_loopback() -> bool {
+    ACTIVE_ADDR.get_or_init(crate::endpoint::preferred).ip().is_loopback()
 }
 
 pub fn resolved_update_repo(cfg_repo: &str) -> String {
@@ -59,6 +55,10 @@ pub fn base_local_url() -> String {
 }
 
 pub fn home_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("EXO_TEST_PROFILE") {
+        return PathBuf::from(dir);
+    }
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -79,7 +79,9 @@ pub fn trace_log_path() -> PathBuf {
 }
 
 pub fn codex_config_path() -> PathBuf {
-    home_dir().join(".codex").join("config.toml")
+    std::env::var_os("CODEX_HOME").map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".codex")).join("config.toml")
 }
 
 pub fn codex_backup_path() -> PathBuf {
@@ -203,6 +205,13 @@ pub struct ProviderEntry {
     /// Optional mirror base URLs for multi-mirror speedtest
     #[serde(default)]
     pub mirror_urls: Vec<String>,
+    /// Optional User-Agent override sent to this provider. Blank preserves the
+    /// client UA when available and otherwise uses a harness-compatible default.
+    #[serde(default)]
+    pub user_agent: String,
+    /// Stealth / Strict Passthrough mode (ON by default for all providers: no auto cross-protocol bridging, no multi-key polling, no synthetic activation probes).
+    #[serde(default = "default_true")]
+    pub stealth_mode: bool,
 }
 
 fn default_accent() -> String {
@@ -251,9 +260,6 @@ pub struct ProxyConfig {
     /// Optional outbound secret/API-key redaction before sending prompts to third-party relays.
     #[serde(default)]
     pub privacy_filter_enabled: bool,
-    /// Stop runaway native Responses streams when enabled.
-    #[serde(default)]
-    pub reasoning_guard_enabled: bool,
     /// Rotate prompt cache affinity on Responses requests (best effort).
     #[serde(default)]
     pub decacher_enabled: bool,
@@ -315,6 +321,13 @@ fn default_circuit_cooldown() -> u64 {
     90
 }
 
+impl ProxyConfig {
+    /// Keep the first launch neutral until the appearance choice is saved.
+    pub fn mascot_hidden(&self) -> bool {
+        self.hide_mascot || !self.onboarding_seen
+    }
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
@@ -335,7 +348,6 @@ impl Default for ProxyConfig {
             circuit_failure_threshold: default_circuit_threshold(),
             circuit_cooldown_seconds: default_circuit_cooldown(),
             privacy_filter_enabled: false,
-            reasoning_guard_enabled: false,
             decacher_enabled: false,
             update_repo: String::new(),
             blocked_models: Vec::new(),
@@ -422,11 +434,9 @@ pub fn normalize_base_url(url: &str) -> String {
     if !low.starts_with("http://") && !low.starts_with("https://") {
         u = format!("https://{}", u);
     }
-    if u != crate::auth_import::CODEX_BASE && !u.to_lowercase().ends_with("/v1") {
-        let authority = u.split_once("://").map(|(_, rest)| rest).unwrap_or(&u);
-        if !authority.contains('/') {
-            u.push_str("/v1");
-        }
+    let authority = u.split_once("://").map(|(_, rest)| rest).unwrap_or(&u);
+    if !authority.contains('/') {
+        u.push_str("/v1");
     }
     u
 }
@@ -531,8 +541,21 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
     }
-    let tmp = path.with_extension("exo.tmp");
-    fs::write(&tmp, content).map_err(|e| format!("write temp file failed: {}", e))?;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).map_err(|e| format!("create temp file failed: {e}"))?;
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write temp file failed: {e}"));
+    }
     for attempt in 0..3 {
         match fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
@@ -540,10 +563,9 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
                 std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
             }
             Err(e) => {
-                // Fallback direct overwrite if Windows holds a short rename lock
-                let res = fs::write(path, content);
+                // Leave the last working configuration untouched on failure.
                 let _ = fs::remove_file(&tmp);
-                return res.map_err(|e2| format!("replace file failed: {} / {}", e, e2));
+                return Err(format!("replace file failed: {e}"));
             }
         }
     }
@@ -728,5 +750,21 @@ mod tests {
             normalize_base_url(crate::auth_import::CODEX_BASE),
             crate::auth_import::CODEX_BASE
         );
+    }
+}
+
+#[cfg(test)]
+mod first_launch_tests {
+    use super::*;
+
+    #[test]
+    fn first_launch_is_neutral_and_old_profiles_keep_their_choice() {
+        let mut cfg: ProxyConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.mascot_hidden());
+        cfg.onboarding_seen = true;
+        assert!(!cfg.mascot_hidden());
+        cfg.hide_mascot = true;
+        let after: ProxyConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(after.mascot_hidden());
     }
 }
