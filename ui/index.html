@@ -1045,6 +1045,36 @@
     will-change: transform, opacity;
   }
 
+  :root { --tool-corner: 22px; --tool-row: 12px; --tool-radius: 999px; }
+  .local-tools, .tool-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .tool-dialog { color: var(--text); background: var(--bg-surface); margin: auto; padding: 0;
+    width: min(660px, 94vw); max-height: 88vh; border: 1px solid var(--line-strong);
+    border-radius: var(--tool-corner); overflow: auto; }
+  .tool-dialog::backdrop { background: color-mix(in srgb, var(--bg) 72%, transparent); }
+  .tool-dialog .btn { min-height: 40px; transition: border-radius 220ms var(--glass-spring), background 200ms var(--ease); }
+  .tool-dialog .btn:active { border-radius: var(--tool-row); }
+  .tool-dialog .field { min-width: 0; margin: 0; }
+  .tool-dialog .tool-bar .field { flex: 1 1 165px; }
+  .tool-dialog .tool-bar { align-items: flex-end; }
+  .tool-dialog .field :is(input,select) { min-height: 40px; width: 100%; }
+  .tool-dialog textarea, .tool-dialog pre { font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .tool-dialog textarea { width: 100%; min-height: 27vh; resize: vertical; }
+  .tool-dialog pre { max-height: 34vh; overflow: auto; user-select: text; }
+  .tool-dialog p, .tool-dialog output { color: var(--text-2); overflow-wrap: anywhere; font: inherit; }
+  .tool-dialog output { flex: 1; white-space: pre-wrap; }
+  .tool-dialog output.problem { color: var(--amber); }
+  .tool-dialog :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+  .tool-dialog .tool-list { overflow: auto; max-height: 36vh; background: var(--bg-input); border-radius: var(--tool-row); }
+  .tool-list label { display: flex; align-items: center; gap: 12px; padding: 10px 14px; min-height: 44px; cursor: pointer; overflow-wrap: anywhere; }
+  .tool-list label:hover, .tool-list label:focus-within { background: var(--bg-hover); }
+  .tool-list label:has(input:checked) { background: var(--green-soft); }
+  .tool-list input { accent-color: var(--green); flex: none; }
+  .tool-list code { color: var(--text-2); font: 12px var(--mono); }
+  .tool-dialog [hidden] { display: none !important; }
+  @media (max-width: 600px) {
+    .tool-dialog .btn { min-height: 48px; }
+    .tool-dialog .modal-foot { flex-wrap: wrap; }
+  }
 </style>
 <link rel="stylesheet" href="/_ui/exa.css" />
 <link rel="stylesheet" href="/_ui/fx.css" />
@@ -1057,7 +1087,7 @@
     <div class="brand">
       <img class="brand-logo" src="/icon.png?v=2.0.1" alt="" width="22" height="22" data-tauri-drag-region />
       <span class="brand-name" data-tauri-drag-region>Exo Switch</span>
-      <span class="brand-addr" data-tauri-drag-region>127.0.0.1:8791</span>
+      <span class="brand-addr" id="listenerAddr" data-tauri-drag-region>Local proxy</span>
     </div>
 
     <nav class="nav-tabs" id="navTabs">
@@ -1083,7 +1113,7 @@
     </nav>
 
     <div class="top-right" data-tauri-drag-region>
-      <button class="btn btn-ghost icon-btn" onclick="openGuide(0)" title="Open Quick Guide">?</button>
+      <button class="btn btn-ghost icon-btn" onclick="openGuide(0)" title="Open setup" aria-label="Open setup">?</button>
       <button class="status-btn" onclick="toggleProxy()" title="Click to pause or resume local proxy">
         <span class="dot-live" id="gwDot"></span>
         <span id="gwText">Proxy On</span>
@@ -1135,7 +1165,7 @@
               </div>
               <div class="det-meta">
                 <button class="meta-btn" id="detUrl" onclick="copyText(this.textContent)" title="Copy upstream URL">-</button>
-                <button class="meta-btn" id="detRoute" onclick="copyText('http://127.0.0.1:8791' + this.textContent)" title="Copy local proxy route">-</button>
+                <button class="meta-btn" id="detRoute" onclick="copyText((S.local_url || location.origin) + this.textContent)" title="Copy local proxy route">-</button>
                 <span class="meta-btn" id="detEnv" style="cursor:default">-</span>
               </div>
             </div>
@@ -1150,7 +1180,7 @@
               <button class="btn btn-accent" id="btnActivate" onclick="activateSelected()">Activate</button>
               <button class="btn" id="btnTestProvider" onclick="testSelectedProvider()">Test All Models</button>
               <button class="btn" id="btnTestModel" disabled onclick="testSelectedModel()">Test Selected</button>
-              <button class="btn" onclick="scanSelected()">Refresh</button>
+              <button class="btn" id="btnScanSelected" onclick="scanSelected()">Refresh</button>
               <button class="btn" id="btnSpeedtest" onclick="Speed.run(selectedPid)" title="Time the primary address and mirrors">Speed test</button>
               <button class="btn" onclick="editSelected()">Edit</button>
               <details class="menu"><summary class="btn">More</summary><div class="menu-pop">
@@ -1693,13 +1723,16 @@
               <h3>Proxy Engine Settings</h3>
             </div>
             <div class="panel-head-right">
-              <span class="tag t-online">Anti-Luna Shield: Active</span>
+              <span class="tag t-online">Fallback blocker: active</span>
               <span class="tag t-muted" id="engineUpgraderTag">Model Upgrader: Off</span>
               <span class="tag t-muted">Protocol Bridge: Auto</span>
               <button class="btn btn-sm" onclick="openTraceModal()">View Trace Log</button>
             </div>
           </div>
           <div class="settings-grid">
+            <div class="field"><label for="setBlockedModels">Additional blocked model IDs</label>
+              <textarea id="setBlockedModels" rows="2" maxlength="25800" placeholder="One exact model ID per line"></textarea>
+              <small>Luna remains blocked. Turn off block notifications in Notices for silent enforcement.</small></div>
             <div class="field"><label>Key Cooldown (seconds)</label><input id="setCooldown" type="number" min="5" max="600" /></div>
             <div class="field"><label>Max Retries</label><input id="setRetries" type="number" min="1" max="50" /></div>
             <div class="field"><label>History limit in turns (0 is off, recommended)</label><input id="setTurnMax" type="number" min="0" max="500" /></div>
@@ -1720,12 +1753,41 @@
           </div>
           <div class="sys-row">
             <div class="sys-info">
-              <div class="sys-title">Outbound Secret & API Key Redaction</div>
-              <div class="sys-desc">Scans outgoing prompts and masks accidental <code>sk-</code>, <code>ghp_</code>, AWS keys, and JWTs before they reach third-party relays.</div>
+              <div class="sys-title">Privacy Guard</div>
+              <div class="sys-desc">Hide common keys, bearer tokens and email addresses in prompts. Restore exact placeholders in reply text, never in tool arguments.</div>
             </div>
-            <div class="toggle-pill" onclick="toggleBoolSetting('privacy_filter_enabled')">
-              <div class="switch" id="swPrivacy"></div>
+            <button class="toggle-pill" type="button" role="switch" aria-label="Privacy Guard" aria-checked="false" onclick="toggleBoolSetting('privacy_filter_enabled')">
+              <span class="switch" id="swPrivacy"></span>
               <span id="lblPrivacy">Off</span>
+            </button>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Decacher</div>
+              <div class="sys-desc">Use a fresh cache key on Responses requests. This can increase costs and quota usage. Providers may still cache prompts.</div>
+            </div>
+            <button class="toggle-pill" type="button" role="switch" aria-label="Decacher" aria-checked="false" onclick="toggleBoolSetting('decacher_enabled')">
+              <span class="switch" id="swDecacher"></span>
+              <span id="lblDecacher">Off</span>
+            </button>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
+              <div class="sys-title">Runaway reasoning guard</div>
+              <div class="sys-desc">Stops repeated empty reasoning on native Responses streams. A stopped stream is not replayed.</div>
+            </div>
+            <span class="tag">Always on</span>
+          </div>
+          <div class="sys-row local-tools">
+            <div class="sys-info">
+              <div class="sys-title">Codex &amp; model tools</div>
+              <div class="sys-desc">Manage local files, session credentials and the models published by this proxy.</div>
+            </div>
+            <div class="local-tools">
+              <button class="btn btn-sm" onclick="openTool('workspace')">Edit workspace</button>
+              <button class="btn btn-sm" onclick="openTool('history')">Align Codex history</button>
+              <button class="btn btn-sm" onclick="openTool('auth')">Import auth.json</button>
+              <button class="btn btn-sm" onclick="openTool('catalog')">Aggregation</button>
             </div>
           </div>
           <div class="sys-row">
@@ -1820,7 +1882,16 @@
           <div class="look-row"><span>Material</span><div class="seg" id="lookMaterial"><button type="button" data-v="acrylic">Acrylic</button><button type="button" data-v="mica">Mica</button><button type="button" data-v="clear">Clear</button></div></div>
           <div class="look-row"><span>Accent</span><div class="sw" id="lookAccent"><button type="button" data-v="#fafafa" style="--c:#fafafa" aria-label="White"></button><button type="button" data-v="#a78bfa" style="--c:#a78bfa" aria-label="Violet"></button><button type="button" data-v="#60a5fa" style="--c:#60a5fa" aria-label="Blue"></button><button type="button" data-v="#4ade80" style="--c:#4ade80" aria-label="Green"></button><button type="button" data-v="#fb923c" style="--c:#fb923c" aria-label="Orange"></button></div></div>
           <div class="look-row"><span>Working glow</span><div class="sw" id="lookGlow"><button type="button" data-v="#8b5cf6" style="--c:#8b5cf6" aria-label="Violet"></button><button type="button" data-v="#3b82f6" style="--c:#3b82f6" aria-label="Blue"></button><button type="button" data-v="#10b981" style="--c:#10b981" aria-label="Green"></button><button type="button" data-v="#f97316" style="--c:#f97316" aria-label="Orange"></button><button type="button" data-v="#ec4899" style="--c:#ec4899" aria-label="Pink"></button></div></div>
-          <button type="button" class="look-row" onclick="Look.set('motion', !Look.state.motion)"><span>Animations</span><i class="switch" id="lookMotion"></i></button>
+          <fieldset class="look-palette"><legend>Palette</legend>
+            <label>Primary<input id="lookPrimary" type="color"></label>
+            <label>Secondary<input id="lookSecondary" type="color"></label>
+            <label>Tertiary<input id="lookTertiary" type="color"></label>
+          </fieldset>
+          <div class="look-row"><label for="lookRadius">Corner radius</label><output for="lookRadius" id="lookRadiusVal"></output></div>
+          <input type="range" id="lookRadius" min="0" max="32" step="1">
+          <label class="look-row" for="lookBlur">Backdrop blur<input type="checkbox" id="lookBlur"></label>
+          <label class="look-row" for="lookMascot">Hide mascot everywhere<input type="checkbox" id="lookMascot" onchange="toggleBoolSetting('hide_mascot')"></label>
+          <button type="button" class="look-row" onclick="Look.set('motion', !Look.state.motion)"><span>Expressive motion</span><i class="switch" id="lookMotion"></i></button>
           <button type="button" class="look-row" onclick="Look.set('rail', !Look.state.rail)"><span>Compact provider list</span><i class="switch" id="lookRail"></i></button>
         </div></details>
       </div>
@@ -1833,8 +1904,8 @@
           <div class="fams" id="ocWho" role="group" aria-label="Providers to check"></div>
           <div class="look-row"><label for="ocEvery">Every</label><span><select class="limit-select" id="ocEvery"><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">hour</option><option value="180">3 hours</option><option value="720">12 hours</option></select>
             <button type="button" class="btn btn-sm" id="ocNow" onclick="fetch('/_api/notices/check', { method: 'POST' })">Check now</button></span></div>
-          <button type="button" class="look-row" onclick="Exa.flip('notify_luna')"><span>Tell me when Luna is blocked</span><i class="switch" id="ocLuna"></i></button>
-          <button type="button" class="look-row" onclick="Exa.flip('exa_overlay')"><span>Show Exa on top of other windows</span><i class="switch" id="ocTop"></i></button>
+          <button type="button" class="look-row" onclick="Exa.flip('notify_luna')"><span>Notify on blocked fallbacks</span><i class="switch" id="ocLuna"></i></button>
+          <button type="button" class="look-row" onclick="Exa.flip('exa_overlay')"><span>Show mascot overlay on other windows</span><i class="switch" id="ocTop"></i></button>
         </div>
         <div id="exaList"></div>
       </div></details>
@@ -1843,6 +1914,75 @@
 </div>
 
 <!-- Slide-over Provider Drawer -->
+<dialog class="tool-dialog" id="toolDialog" aria-labelledby="toolTitle">
+  <div class="modal-head">
+    <h3 id="toolTitle"></h3>
+    <button type="button" class="btn btn-ghost" onclick="closeTool()">Close</button>
+  </div>
+  <section id="tool-workspace" class="modal-body" hidden>
+    <p>Only the selected file or MCP section is edited. Existing files are backed up beside the original.</p>
+    <div class="tool-bar">
+      <div class="field">
+        <label for="workKind">Codex file</label>
+        <select id="workKind" onchange="changeDocument()">
+          <option value="agents">AGENTS.md</option>
+          <option value="override">AGENTS.override.md</option>
+          <option value="mcp">MCP servers · config.toml</option>
+          <option value="skill">Codex skill · SKILL.md</option>
+          <option value="shared_skill">Shared skill · SKILL.md</option>
+        </select>
+      </div>
+      <div id="skillField" class="field" hidden>
+        <label for="skillName">Existing or new skill</label>
+        <input id="skillName" list="skillNames" placeholder="my-skill" autocomplete="off" oninput="checkDocument()" />
+        <datalist id="skillNames"></datalist>
+      </div>
+      <button class="btn" id="workLoad" onclick="loadDocument()">Open / reload</button>
+    </div>
+    <div class="field">
+      <label for="workText" id="workPath">Contents</label>
+      <textarea id="workText" autocomplete="off" spellcheck="false" disabled oninput="checkDocument()"></textarea>
+    </div>
+    <p id="workHelp"></p>
+  </section>
+  <section id="tool-history" class="modal-body" hidden>
+    <p>Quit Codex before aligning CLI, desktop and archived chats to <code>custom</code>. The installed codex-threadripper CLI backs up each database and journals rollout changes. Recently active or unsafe rollouts may be skipped.</p>
+    <pre id="historyReport"></pre>
+  </section>
+  <section id="tool-auth" class="modal-body" hidden>
+    <p>Select one or more OpenAI/Codex JSON files or enter credentials below. Only access tokens, account IDs and API keys are sent to this local proxy. They stay in memory until restart or provider removal.</p>
+    <div class="field"><label for="authFiles">Authentication files</label><input type="file" id="authFiles" accept=".json,application/json" multiple /></div>
+    <div class="tool-bar">
+      <div class="field"><label for="accessToken">Access token</label><input id="accessToken" type="password" autocomplete="off" /></div>
+      <div class="field"><label for="accountId">ChatGPT account ID (optional)</label><input id="accountId" autocomplete="off" /></div>
+    </div>
+    <div class="tool-bar">
+      <div class="field"><label for="openaiKey">OpenAI API key</label><input id="openaiKey" type="password" autocomplete="off" /></div>
+      <div class="field"><label for="authModel">Default model (optional)</label><input id="authModel" placeholder="Model ID" /></div>
+    </div>
+    <label class="look-row" for="authRotate">Allow rotation between imported accounts<input type="checkbox" id="authRotate"></label>
+    <p>Off pins the first credential. On allows the session provider to select other imported credentials.</p>
+    <p>Codex OAuth uses streaming Responses at chatgpt.com. API keys use api.openai.com. No browser sign-in or token refresh. Reimport expired tokens.</p>
+  </section>
+  <section id="tool-catalog" class="modal-body" hidden>
+    <p>Publish selected models at <code>/v1/models</code>. Qualified IDs pin requests to one provider. Clear all to restore normal listing. Reactivate Codex through the proxy to refresh its picker.</p>
+    <div class="tool-bar">
+      <div class="field"><label for="catalogProvider">Provider</label><select id="catalogProvider" onchange="filterCatalog()"></select></div>
+      <div class="field"><label for="catalogSearch">Filter models</label><input id="catalogSearch" type="search" oninput="filterCatalog()" placeholder="Name or ID" /></div>
+    </div>
+    <div class="tool-bar">
+      <button class="btn" onclick="selectCatalog(true)">Select visible</button>
+      <button class="btn" onclick="selectCatalog(false)">Clear visible</button>
+      <button class="btn" onclick="selectCatalog(null)">Clear all</button>
+    </div>
+    <div class="tool-list" id="catalogList"></div>
+  </section>
+  <div class="modal-foot">
+    <output id="toolStatus" aria-live="polite"></output>
+    <button class="btn btn-primary" type="button" id="toolSave" onclick="saveTool()"></button>
+  </div>
+</dialog>
+
 <div class="overlay overlay-right" id="drawerBg" onclick="if(event.target===this)closeDrawer()">
   <div class="drawer">
     <div class="modal-head">
@@ -1863,32 +2003,34 @@
       </div>
       <div class="field"><label>Provider Name</label><input id="fName" placeholder="e.g. 12ZX, Claude, DeepSeek, Custom Relay" /></div>
       <div class="field"><label>Subtitle / Note</label><input id="fSub" placeholder="e.g. api.example.com - Relay" /></div>
-      <div class="field"><label>API Base URL (auto-appends /v1)</label><input id="fUrl" placeholder="https://api.example.com/v1" /></div>
+      <div class="field"><label>API Base URL (host-only URLs default to /v1)</label><input id="fUrl" placeholder="https://api.example.com/v1" /></div>
       <div class="field"><label>Environment Variable Key Name</label><input id="fEnv" placeholder="MY_PROVIDER_API_KEY" /></div>
       <div class="field">
         <label>Accent Color</label>
         <div class="swatches" id="swatchRow"></div>
       </div>
-      <div class="field"><label>API keys (Exo rotates between them)</label><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /></div>
+      <div class="field"><label>API keys (first key in strict mode)</label><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /></div>
       <div class="field"><label>Default Model (optional)</label><input id="fDefModel" placeholder="Leave blank to keep current Codex model" /></div>
       <div class="field"><label>Fallback Model (Luna models stripped automatically)</label><input id="fFallback" placeholder="Optional fallback on 400/404" /></div>
       <div class="field">
         <label>Upstream Protocol Mode</label>
         <select id="fProtocol">
-          <option value="auto">Auto (Responses + Chat Completions + Anthropic Bridge)</option>
+          <option value="auto">Auto (keep incoming protocol in strict mode)</option>
           <option value="responses">OpenAI /v1/responses Only</option>
           <option value="chat_completions">Chat Completions — DeepSeek / OpenAI (Bridged to Codex)</option>
           <option value="anthropic">Anthropic /v1/messages — Claude (Bridged to Codex)</option>
+          <option value="gemini">Gemini generateContent — Google (Bridged to Codex)</option>
         </select>
       </div>
       <div class="field">
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none">
           <input type="checkbox" id="fStealth" style="width:auto;margin:0;accent-color:var(--accent)" />
-          <span>Stealth Protection (On by default — Anti-Ban Proxy)</span>
+          <span>Stealth Protection · strict routing</span>
         </label>
-        <div style="font-size:11.5px;opacity:.75;margin-top:4px;line-height:1.4">Enabled automatically for every provider: blocks accidental cross-protocol conversion, pins to primary key #1 (no multi-key polling), caps retries, and skips synthetic activation probes. Only uncheck if you need legacy multi-key rotation or auto-bridging on a relaxed relay.</div>
+        <div style="font-size:11.5px;opacity:.75;margin-top:4px;line-height:1.4">On by default. In Auto mode, keep the incoming protocol; pin the first key, limit retries and skip synthetic activation probes. Selecting an explicit protocol opts into that adapter. Stealth does not redact prompts; enable Privacy Guard separately.</div>
       </div>
       <div class="field"><label>Mirror Base URLs (optional, one per line for Speedtest)</label><textarea id="fMirrors" rows="2" placeholder="https://mirror1.example.com/v1&#10;https://mirror2.example.com/v1"></textarea></div>
+      <div class="field"><label for="fUserAgent">Upstream User-Agent (optional)</label><input id="fUserAgent" maxlength="256" placeholder="Leave blank for the normal client header" /><small>Use a value supported by your provider. This does not upgrade the harness or add protocol capabilities.</small></div>
       <div class="field"><label>Extra Headers (one per line as Header: Value)</label><textarea id="fHeaders" rows="3" placeholder="X-ExosAI-Client: codex"></textarea></div>
     </div>
     <div class="modal-foot">
@@ -1915,25 +2057,55 @@
   </div>
 </div>
 
-<!-- First-Launch Interactive Guide Modal -->
-<div class="overlay overlay-center" id="guideBg" onclick="if(event.target===this)finishGuide()">
+<!-- No character art until the appearance choice and completion are saved together. -->
+<dialog class="guide-shell" id="guideBg" aria-labelledby="guideTitle" aria-describedby="guideSub">
   <div class="guide-modal">
-    <div class="guide-hero">
-      <div class="guide-step-kicker" id="guideKicker">Step 1 of 4</div>
-      <div class="guide-title" id="guideTitle">Welcome to Exo Switch</div>
-      <div class="guide-sub" id="guideSub">Your local AI proxy, model guard, and multi-tool provider switcher.</div>
+    <header class="guide-hero">
+      <div class="guide-step-kicker" id="guideKicker"></div>
+      <h2 class="guide-title" id="guideTitle" tabindex="-1">Set up Exo Switch</h2>
+      <p class="guide-sub" id="guideSub"></p>
+    </header>
+    <div class="guide-body scroll">
+      <section id="guideAppearance">
+        <label class="look-row" for="guideMascot">Hide mascot and desktop artwork<input type="checkbox" id="guideMascot"></label>
+        <fieldset class="look-palette"><legend>Color palette</legend>
+          <label>Primary<input id="guidePrimary" type="color" oninput="Look.set('accent',this.value)"></label>
+          <label>Secondary<input id="guideSecondary" type="color" oninput="Look.set('secondary',this.value)"></label>
+          <label>Tertiary<input id="guideTertiary" type="color" oninput="Look.set('glow',this.value)"></label>
+        </fieldset>
+        <label class="look-row" for="guideRadius">Corner radius <output id="guideRadiusVal" for="guideRadius"></output></label>
+        <input type="range" id="guideRadius" min="0" max="32" oninput="Look.set('radius',Number(this.value));byId('guideRadiusVal').value=this.value+' px'">
+        <label class="look-row" for="guideBlur">Backdrop blur<input type="checkbox" id="guideBlur" onchange="Look.set('blur',this.checked)"></label>
+        <label class="look-row" for="guideMotion">Expressive motion<input type="checkbox" id="guideMotion" onchange="Look.set('motion',this.checked)"></label>
+      </section>
+      <section id="guideMigration" hidden>
+        <p id="guideCcStatus">Checking for a local CC Switch database…</p>
+        <label class="look-row" for="guideUsage">Include daily usage totals from the database<input type="checkbox" id="guideUsage"></label>
+        <div class="tool-bar">
+          <button type="button" class="btn" id="guideDb" disabled onclick="importCcSwitchDb(this)">Import database</button>
+          <button type="button" class="btn" onclick="byId('guideJson').click()">Choose JSON file</button>
+          <input type="file" id="guideJson" accept=".json,application/json" hidden onchange="importCcSwitchJsonFile(this)">
+        </div>
+        <p>Imports providers, keys, mirrors and failover order into Exo Switch. The source is not modified. Prompts, skills and MCP servers are not migrated.</p>
+        <output id="guideCcResult" aria-live="polite"></output>
+      </section>
+      <section id="guideAccounts" hidden>
+        <p>Choose OpenAI/Codex authentication files or enter access tokens and account IDs. Credentials stay in memory and must be imported again after restart. No browser login or token refresh.</p>
+        <button type="button" class="btn" id="guideAuth" onclick="openTool('auth')">Set up session accounts</button>
+        <output id="guideAuthResult" aria-live="polite"></output>
+      </section>
     </div>
-    <div class="guide-body" id="guideBody"></div>
-    <div class="guide-foot">
-      <div class="guide-dots" id="guideDots"></div>
-      <div style="display:flex;gap:7px;align-items:center">
-        <button class="btn btn-ghost btn-sm" onclick="finishGuide()">Skip</button>
-        <button class="btn btn-sm" id="guidePrev" onclick="stepGuide(-1)">Back</button>
-        <button class="btn btn-primary btn-sm" id="guideNext" onclick="stepGuide(1)">Next</button>
+    <output id="guideError" aria-live="polite"></output>
+    <footer class="guide-foot">
+      <div class="guide-dots" id="guideDots" aria-hidden="true"></div>
+      <div class="tool-bar">
+        <button type="button" class="btn btn-ghost" onclick="finishGuide()">Finish setup now</button>
+        <button type="button" class="btn" id="guidePrev" onclick="stepGuide(-1)">Back</button>
+        <button type="button" class="btn btn-primary" id="guideNext" onclick="stepGuide(1)">Next</button>
       </div>
-    </div>
+    </footer>
   </div>
-</div>
+</dialog>
 
 <div id="winFrame" aria-hidden="true"><i class="frame"><i></i></i><b></b></div>
 <div class="exa-pop" id="exaPop" role="status"></div>
@@ -1984,7 +2156,7 @@ let S = {
   settings: {
     cooldown_seconds: 60, turn_limit_max: 0, turn_limit_keep_recent: 0, max_retries: 10,
     auto_failover: true, strict_model_failover: true, failover_queue: [],
-    circuit_failure_threshold: 3, circuit_cooldown_seconds: 90, privacy_filter_enabled: false, update_repo: ''
+    circuit_failure_threshold: 3, circuit_cooldown_seconds: 90, privacy_filter_enabled: false, decacher_enabled: false, blocked_models: [], hide_mascot: false, update_repo: ''
   },
   breakers: [], providers: [], model_usage: [], activity: [], trace: [],
   total_requests: 0, total_actual_calls: 0, in_progress: 0, failed_requests: 0,
@@ -2029,6 +2201,7 @@ function positionIndicator(containerId, indicatorId, activeSelector) {
 }
 
 function getEffectiveBadge(p) {
+  if (p.session_only) return { state: 'idle', label: 'Session', cls: 't-scan', dot: 'st-scan' };
   if (!p.key_count) return { state: 'nokey', label: 'Add key', cls: 't-nokey', dot: 'st-nokey' };
   const pr = p.probe || {};
   if (pr.testing) return { state: 'testing', label: 'Testing', cls: 't-scan', dot: 'st-scan' };
@@ -2159,6 +2332,7 @@ function renderAll() {
   const repo = S.settings?.update_repo;
   if (repo) for (const id of ['lnkSource', 'lnkStar']) document.getElementById(id).href = `https://github.com/${repo}`;
   renderSettings();
+  byId("listenerAddr").textContent = new URL(S.local_url || location.origin).host;
   Exa.paint();
   renderActiveView();
   requestAnimationFrame(() => {
@@ -2296,12 +2470,13 @@ function renderInspector(inPlaceModels = false) {
   const pb = document.getElementById('detProtoBadge');
   if (p.protocol && p.protocol !== 'auto') {
     pb.style.display = 'inline-flex';
-    pb.textContent = p.protocol === 'chat_completions' ? 'Chat Bridge' : 'Responses';
+    pb.textContent = ({chat_completions:'Chat Completions',anthropic:'Messages',gemini:'generateContent',responses:'Responses'})[p.protocol] || p.protocol;
   } else {
     pb.style.display = 'none';
   }
-  document.getElementById('btnBalance').disabled = !p.key_count;
-  document.getElementById('btnVerifyId').disabled = !p.key_count;
+  document.getElementById('btnBalance').disabled = !p.key_count || p.session_only;
+  document.getElementById('btnVerifyId').disabled = !p.key_count || p.session_only;
+  document.getElementById('btnScanSelected').disabled = !!p.session_only;
   document.getElementById('detUrl').textContent = p.base_url;
   document.getElementById('detRoute').textContent = p.route;
   document.getElementById('detEnv').textContent = `${p.env_key || 'ENV'} · ${p.key_count} key${p.key_count===1?'':'s'}`;
@@ -2320,7 +2495,7 @@ function renderInspector(inPlaceModels = false) {
   } else {
     btnTP.textContent = 'Test All Models'; btnTP.className = 'btn';
   }
-  btnTP.disabled = !p.key_count;
+  btnTP.disabled = !p.key_count || p.session_only;
 
   // Seamless inline key prompt when key_count == 0
   const kb = document.getElementById('keyBanner');
@@ -2388,7 +2563,8 @@ function renderModels() {
 
   if (models.length === 0) {
     renderedModelsSig = '';
-    const msg = !p.key_count
+    const msg = p.session_only ? 'Session credentials are not used for scans. Set a default model when importing.'
+      : !p.key_count
       ? 'Add your API key above to fetch and test models for this provider.'
       : (pr.state === 'scanning' ? 'Fetching /v1/models catalog...' : 'No models listed yet. Click Refresh or Scan Catalogs.');
     grid.innerHTML = `<div style="color:var(--text-3);font-size:12px;padding:6px">${esc(msg)}</div>`;
@@ -2429,7 +2605,7 @@ function renderModels() {
   grid.innerHTML = order.filter(f => byFam.get(f.id).length).map(f =>
     (order.length > 1 && family === 'all' ? `<h4 class="mgroup">${f.name}</h4>` : '') + byFam.get(f.id).join('')
   ).join('') || '<div class="mnone">No models match.</div>';
-  document.getElementById('btnTestModel').disabled = !hasSel || !p.key_count;
+  document.getElementById('btnTestModel').disabled = !hasSel || !p.key_count || p.session_only;
 }
 
 function fmtTok(n) {
@@ -2894,9 +3070,20 @@ function renderUaTable() {
     </tr>`).join('');
 }
 
+function applyMascotSetting() {
+  const hide = !!S.settings.hide_mascot;
+  const muted = !S.onboarding_seen || hide;
+  document.documentElement.classList.toggle('no-mascot', muted);
+  byId('lookMascot').checked = hide;
+  byId('ocTop').closest('button').disabled = muted;
+  if (Exa.wasMuted !== muted) { Exa.wasMuted = muted; Exa.mood = ''; Exa.paint(); }
+}
+
 function renderSettings() {
+  if (S.local_url) applyMascotSetting();
   const st = S.settings || {};
   const setVal = (id, v) => { const el = document.getElementById(id); if (el && document.activeElement !== el) el.value = v ?? ''; };
+  setVal('setBlockedModels', (st.blocked_models || []).join('\n'));
   setVal('setCooldown', st.cooldown_seconds);
   setVal('setRetries', st.max_retries);
   setVal('setTurnMax', st.turn_limit_max);
@@ -2908,8 +3095,13 @@ function renderSettings() {
   document.getElementById('lblAutoFailover').textContent = st.auto_failover ? 'Enabled' : 'Off';
   document.getElementById('swStrictModel').classList.toggle('on', !!st.strict_model_failover);
   document.getElementById('lblStrictModel').textContent = st.strict_model_failover ? 'Strict' : 'Relaxed';
-  document.getElementById('swPrivacy').classList.toggle('on', !!st.privacy_filter_enabled);
-  document.getElementById('lblPrivacy').textContent = st.privacy_filter_enabled ? 'Active' : 'Off';
+  for (const [suffix, key] of [['Privacy', 'privacy_filter'], ['Decacher', 'decacher']]) {
+    const active = !!st[key + '_enabled'];
+    const control = document.getElementById('sw' + suffix);
+    control.classList.toggle('on', active);
+    control.parentElement.setAttribute('aria-checked', String(active));
+    document.getElementById('lbl' + suffix).textContent = active ? 'Active' : 'Off';
+  }
   renderUpgrader();
   if (!window._ccStatusChecked) { window._ccStatusChecked = true; refreshCcSwitchStatus(); }
   const repoEl = document.getElementById('setUpdateRepo');
@@ -2964,6 +3156,7 @@ function renderSettings() {
 async function fetchState() {
   const r = await fetch('/_api/state');
   S = await r.json();
+  applyMascotSetting();
   renderAll();
   if (!S.onboarding_seen && !guideShownOnBoot) {
     guideShownOnBoot = true;
@@ -2994,7 +3187,7 @@ async function toggleProxy() {
   const r = await fetch('/_api/toggle', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
   const d = await r.json();
   S.enabled = d.enabled;
-  toast(d.enabled ? 'Proxy resumed on :8791' : 'Proxy paused');
+  toast(d.enabled ? 'Proxy resumed on ' + (S.local_url || location.origin) : 'Proxy paused');
   renderAll();
 }
 
@@ -3061,7 +3254,7 @@ function renderHarnessStrip() {
     const isOther = !isActive && !!svc?.wired && !!svc.pid;
     btn.classList.toggle('active', isActive);
     btn.classList.toggle('other', isOther);
-    btn.disabled = disabled;
+    btn.disabled = disabled || (p.session_only && kind !== 'codex');
     const stEl = btn.querySelector('.hstate');
     if (stEl && !btn.classList.contains('busy')) {
       stEl.textContent = isActive ? 'Active' : '';
@@ -3126,7 +3319,7 @@ function pickedModel() {
 async function activateSelected() {
   if (!selectedPid) return;
   await Setup.run('codex', selectedPid, '/_api/activate/' + encodeURIComponent(selectedPid), {
-    via_proxy: S.wire_via_proxy,
+    via_proxy: S.wire_via_proxy || !!S.providers.find(p => p.id === selectedPid)?.session_only,
     restart_app: S.restart_codex_on_switch,
     model: pickedModel()
   });
@@ -3262,6 +3455,7 @@ async function wireClient(kind, viaProxy = true) {
 
 async function saveSettings() {
   const payload = {
+    blocked_models: byId('setBlockedModels').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
     cooldown_seconds: Number(document.getElementById('setCooldown').value) || 60,
     max_retries: Number(document.getElementById('setRetries').value) || 10,
     turn_limit_max: Number(document.getElementById('setTurnMax').value) || 0,
@@ -3269,7 +3463,8 @@ async function saveSettings() {
     circuit_failure_threshold: Number(document.getElementById('setBreakerThreshold').value) || 3,
     circuit_cooldown_seconds: Number(document.getElementById('setBreakerCooldown').value) || 90,
   };
-  await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  const saved = await (await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) })).json();
+  if (!saved.ok) return toast(saved.message || 'Settings were not saved');
   toast('Engine & circuit breaker settings saved');
   fetchState();
 }
@@ -3282,10 +3477,244 @@ async function toggleBoolSetting(key) {
   const labels = {
     auto_failover: next ? 'Auto-Failover enabled' : 'Auto-Failover paused',
     strict_model_failover: next ? 'Strict Model Lock ON (no silent downgrades)' : 'Strict Model Lock relaxed',
-    privacy_filter_enabled: next ? 'Outbound Secret Redaction enabled' : 'Outbound Secret Redaction off',
+    privacy_filter_enabled: next ? 'Privacy Guard enabled' : 'Privacy Guard off',
+    decacher_enabled: next ? 'Decacher enabled' : 'Decacher off',
     model_upgrader_enabled: next ? 'Smart Model Upgrader enabled' : 'Smart Model Upgrader paused',
   };
   toast(labels[key] || 'Setting updated');
+}
+
+const toolEl = id => document.getElementById(id);
+const toolDialog = toolEl('toolDialog');
+const toolLabels = {
+  workspace: ['Codex workspace', 'Save changes'],
+  history: ['Align Codex history', 'Align to custom'],
+  auth: ['Import session credentials', 'Import for this session'],
+  catalog: ['Model aggregation', 'Save selection']
+};
+let activeTool, openedFile, catalogRows, catalogSelection;
+
+function toolStatus(message, problem = false) {
+  toolEl('toolStatus').textContent = message;
+  toolEl('toolStatus').classList.toggle('problem', problem);
+}
+
+async function toolRequest(path, payload) {
+  const response = await fetch('/_api/' + path, {
+    method: payload === undefined ? 'GET' : 'POST',
+    headers: {'Content-Type':'application/json','X-Exo-Editor':'1'},
+    cache: 'no-store', mode: 'same-origin', redirect: 'error',
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) throw Error(response.status === 403
+    ? 'Use the dashboard on a loopback-only instance.'
+    : 'Local request failed (' + response.status + ').');
+  const result = await response.json();
+  if (!result.ok && !result.partial) throw Error(result.message || result.error || 'Operation failed.');
+  return result;
+}
+
+// Lock both the document selector and save action during reads and writes.
+async function toolTask(task) {
+  if (toolDialog.hasAttribute('aria-busy')) return;
+  toolDialog.setAttribute('aria-busy', 'true');
+  const controls = toolDialog.querySelectorAll('button, input, textarea, select');
+  const enabled = [...controls].filter(el => !el.disabled);
+  enabled.forEach(el => el.disabled = true);
+  toolStatus('Working…');
+  try { await task(); }
+  catch (err) { toolStatus(err.message, true); }
+  finally {
+    enabled.forEach(el => el.disabled = false);
+    toolDialog.removeAttribute('aria-busy');
+    if (activeTool === 'workspace') checkDocument();
+    if (activeTool === 'catalog') toolEl('toolSave').disabled = !catalogRows;
+  }
+}
+
+function openTool(kind) {
+  activeTool = kind;
+  for (const section of Object.keys(toolLabels)) toolEl('tool-' + section).hidden = section !== kind;
+  toolEl('toolTitle').textContent = toolLabels[kind][0];
+  toolEl('toolSave').textContent = toolLabels[kind][1];
+  toolEl('toolSave').disabled = false;
+  toolStatus('');
+  toolDialog.showModal();
+  if (kind === 'workspace') return changeDocument();
+  if (kind === 'catalog') return loadCatalog();
+  if (kind === 'history') {
+    toolEl('historyReport').textContent = '';
+    return toolTask(() => historyAction('status'));
+  }
+}
+
+function discardEdits() {
+  return !openedFile || toolEl('workText').value === openedFile.initial || confirm('Discard unsaved edits?');
+}
+
+function closeTool() {
+  if (toolDialog.hasAttribute('aria-busy') || !discardEdits()) return;
+  openedFile = null;
+  for (const id of ['workText','skillName','authFiles','accessToken','accountId','openaiKey','authModel']) toolEl(id).value = '';
+  byId('authRotate').checked = false;
+  toolDialog.close();
+}
+toolDialog.addEventListener('cancel', e => { e.preventDefault(); closeTool(); });
+
+function checkDocument() {
+  const skill = !toolEl('skillField').hidden;
+  const name = skill ? toolEl('skillName').value.trim() : undefined;
+  const ready = openedFile && openedFile.name === name;
+  toolEl('workLoad').disabled = skill && !name;
+  toolEl('workText').disabled = !ready;
+  toolEl('toolSave').disabled = !ready || toolEl('workText').value === openedFile.initial;
+}
+
+function changeDocument() {
+  const kind = toolEl('workKind').value;
+  if (!discardEdits()) {
+    toolEl('workKind').value = openedFile.kind;
+    return;
+  }
+  openedFile = null;
+  toolEl('workPath').textContent = 'Contents';
+  toolEl('workText').value = toolEl('skillName').value = '';
+  toolEl('skillNames').replaceChildren();
+  const skill = kind.endsWith('skill');
+  toolEl('skillField').hidden = !skill;
+  toolEl('workHelp').textContent = skill ? 'Include name and description in YAML front matter.'
+    : kind === 'mcp' ? 'Use [mcp_servers.name] with command or url. Clearing the section removes all MCP servers.' : '';
+  if (!skill) return loadDocument();
+  return toolTask(async () => {
+    const {skills} = await toolRequest('workspace', {kind});
+    for (const name of skills) toolEl('skillNames').append(new Option(name, name));
+    toolStatus('Select an existing skill or enter a new name, then open it.');
+  });
+}
+
+function loadDocument(save = false) {
+  if (!save && !discardEdits()) return;
+  const kind = toolEl('workKind').value;
+  const name = kind.endsWith('skill') ? toolEl('skillName').value.trim() : undefined;
+  const text = toolEl('workText');
+  const request = {kind, name};
+  if (save) {
+    if (!openedFile || openedFile.kind !== kind || openedFile.name !== name) return;
+    request.original = openedFile.original;
+    request.content = openedFile.original.includes('\r\n') ? text.value.replaceAll('\n','\r\n') : text.value;
+    if (!request.content.trim() && !confirm('Clear this document or section?')) return;
+  }
+  return toolTask(async () => {
+    const d = await toolRequest('workspace', request);
+    text.value = d.content;
+    openedFile = {kind, name, original:d.content, initial:text.value};
+    toolEl('workPath').textContent = d.path;
+    if (!save && name && !d.content) text.value = '---\nname: ' + name + '\ndescription: \n---\n';
+    toolStatus(d.backup ? 'Saved. Backup: ' + d.backup : save ? 'Saved.' : '');
+  });
+}
+
+async function historyAction(action) {
+  const d = await toolRequest('codex/threadripper', action);
+  toolEl('historyReport').textContent = d.message;
+  toolStatus(d.partial ? 'Partial result. Review the report before retrying.' :
+    action === 'sync' ? 'History aligned.' : 'Review before aligning.', d.partial);
+}
+
+async function importSessionAuth() {
+  const files = [];
+  const selected = toolEl('authFiles').files;
+  if (selected.length > 64) throw Error('Choose at most 64 files.');
+  for (const file of selected) {
+    if (file.size > 1048576) throw Error('Authentication files must be under 1 MiB.');
+    let data;
+    try { data = JSON.parse(await file.text()); }
+    catch { throw Error('Invalid authentication JSON. Nothing imported.'); }
+    const tokens = data?.tokens ?? data;
+    const {access_token, account_id} = tokens ?? {};
+    const api_key = data?.OPENAI_API_KEY ?? data?.api_key;
+    if (!access_token && !api_key) throw Error('A file has no access token or API key. Nothing imported.');
+    files.push({access_token, account_id, api_key});
+  }
+  const access_token = toolEl('accessToken').value.trim();
+  const api_key = toolEl('openaiKey').value.trim();
+  if (access_token || api_key) files.push({access_token, account_id:toolEl('accountId').value.trim(), api_key});
+  if (!files.length) throw Error('Choose a JSON file or enter a credential.');
+  const d = await toolRequest('import/oauth', {files, model:toolEl('authModel').value.trim(), rotate_accounts:byId('authRotate').checked});
+  for (const id of ['authFiles','accessToken','accountId','openaiKey']) toolEl(id).value = '';
+  toolStatus(d.message);
+  if (byId('guideBg').open) byId('guideAuthResult').textContent = d.message;
+  fetchState();
+}
+
+function loadCatalog() {
+  catalogRows = null;
+  toolEl('catalogList').replaceChildren();
+  toolEl('catalogSearch').value = '';
+  const provider = toolEl('catalogProvider');
+  provider.replaceChildren(new Option('All providers', ''));
+  return toolTask(async () => {
+    const d = await toolRequest('aggregation/catalog');
+    catalogRows = d.models;
+    const selected = new Set(d.selected);
+    catalogSelection = new Set(catalogRows.filter(row => selected.has(row.id)).map(row => row.id));
+    for (const [id, name] of new Map(catalogRows.map(row => [row.provider_id,row.provider])))
+      provider.append(new Option(name, id));
+    filterCatalog();
+  });
+}
+
+function filterCatalog() {
+  if (!catalogRows) return;
+  const provider = toolEl('catalogProvider').value;
+  const q = toolEl('catalogSearch').value.toLowerCase().trim();
+  const list = toolEl('catalogList');
+  list.replaceChildren();
+  for (const row of catalogRows) {
+    if (provider && row.provider_id !== provider) continue;
+    if (!(row.id + ' ' + row.provider).toLowerCase().includes(q)) continue;
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = row.id;
+    box.checked = catalogSelection.has(row.id);
+    box.onchange = () => {
+      if (box.checked) catalogSelection.add(row.id); else catalogSelection.delete(row.id);
+      catalogCount();
+    };
+    label.append(box, row.id);
+    list.append(label);
+  }
+  if (!list.children.length) list.textContent = 'No matches. Scan providers or set a default model first.';
+  catalogCount();
+}
+
+function catalogCount() {
+  toolStatus(catalogSelection.size + ' selected · ' + toolEl('catalogList').children.length + ' visible');
+}
+
+function selectCatalog(mode) {
+  if (!catalogRows) return;
+  if (mode === null) catalogSelection.clear();
+  for (const box of toolEl('catalogList').querySelectorAll('input')) {
+    box.checked = !!mode;
+    if (mode) catalogSelection.add(box.value); else catalogSelection.delete(box.value);
+  }
+  catalogCount();
+}
+
+function saveTool() {
+  if (activeTool === 'workspace') return loadDocument(true);
+  if (activeTool === 'auth') return toolTask(importSessionAuth);
+  if (activeTool === 'history') {
+    if (confirm('Have you quit Codex? Align all eligible chats to custom now?'))
+      return toolTask(() => historyAction('sync'));
+    return;
+  }
+  return toolTask(async () => {
+    await toolRequest('aggregation/catalog', [...catalogSelection]);
+    toolStatus('Saved. ' + (catalogSelection.size ? 'Published ' + catalogSelection.size + ' models.' : 'Normal listing restored.'));
+  });
 }
 
 async function persistFailoverQueue(nextQueue) {
@@ -3696,67 +4125,50 @@ async function importConfigFile(input) {
   }
 }
 async function refreshCcSwitchStatus() {
-  const el = document.getElementById('ccSwitchStatusText');
-  const btn = document.getElementById('btnImportCcDb');
-  if (!el) return;
+  let message, available = false;
   try {
-    const r = await fetch('/_api/cc-switch/status');
-    const d = await r.json();
-    if (d.found && d.readable) {
-      el.textContent = `Detected ~/.cc-switch/cc-switch.db: ${d.provider_count || 0} providers, ${d.endpoint_count || 0} mirrors, ${d.usage_rows || 0} usage rows.`;
-      if (btn) btn.disabled = false;
-    } else if (d.found && !d.readable) {
-      el.textContent = 'CC Switch database found, but could not be read (close CC Switch if locked).';
-      if (btn) btn.disabled = false;
-    } else {
-      el.textContent = 'No ~/.cc-switch/cc-switch.db detected. You can still import or export CC Switch-compatible JSON anytime.';
-      if (btn) btn.disabled = true;
-    }
-  } catch {
-    el.textContent = 'Unable to check ~/.cc-switch/cc-switch.db right now.';
+    const d = await toolRequest('cc-switch/status');
+    available = !!(d.found && d.readable);
+    message = available ? 'Detected a database with ' + (d.provider_count || 0) + ' providers and ' + (d.endpoint_count || 0) + ' mirror endpoints.'
+      : d.found ? 'The database could not be read. Close CC Switch and retry, or choose JSON.'
+      : 'No local CC Switch database detected. You can still choose a JSON file.';
+  } catch { message = 'Could not check for a database. You can still choose a JSON file.'; }
+  for (const id of ['guideCcStatus','ccSwitchStatusText']) byId(id).textContent = message;
+  for (const id of ['guideDb','btnImportCcDb']) byId(id).disabled = !available;
+}
+async function ccImport(fromGuide, task) {
+  if (fromGuide && guideBusy) return;
+  if (fromGuide) setGuideBusy(true);
+  let message;
+  try {
+    const result = await task();
+    message = result.message;
+    await fetchState();
+  } catch (e) { message = e.message || 'Import failed.'; }
+  finally {
+    if (fromGuide) {
+      byId('guideCcResult').textContent = message;
+      setGuideBusy(false);
+    } else { toast(message); }
   }
 }
-async function importCcSwitchDb() {
-  const btn = document.getElementById('btnImportCcDb');
-  const oldText = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = 'Importing...'; }
-  try {
-    const r = await fetch('/_api/cc-switch/import-db', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ import_usage: true }),
-    });
-    const d = await r.json();
-    if (!d.ok) { toast(d.error || 'CC Switch DB import failed'); return; }
-    toast(d.message || `Imported ${d.imported_providers || 0} provider(s) from CC Switch DB`);
-    fetchState();
-    refreshCcSwitchStatus();
-  } catch {
-    toast('Failed to import from CC Switch DB');
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = oldText || 'Import CC Switch DB'; }
-  }
+async function importCcSwitchDb(button = byId('btnImportCcDb')) {
+  const wizard = button.id === 'guideDb';
+  button.disabled = true;
+  try { await ccImport(wizard, () => toolRequest('cc-switch/import-db', {import_usage:wizard ? byId('guideUsage').checked : true})); }
+  finally { await refreshCcSwitchStatus(); }
 }
 async function importCcSwitchJsonFile(input) {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    const text = await file.text();
-    const parsed = JSON.parse(text);
-    const r = await fetch('/_api/cc-switch/import-json', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(parsed),
+    await ccImport(input.id === 'guideJson', async () => {
+      let parsed;
+      try { parsed = JSON.parse((await file.text()).trim()); }
+      catch { throw Error('Invalid CC Switch JSON. Nothing imported.'); }
+      return toolRequest('cc-switch/import-json', parsed);
     });
-    const d = await r.json();
-    if (!d.ok) { toast(d.error || 'CC Switch JSON import failed'); return; }
-    toast(d.message || `Imported ${d.imported_providers || 0} provider(s) from CC Switch JSON`);
-    fetchState();
-  } catch {
-    toast('Invalid CC Switch JSON file');
-  } finally {
-    input.value = '';
-  }
+  } finally { input.value = ''; }
 }
 async function exportCcSwitch(includeKeys) {
   if (includeKeys && !confirm('This CC Switch export file will include your API keys in plain text. Keep it private! Continue?')) return;
@@ -3782,81 +4194,66 @@ async function restorePresets() {
   fetchState();
 }
 
-// First-Launch Interactive Guide
+// Opening or stepping through setup never imports anything.
 const GUIDE_STEPS = [
-  {
-    title: 'Welcome to Exo Switch',
-    sub: 'A fast, local AI proxy and multi-tool provider switcher that stays quietly in your Windows System Tray.',
-    items: [
-      { badge: '01', h: 'One-Click Provider Switching', p: 'Paste an API key inline on any provider and click Activate to wire Codex Desktop (or wire Claude Code, Gemini CLI, OpenCode & DeepSeek in Wiring & Engine).' },
-      { badge: '02', h: 'Add or Remove Anything', p: 'Use + Add Provider for custom relays, or hover any provider in the sidebar and click × to permanently remove ones you do not use.' },
-      { badge: '03', h: 'Runs Silently in System Tray', p: 'Closing this window keeps the 127.0.0.1:8791 proxy alive in the Windows tray arrow (^). Reopen anytime from the tray icon.' },
-    ]
-  },
-  {
-    title: 'Strict Model-Aware Failover & Guards',
-    sub: 'Built so your coding sessions stay alive without ever getting silently downgraded to a weaker model.',
-    items: [
-      { badge: 'FO', h: 'Strict Model Lock (On by Default)', p: 'When a provider goes down, Exo Switch only fails over to backups that carry the exact same requested model — it will never downgrade gpt-6.3-astra to a worse model.' },
-      { badge: 'CB', h: 'Automatic Circuit Breaker', p: 'Consecutive 5xx/429/network failures temporarily trip a provider circuit so requests skip dead relays immediately until cooldown expires.' },
-      { badge: 'BR', h: 'Anti-Luna Shield & Protocol Bridge', p: 'Blocks unwanted Luna downgrades and automatically translates /v1/responses ↔ /v1/chat/completions for relays that only speak chat completions.' },
-    ]
-  },
-  {
-    title: 'Live Testing, Spoof Check & Speedtest',
-    sub: 'Verify what an upstream relay actually serves before trusting it with your work.',
-    items: [
-      { badge: 'ID', h: 'Verify ID (Spoof Check)', p: 'Select a model and click Verify ID to inspect the real reported model name, system fingerprint, and TTFT — catching silent swaps immediately.' },
-      { badge: '$$', h: 'Balance & Mirror Speedtest', p: 'Check remaining provider credits with Balance, or add backup Mirror URLs in Edit / Keys and benchmark them with one-click Promote Fastest.' },
-      { badge: 'OK', h: 'Catalog Scan & Live Probes', p: 'Click Scan Catalogs or Test All Models to see real-time latency and live health badges across every model.' },
-    ]
-  },
-  {
-    title: 'Traffic Telemetry, Privacy & Safe Sharing',
-    sub: 'Full visibility into every request, with zero hardcoded keys so you can share the app safely.',
-    items: [
-      { badge: 'TT', h: 'Persistent TTFT & Token Telemetry', p: 'The Routing tab tracks Time-to-First-Token, input/output tokens, swaps, and failover badges — saved locally with zero hot-path overhead.' },
-      { badge: 'PR', h: 'Outbound Secret Redaction & Env Scanner', p: 'Enable Secret Redaction in Wiring & Engine to mask accidental sk-/ghp_/AWS tokens, and scan for conflicting Windows environment variables.' },
-      { badge: 'EX', h: 'Safe Config Export', p: 'Export your provider list with API keys automatically stripped so friends can import your setup safely. Reopen this guide anytime via the ? button.' },
-    ]
-  }
+  ['guideAppearance', 'Make the dashboard yours', 'The mascot stays off until first-launch setup is finished. Colors and effects are saved in this window profile.'],
+  ['guideMigration', 'Bring providers from CC Switch', 'Optional. Import a local database or a JSON configuration, or continue without importing.'],
+  ['guideAccounts', 'Connect session accounts', 'Optional. Return here with the ? button, or add a provider from the dashboard.'],
 ];
-
+let guideBusy = false;
 function renderGuideStep() {
-  const s = GUIDE_STEPS[guideStep];
-  document.getElementById('guideKicker').textContent = `Step ${guideStep + 1} of ${GUIDE_STEPS.length}`;
-  document.getElementById('guideTitle').textContent = s.title;
-  document.getElementById('guideSub').textContent = s.sub;
-  document.getElementById('guideBody').innerHTML = s.items.map(it => `
-    <div class="guide-item">
-      <div class="guide-badge">${it.badge}</div>
-      <div><h5>${esc(it.h)}</h5><p>${esc(it.p)}</p></div>
-    </div>`).join('');
-  document.getElementById('guideDots').innerHTML = GUIDE_STEPS.map((_, i) =>
-    `<span class="gdot ${i === guideStep ? 'active' : ''}"></span>`
-  ).join('');
-  document.getElementById('guidePrev').style.visibility = guideStep === 0 ? 'hidden' : 'visible';
-  document.getElementById('guideNext').textContent = guideStep === GUIDE_STEPS.length - 1 ? 'Get Started' : 'Next';
+  const [id, title, sub] = GUIDE_STEPS[guideStep];
+  for (const [panel] of GUIDE_STEPS) byId(panel).hidden = panel !== id;
+  byId('guideTitle').textContent = title;
+  byId('guideSub').textContent = sub;
+  byId('guideKicker').textContent = 'Setup · ' + (guideStep + 1) + ' of ' + GUIDE_STEPS.length;
+  byId('guideDots').replaceChildren(...GUIDE_STEPS.map((_, i) => {
+    const dot = document.createElement('span'); dot.className = i === guideStep ? 'gdot active' : 'gdot'; return dot;
+  }));
+  byId('guidePrev').hidden = guideStep === 0;
+  byId('guideNext').textContent = guideStep === GUIDE_STEPS.length - 1 ? 'Finish' : 'Next';
+  if (id === 'guideMigration') refreshCcSwitchStatus();
+  byId('guideTitle').focus();
 }
 function openGuide(step = 0) {
+  if (byId('guideBg').open) return;
   guideStep = step;
+  byId('guideMascot').checked = !!S.settings.hide_mascot;
+  for (const [id, source] of [['guidePrimary','lookPrimary'], ['guideSecondary','lookSecondary'], ['guideTertiary','lookTertiary'], ['guideRadius','lookRadius']]) byId(id).value = byId(source).value;
+  byId('guideRadiusVal').value = byId('guideRadius').value + ' px';
+  byId('guideBlur').checked = Look.state.blur;
+  byId('guideMotion').checked = Look.state.motion;
+  byId('guideError').textContent = '';
+  byId('guideBg').showModal();
   renderGuideStep();
-  document.body.classList.add('modal-open');
-  document.getElementById('guideBg').classList.add('open');
 }
 function stepGuide(delta) {
-  if (guideStep + delta >= GUIDE_STEPS.length) { finishGuide(); return; }
+  if (guideBusy) return;
+  if (guideStep + delta >= GUIDE_STEPS.length) return finishGuide();
   guideStep = Math.max(0, guideStep + delta);
   renderGuideStep();
 }
-async function finishGuide() {
-  document.body.classList.remove('modal-open');
-  document.getElementById('guideBg').classList.remove('open');
-  if (!S.onboarding_seen) {
-    S.onboarding_seen = true;
-    fetch('/_api/onboarding/seen', { method: 'POST' }).catch(() => {});
-  }
+function setGuideBusy(busy) {
+  guideBusy = busy;
+  byId('guideBg').setAttribute('aria-busy', String(busy));
+  byId('guideBg').querySelector('.guide-foot').inert = busy;
+  byId('guideBg').querySelector('.guide-body').inert = busy;
 }
+async function finishGuide() {
+  const dialog = byId('guideBg');
+  if (!dialog.open || toolDialog.open || guideBusy) return;
+  setGuideBusy(true);
+  const hide = byId('guideMascot').checked;
+  try {
+    await toolRequest('onboarding/seen', {hide_mascot:hide});
+    S.onboarding_seen = true;
+    S.settings.hide_mascot = hide;
+    applyMascotSetting();
+    dialog.close();
+  } catch (e) { byId('guideError').textContent = e.message; }
+  finally { setGuideBusy(false); }
+}
+byId('guideBg').addEventListener('cancel', e => { e.preventDefault(); finishGuide(); });
 
 // Trace Modal
 async function openTraceModal() {
@@ -3892,7 +4289,7 @@ function openDrawer() {
 
   document.getElementById('drawerTitle').textContent = 'Add Provider';
   KeyList.load([]);
-  ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders'].forEach(id => document.getElementById(id).value = '');
+  ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders','fUserAgent'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('fProtocol').value = 'auto';
   document.getElementById('fStealth').checked = true;
   drawerAccent = '#E86A33'; renderSwatches();
@@ -3901,6 +4298,7 @@ function openDrawer() {
 }
 async function editSelected() {
   if (!selectedPid) return;
+  if (S.providers.find(p => p.id === selectedPid)?.session_only) return openTool('auth');
   const r = await fetch('/_api/provider/' + encodeURIComponent(selectedPid));
   const p = await r.json();
   document.getElementById('drawerTitle').textContent = 'Edit ' + (p.name || selectedPid);
@@ -3912,6 +4310,7 @@ async function editSelected() {
   KeyList.load(p.keys || []);
   document.getElementById('fDefModel').value = p.default_model || '';
   document.getElementById('fFallback').value = p.fallback_model || '';
+  byId('fUserAgent').value = p.user_agent || '';
   document.getElementById('fProtocol').value = p.protocol || 'auto';
   document.getElementById('fStealth').checked = p.stealth_mode !== false;
   document.getElementById('fMirrors').value = (p.mirror_urls || []).join('\n');
@@ -3945,6 +4344,7 @@ async function saveProvider() {
     default_model: document.getElementById('fDefModel').value.trim(),
     fallback_model: document.getElementById('fFallback').value.trim(),
     protocol: document.getElementById('fProtocol').value || 'auto',
+    user_agent: byId('fUserAgent').value.trim(),
     stealth_mode: !!document.getElementById('fStealth').checked,
     mirror_urls: document.getElementById('fMirrors').value,
     extra_headers,
@@ -4062,9 +4462,11 @@ function connectSSE() {
 }
 
 document.addEventListener('keydown', (e) => {
+  if (document.getElementById('toolDialog').open) return;
   const inField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '');
   if (e.key === '/' && !inField) {
     e.preventDefault(); document.getElementById('txtSearch')?.focus();
+  } else if (byId('guideBg').open || toolDialog.open) { return;
   } else if (e.key === 'Escape') {
     closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops();
   } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {

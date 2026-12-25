@@ -30,7 +30,31 @@ Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**,
 
 Third-party relays and coding harnesses are great until a `429` storm kills a 20-minute refactor, an upstream silently downgrades your model, or a bloated Electron wrapper eats half a gigabyte of RAM in the background.
 
-**Exo Switch** sits locally on `127.0.0.1:8791` as a fast native Rust proxy and Windows System Tray app, paired with a separate Tauri window that uses **zero RAM** the moment you close it. One click wires your CLI and desktop coding tools, and everything stays on your machine.
+**Exo Switch** sits locally on a loopback address (normally `127.0.0.1:8791`) as a fast native Rust proxy and Windows System Tray app, paired with a separate Tauri window that uses **zero RAM** the moment you close it. If the preferred port is occupied, the backend reserves an available loopback port, records it under `~/ExoProxy/`, and the desktop window follows it instead of killing or silently failing against the other process. One click wires your CLI and desktop coding tools, and everything stays on your machine.
+
+## First launch and migration
+
+First launch opens **Setup** with artwork suppressed. Choose **Hide mascot and desktop artwork** and finish to keep Exa hidden, including the desktop overlay. Palette (primary, secondary and tertiary), corner radius, blur and expressive motion are local to the browser or desktop window profile; mascot visibility and setup completion are saved by the proxy. Returning users can reopen Setup with **?**. Skipping does not import, probe or wire a provider.
+
+- **Bring providers from CC Switch:** choose the detected SQLite database (opened read-only) or a provider JSON file, including per-app configurations. Provider IDs, selected Codex endpoint, models, supported protocol metadata, keys, mirrors and failover order are used where available. Custom base paths are preserved. Database usage totals are a separate opt-in in Setup. The result counts new, updated, unchanged and skipped entries and those needing credentials. Entries with ambiguous or missing addresses are skipped instead of guessing where to send their keys. This is not a full restore of CC Switch prompts, skills, MCPs, vendor OAuth sessions or opaque metadata.
+- **Connect session accounts:** select OpenAI/Codex `auth.json` files or enter access tokens/account IDs or OpenAI API keys. The app does not search for credential files. It only imports the selected fields, ignores refresh/ID tokens, never opens a browser and does not refresh expired tokens. Credentials stay in memory and can only go to the fixed official endpoints, without redirects. Reimport after restarting or expiry. Codex OAuth uses streaming Responses. The first slot is pinned unless **Allow rotation** is explicitly selected. Importing does not activate an account.
+
+## Routing and workspace tools
+
+| Control | Behavior |
+| --- | --- |
+| Align Codex history | After wiring Codex, quit its clients and review **Align Codex history** in Wiring & Engine. Exo calls the separately installed [codex-threadripper CLI](https://github.com/Wangnov/codex-threadripper) on PATH with the stable `custom` provider. Its backups are in `backups/` beside each database; its rollout journal covers session metadata. Busy or unsafe files can be skipped: check the report before retrying. No chats are moved by Setup. |
+| Edit workspace | On the loopback dashboard, edit Codex MCP tables, `AGENTS.md`, `AGENTS.override.md` and named Codex/shared `SKILL.md` manifests. Edits are validated, checked for stale content and backed up. Exo does not execute a skill or MCP command. These are local workspace files, not per-provider instructions. |
+| Model picker and aggregation | Keep using the dashboard filters and the ordered, model-aware failover queue. **Aggregation** publishes selected IDs at `/v1/models` as `exo/<provider>/<model>`. These pin **both** provider and model; no silent fallback to another relay. Clear the selection to restore ordinary listing. |
+| Wire formats | Clients can use Chat Completions, Responses, Anthropic Messages and Gemini `generateContent` / `streamGenerateContent`. Select a native upstream protocol in the provider editor to bridge other clients. Matching-native paths preserve vendor fields such as signed thinking blocks. Cross-format adapters support ordinary text, streaming and common tool calls, but cannot promise vendor-specific reasoning/signatures or server-tool parity. Token counting requires a matching native provider. |
+| Stealth Protection | Upstream's per-provider strict routing is **not** a redaction filter. In strict Auto mode Exo forwards the incoming protocol; it does not learn a different protocol by probing. It pins the first key, caps retries and skips synthetic activation probes. An explicit upstream protocol is an operator choice to enable the corresponding bridge. |
+| Privacy Guard | Opt-in masking replaces recognized keys, bearer tokens, private keys and emails with per-request placeholders. Exact placeholders are restored in display text (including streamed text); executable tool arguments stay masked. Signed native blocks that would need rewriting are rejected rather than silently corrupted. Images, opaque fields, unrecognized secrets and paraphrased placeholders are not protected or reconstructed. This is not a DLP guarantee. |
+| Decacher | Opt-in fresh `prompt_cache_key` on Responses inference. This can raise costs and quota usage; an upstream can ignore the key or cache independently. |
+| Reasoning-loop guard | The always-on native Responses protection from [upstream #6](https://github.com/Exortal/exo-switch/issues/6) stops repeated empty reasoning events and reports `reasoning_loop_detected`. It does not replay the interrupted stream. |
+| Blocked models | Add exact IDs alongside the built-in Luna rule. Disable **Notify on blocked fallbacks** for quiet enforcement; disallowed models are still blocked and excluded from catalogs. |
+| Provider User-Agent | Set **Upstream User-Agent** under **Edit / Keys** for a provider that documents a particular client header. Blank uses the normal client/compatibility behavior. This changes only a header, not harness capabilities or account permissions. |
+
+Codex wiring, the workspace editor and history alignment use an absolute `CODEX_HOME` if set, otherwise `~/.codex`. Review the history status report before syncing.
 
 <br />
 
@@ -118,7 +142,7 @@ Exo Switch checks GitHub Releases directly from the topbar or **Wiring & Engine 
 
 Exo Switch is designed to be auditable, local-first, and transparent:
 
-- **Loopback-Only by Default** — Binds strictly to `127.0.0.1:8791` (overrideable via `EXO_SWITCH_HOST` / `EXO_SWITCH_PORT`).
+- **Loopback-Only by Default** — Binds strictly to loopback (normally `127.0.0.1:8791`, overrideable via `EXO_SWITCH_HOST` / `EXO_SWITCH_PORT`). If that port is already occupied, Exo Switch allocates and advertises another local port.
 - **Zero Telemetry, Local Keys** — Your API keys stay on your machine in `~/ExoProxy/proxy_config.json`, remain masked in the UI with hold-to-reveal, and are never sent anywhere except the upstream provider you select.
 - **Placeholder Local Token** — Wired tools send a local placeholder bearer token (`EXO_PROXY_KEY`) that Exo strips before forwarding your real key upstream.
 - **One-Click Config Restore** — Before wiring `~/.codex/config.toml`, Exo creates a one-time backup at `~/ExoProxy/codex_config.backup.toml` that you can restore anytime.
@@ -163,12 +187,20 @@ cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir
 #   src-tauri\target\release\exo-switch-ui.exe (native Tauri window)
 ```
 
+To validate without real providers, credentials, or chat history:
+
+```powershell
+cargo test --locked
+cargo test --locked -- --ignored      # optional: codex-threadripper on PATH, disposable history
+node scripts/smoke-dashboard.mjs      # Node 22+ and Chromium; CHROME_BIN can select a binary
+```
+
 <br />
 
 ## Troubleshooting
 
 - **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` and `WebView2Loader.dll` sit in the same folder as `exo-switch.exe` (the installer handles this automatically). If missing, Exo falls back to an Edge/Chrome app window.
-- **Port `8791` already in use** — Check the Windows System Tray for an already-running Exo Switch instance, or set `EXO_SWITCH_PORT` to another port.
+- **Port `8791` already in use** — Exo Switch automatically chooses another local port. Re-run wiring for tools that cached the previous route; the active address is shown in the dashboard and tray tooltip.
 - **Codex still pointing to an old provider** — Open **Wiring & Engine** and re-apply wiring, or click **Restore Backup** to revert `~/.codex/config.toml`.
 - **Need help or want to share a provider preset?** Join the [Exo Switch Discord](https://discord.gg/mp72DbHSK).
 

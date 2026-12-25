@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
 
 pub const HOST: &str = "127.0.0.1";
-pub const PORT: u16 = 8791;
+static ACTIVE_ADDR: OnceLock<std::net::SocketAddr> = OnceLock::new();
 const MAX_TRACE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB auto-rotation cap
 
 pub fn local_host() -> String {
@@ -20,19 +20,19 @@ pub fn local_host() -> String {
 }
 
 pub fn local_port() -> u16 {
-    std::env::var("EXO_SWITCH_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(PORT)
+    active_addr().port()
 }
 
-pub fn local_proxy_token() -> String {
-    std::env::var("EXO_PROXY_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "exo-local-key".to_string())
+pub fn set_active_addr(addr: std::net::SocketAddr) {
+    let _ = ACTIVE_ADDR.set(addr);
+}
+
+fn active_addr() -> std::net::SocketAddr {
+    crate::endpoint::client_addr(*ACTIVE_ADDR.get_or_init(crate::endpoint::preferred))
+}
+
+pub fn listener_is_loopback() -> bool {
+    ACTIVE_ADDR.get_or_init(crate::endpoint::preferred).ip().is_loopback()
 }
 
 pub fn resolved_update_repo(cfg_repo: &str) -> String {
@@ -42,14 +42,23 @@ pub fn resolved_update_repo(cfg_repo: &str) -> String {
             return trimmed.to_string();
         }
     }
-    let t = cfg_repo.trim(); if !t.is_empty() { t.to_string() } else { "Exortal/exo-switch".to_string() }
+    let t = cfg_repo.trim();
+    if !t.is_empty() {
+        t.to_string()
+    } else {
+        "Exortal/exo-switch".to_string()
+    }
 }
 
 pub fn base_local_url() -> String {
-    format!("http://{}:{}", local_host(), local_port())
+    format!("http://{}", active_addr())
 }
 
 pub fn home_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("EXO_TEST_PROFILE") {
+        return PathBuf::from(dir);
+    }
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -70,7 +79,9 @@ pub fn trace_log_path() -> PathBuf {
 }
 
 pub fn codex_config_path() -> PathBuf {
-    home_dir().join(".codex").join("config.toml")
+    std::env::var_os("CODEX_HOME").map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".codex")).join("config.toml")
 }
 
 pub fn codex_backup_path() -> PathBuf {
@@ -78,7 +89,10 @@ pub fn codex_backup_path() -> PathBuf {
 }
 
 pub fn opencode_config_path() -> PathBuf {
-    home_dir().join(".config").join("opencode").join("opencode.json")
+    home_dir()
+        .join(".config")
+        .join("opencode")
+        .join("opencode.json")
 }
 
 pub const EXO_CLAUDE_DESKTOP_PROFILE_ID: &str = "00000000-0000-4000-8000-000000e80501";
@@ -185,12 +199,16 @@ pub struct ProviderEntry {
     pub fallback_model: String,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
-    /// "auto" (default), "responses", or "chat_completions"
+    /// "auto" (default), "responses", "chat_completions", "anthropic", or "gemini"
     #[serde(default = "default_protocol")]
     pub protocol: String,
     /// Optional mirror base URLs for multi-mirror speedtest
     #[serde(default)]
     pub mirror_urls: Vec<String>,
+    /// Optional User-Agent override sent to this provider. Blank preserves the
+    /// client UA when available and otherwise uses a harness-compatible default.
+    #[serde(default)]
+    pub user_agent: String,
     /// Stealth / Strict Passthrough mode (ON by default for all providers: no auto cross-protocol bridging, no multi-key polling, no synthetic activation probes).
     #[serde(default = "default_true")]
     pub stealth_mode: bool,
@@ -206,6 +224,9 @@ fn default_protocol() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
+    /// Operator-selected qualified model IDs, in publication order.
+    #[serde(default)]
+    pub aggregated_models: Vec<String>,
     #[serde(default)]
     pub initialized: bool,
     #[serde(default)]
@@ -239,10 +260,18 @@ pub struct ProxyConfig {
     /// Optional outbound secret/API-key redaction before sending prompts to third-party relays.
     #[serde(default)]
     pub privacy_filter_enabled: bool,
+    /// Rotate prompt cache affinity on Responses requests (best effort).
+    #[serde(default)]
+    pub decacher_enabled: bool,
     /// Optional GitHub repository slug ("owner/repo") for in-app release update checks.
     #[serde(default)]
     pub update_repo: String,
-    /// Tell the user when a Luna model is blocked.
+    /// Extra, case-insensitive exact model IDs; the built-in Luna rule remains active.
+    #[serde(default)]
+    pub blocked_models: Vec<String>,
+    #[serde(default)]
+    pub hide_mascot: bool,
+    /// Deliver notifications for blocked models (independent of enforcement).
     #[serde(default = "default_true")]
     pub notify_luna: bool,
     /// Show notices on top of other windows.
@@ -260,6 +289,8 @@ pub struct ProxyConfig {
     pub model_upgrade_rules: Vec<crate::upgrader::ModelUpgradeRule>,
     #[serde(default)]
     pub providers: HashMap<String, ProviderEntry>,
+    #[serde(skip)]
+    pub sessions: crate::auth_import::Sessions,
 }
 
 fn default_true() -> bool {
@@ -290,9 +321,18 @@ fn default_circuit_cooldown() -> u64 {
     90
 }
 
+impl ProxyConfig {
+    /// Keep the first launch neutral until the appearance choice is saved.
+    pub fn mascot_hidden(&self) -> bool {
+        self.hide_mascot || !self.onboarding_seen
+    }
+}
+
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
+            aggregated_models: Vec::new(),
+            sessions: Default::default(),
             initialized: false,
             onboarding_seen: false,
             default_provider: "omniai".to_string(),
@@ -308,7 +348,10 @@ impl Default for ProxyConfig {
             circuit_failure_threshold: default_circuit_threshold(),
             circuit_cooldown_seconds: default_circuit_cooldown(),
             privacy_filter_enabled: false,
+            decacher_enabled: false,
             update_repo: String::new(),
+            blocked_models: Vec::new(),
+            hide_mascot: false,
             notify_luna: true,
             exa_overlay: true,
             auto_check: Default::default(),
@@ -391,7 +434,8 @@ pub fn normalize_base_url(url: &str) -> String {
     if !low.starts_with("http://") && !low.starts_with("https://") {
         u = format!("https://{}", u);
     }
-    if !u.to_lowercase().ends_with("/v1") {
+    let authority = u.split_once("://").map(|(_, rest)| rest).unwrap_or(&u);
+    if !authority.contains('/') {
         u.push_str("/v1");
     }
     u
@@ -497,8 +541,21 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
     }
-    let tmp = path.with_extension("exo.tmp");
-    fs::write(&tmp, content).map_err(|e| format!("write temp file failed: {}", e))?;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).map_err(|e| format!("create temp file failed: {e}"))?;
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write temp file failed: {e}"));
+    }
     for attempt in 0..3 {
         match fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
@@ -506,10 +563,9 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
                 std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
             }
             Err(e) => {
-                // Fallback direct overwrite if Windows holds a short rename lock
-                let res = fs::write(path, content);
+                // Leave the last working configuration untouched on failure.
                 let _ = fs::remove_file(&tmp);
-                return res.map_err(|e2| format!("replace file failed: {} / {}", e, e2));
+                return Err(format!("replace file failed: {e}"));
             }
         }
     }
@@ -518,8 +574,8 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
 
 pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
     let path = config_path();
-    let body = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("serialize config failed: {}", e))?;
+    let body =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize config failed: {}", e))?;
     atomic_write_file(&path, format!("{}\n", body).as_bytes())
 }
 
@@ -633,7 +689,11 @@ pub fn resolve_active_provider<'a>(
     }
     if let Some(ep) = explicit_pid {
         if let Some(e) = cfg.providers.get(ep) {
-            return Some((ep.to_string(), e, resolve_provider_display_name(ep, Some(e))));
+            return Some((
+                ep.to_string(),
+                e,
+                resolve_provider_display_name(ep, Some(e)),
+            ));
         }
         for (k, e) in &cfg.providers {
             if k.eq_ignore_ascii_case(ep) {
@@ -652,7 +712,9 @@ pub fn resolve_active_provider<'a>(
         }
     }
     for (k, e) in &cfg.providers {
-        if !e.keys.is_empty() && !e.base_url.trim().is_empty() {
+        if (!e.keys.is_empty() || cfg.sessions.slots(k, e).is_some())
+            && !e.base_url.trim().is_empty()
+        {
             return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
         }
     }
@@ -660,4 +722,49 @@ pub fn resolve_active_provider<'a>(
         .iter()
         .next()
         .map(|(k, e)| (k.clone(), e, resolve_provider_display_name(k, Some(e))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_host_only_urls_get_the_default_v1_suffix() {
+        assert_eq!(
+            normalize_base_url("api.example.test"),
+            "https://api.example.test/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.example.test/v1"),
+            "https://api.example.test/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://google.example/v1beta"),
+            "https://google.example/v1beta"
+        );
+        assert_eq!(
+            normalize_base_url("https://relay.example/plan/v3"),
+            "https://relay.example/plan/v3"
+        );
+        assert_eq!(
+            normalize_base_url(crate::auth_import::CODEX_BASE),
+            crate::auth_import::CODEX_BASE
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_launch_tests {
+    use super::*;
+
+    #[test]
+    fn first_launch_is_neutral_and_old_profiles_keep_their_choice() {
+        let mut cfg: ProxyConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.mascot_hidden());
+        cfg.onboarding_seen = true;
+        assert!(!cfg.mascot_hidden());
+        cfg.hide_mascot = true;
+        let after: ProxyConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(after.mascot_hidden());
+    }
 }

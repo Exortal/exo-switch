@@ -282,7 +282,11 @@ mod win_tray {
         let Some(ctx) = TRAY_CTX.get().filter(|_| hwnd != 0) else {
             return;
         };
-        let mut nid = make_nid(hwnd as HWND, ctx.icon_ptr as HICON, current_tip(&ctx.state));
+        let mut nid = make_nid(
+            hwnd as HWND,
+            ctx.icon_ptr as HICON,
+            &current_tip(&ctx.state),
+        );
         nid.u_flags |= NIF_INFO;
         nid.dw_info_flags = NIIF_INFO;
         write_tip(&mut nid.sz_info_title, title);
@@ -292,12 +296,16 @@ mod win_tray {
         }
     }
 
-    fn current_tip(state: &AppState) -> &'static str {
-        if state.enabled.load(Ordering::Relaxed) {
-            "Exo Switch — Proxy Running (127.0.0.1:8791)"
+    fn current_tip(state: &AppState) -> String {
+        let status = if state.enabled.load(Ordering::Relaxed) {
+            "Running"
         } else {
-            "Exo Switch — Proxy Paused (127.0.0.1:8791)"
-        }
+            "Paused"
+        };
+        format!(
+            "Exo Switch — Proxy {status} ({})",
+            crate::config::base_local_url()
+        )
     }
 
     fn load_embedded_tray_icon() -> HICON {
@@ -385,11 +393,9 @@ mod win_tray {
             CMD_TOGGLE => {
                 let prev = ctx.state.enabled.load(Ordering::Relaxed);
                 ctx.state.enabled.store(!prev, Ordering::Relaxed);
-                ctx.state.emit_event(
-                    "proxy_toggle",
-                    serde_json::json!({ "enabled": !prev }),
-                );
-                let nid = make_nid(hwnd, ctx.icon_ptr as HICON, current_tip(&ctx.state));
+                ctx.state
+                    .emit_event("proxy_toggle", serde_json::json!({ "enabled": !prev }));
+                let nid = make_nid(hwnd, ctx.icon_ptr as HICON, &current_tip(&ctx.state));
                 Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
             CMD_QUIT => {
@@ -411,7 +417,7 @@ mod win_tray {
         let taskbar_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
         if taskbar_msg != 0 && msg == taskbar_msg {
             if let Some(ctx) = TRAY_CTX.get() {
-                let nid = make_nid(hwnd, ctx.icon_ptr as HICON, current_tip(&ctx.state));
+                let nid = make_nid(hwnd, ctx.icon_ptr as HICON, &current_tip(&ctx.state));
                 Shell_NotifyIconW(NIM_ADD, &nid);
             }
             return 0;
@@ -421,7 +427,9 @@ mod win_tray {
             WM_TRAYICON => {
                 let event = (l_param as u32) & 0xFFFF;
                 match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => open_window_debounced(),
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => {
+                        open_window_debounced()
+                    }
                     WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd),
                     _ => {}
                 }
@@ -476,7 +484,10 @@ mod win_tray {
             }
 
             let tb_msg_name = to_wide("TaskbarCreated");
-            WM_TASKBAR_CREATED.store(RegisterWindowMessageW(tb_msg_name.as_ptr()), Ordering::Relaxed);
+            WM_TASKBAR_CREATED.store(
+                RegisterWindowMessageW(tb_msg_name.as_ptr()),
+                Ordering::Relaxed,
+            );
 
             let hicon = load_embedded_tray_icon();
             let _ = TRAY_CTX.set(TrayContext {
@@ -485,7 +496,7 @@ mod win_tray {
                 icon_ptr: hicon as usize,
             });
 
-            let nid = make_nid(hwnd, hicon, current_tip(&state));
+            let nid = make_nid(hwnd, hicon, &current_tip(&state));
             Shell_NotifyIconW(NIM_ADD, &nid);
             TRAY_HWND.store(hwnd as usize, Ordering::Relaxed);
 

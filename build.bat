@@ -6,10 +6,9 @@ set "INSTALL_DIR=%LOCALAPPDATA%\ExoSwitch"
 set "INSTALLED_EXE=%INSTALL_DIR%\exo-switch.exe"
 set "INSTALLED_ICO=%INSTALL_DIR%\icon.ico"
 
-echo Stopping any running Exo Switch or old proxy on port 8791...
+echo Stopping any running Exo Switch process...
 taskkill /F /IM exo-switch-ui.exe >nul 2>&1
 taskkill /F /IM exo-switch.exe >nul 2>&1
-powershell.exe -NoProfile -Command "Get-NetTCPConnection -LocalPort 8791 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 
 echo Building Exo Switch backend (Rust Release - LTO Optimized)...
 cargo build --release --locked

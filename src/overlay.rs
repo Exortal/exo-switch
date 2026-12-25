@@ -41,6 +41,15 @@ fn full_screen_app() -> bool {
     false
 }
 
+pub fn dismiss() {
+    if let Ok(mut c) = CHILD.lock() {
+        if let Some(mut child) = c.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn running() -> bool {
     CHILD
         .lock()
@@ -49,8 +58,12 @@ fn running() -> bool {
 }
 
 fn start(id: i64) -> bool {
-    let Some(exe) = window_exe() else { return false };
-    let child = std::process::Command::new(exe).arg(format!("--overlay={id}")).spawn();
+    let Some(exe) = window_exe() else {
+        return false;
+    };
+    let child = std::process::Command::new(exe)
+        .arg(format!("--overlay={id}"))
+        .spawn();
     match (child, CHILD.lock()) {
         (Ok(c), Ok(mut slot)) => {
             *slot = Some(c);
@@ -68,10 +81,17 @@ pub fn mark_shown(id: i64) {
 /// Shows the notice, or calls `instead` when the overlay cannot. An overlay
 /// that is already up picks the notice up from the event stream; if it was just
 /// closing and missed it, a new one is started.
-pub fn show(id: i64, instead: impl FnOnce() + Send + 'static) {
+pub fn show(
+    id: i64,
+    state: std::sync::Arc<crate::proxy::AppState>,
+    instead: impl FnOnce() + Send + 'static,
+) {
     std::thread::spawn(move || {
         let mut tries = 0;
         loop {
+            if state.config_snapshot().mascot_hidden() {
+                return;
+            }
             if SHOWN.load(Ordering::Relaxed) >= id {
                 return;
             }

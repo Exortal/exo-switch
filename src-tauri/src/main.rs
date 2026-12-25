@@ -12,8 +12,9 @@
 //! With `--overlay=<notice id>` it is Exa instead: a small see-through window
 //! above everything else that shows the notice and exits.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+#[path = "../../src/endpoint.rs"]
+mod endpoint;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -40,60 +41,17 @@ const UPDATE_GRACE: Duration = Duration::from_secs(45);
 // Backend process
 // ---------------------------------------------------------------------------
 
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name)
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default.to_string())
-}
-
-/// Host and port the backend listens on (same variables it reads itself).
-fn backend_addr() -> (String, u16) {
-    let host = match env_or("EXO_SWITCH_HOST", "127.0.0.1").as_str() {
-        // "Listen everywhere" is not an address a window can open.
-        "0.0.0.0" => "127.0.0.1".to_string(),
-        h => h.to_string(),
-    };
-    let port = env_or("EXO_SWITCH_PORT", "8791")
-        .parse()
-        .ok()
-        .filter(|p| *p > 0)
-        .unwrap_or(8791);
-    (host, port)
+fn backend_addr() -> SocketAddr {
+    let preferred = endpoint::preferred();
+    endpoint::client_addr(endpoint::remembered(preferred).unwrap_or(preferred))
 }
 
 fn dashboard_url() -> Url {
-    let (host, port) = backend_addr();
-    Url::parse(&format!("http://{host}:{port}/_ui"))
-        .unwrap_or_else(|_| Url::parse("http://127.0.0.1:8791/_ui").unwrap())
-}
-
-fn socket_addr() -> Option<SocketAddr> {
-    backend_addr().to_socket_addrs().ok()?.next()
+    Url::parse(&format!("http://{}/_ui", backend_addr())).expect("socket address URL")
 }
 
 fn backend_healthy() -> bool {
-    socket_addr().is_some_and(|a| health_check(a).unwrap_or(false))
-}
-
-/// Instant check that nothing listens yet; a refused connection is slow on
-/// Windows. Only for startup, before this process starts a backend itself.
-fn port_is_free() -> bool {
-    socket_addr().is_some_and(|a| TcpListener::bind(a).is_ok())
-}
-
-fn health_check(addr: SocketAddr) -> std::io::Result<bool> {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
-    s.set_write_timeout(Some(Duration::from_secs(1)))?;
-    write!(
-        s,
-        "GET /_api/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut body = String::new();
-    s.take(4096).read_to_string(&mut body)?;
-    Ok(body.contains("\"exo-switch\""))
+    endpoint::healthy(backend_addr())
 }
 
 /// The backend sits next to this executable.
@@ -169,7 +127,10 @@ fn set_glass(window: WebviewWindow, material: String) -> Result<(), String> {
     // Applying one material does not remove the last one, so clear first.
     window.set_effects(None).map_err(|e| e.to_string())?;
     if let Some(e) = effect {
-        let config = EffectsBuilder::new().effect(e).color(Color(10, 10, 10, 60)).build();
+        let config = EffectsBuilder::new()
+            .effect(e)
+            .color(Color(10, 10, 10, 60))
+            .build();
         window.set_effects(config).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -177,9 +138,10 @@ fn set_glass(window: WebviewWindow, material: String) -> Result<(), String> {
 
 /// Lets the dashboard, and only that address, use the window buttons.
 fn allow_dashboard(app: &AppHandle) -> tauri::Result<()> {
-    let origin = dashboard_url().origin().ascii_serialization();
+    let addr = backend_addr();
+    let origin = format!("http://{addr}");
     app.add_capability(
-        CapabilityBuilder::new("dashboard")
+        CapabilityBuilder::new(format!("dashboard-{}", addr.port()))
             .local(false)
             .remote(format!("{origin}/*"))
             .window(WINDOW)
@@ -272,7 +234,9 @@ fn create_window(app: &AppHandle, healthy: bool) -> tauri::Result<WebviewWindow>
 /// The pelican wall is a website, opened live in a window of its own. `wall.js`
 /// hides everything around the results. It gets no access to Exo.
 fn is_wall(url: &Url) -> bool {
-    url.scheme() == "https" && url.host_str() == Some("mozhenzhen.com") && url.path().starts_with("/pelican")
+    url.scheme() == "https"
+        && url.host_str() == Some("mozhenzhen.com")
+        && url.path().starts_with("/pelican")
 }
 
 fn open_wall(app: &AppHandle, url: Url) {
@@ -303,6 +267,10 @@ fn open_wall(app: &AppHandle, url: Url) {
 
 /// Follows the backend for the life of the window.
 fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
+    let mut granted = std::collections::HashSet::new();
+    if live {
+        granted.insert(backend_addr());
+    }
     let mut misses = 0u32;
     let mut waiting_until = Instant::now() + START_GRACE;
     let mut view = "starting";
@@ -319,7 +287,18 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
         if backend_healthy() {
             misses = 0;
             start_error = false;
-            if !live {
+            let addr = backend_addr();
+            if !live
+                || window
+                    .url()
+                    .is_ok_and(|url| url.origin() != dashboard_url().origin())
+            {
+                if !granted.contains(&addr) {
+                    if allow_dashboard(window.app_handle()).is_err() {
+                        continue;
+                    }
+                    granted.insert(addr);
+                }
                 live = window.navigate(dashboard_url()).is_ok();
             }
             continue;
@@ -349,7 +328,10 @@ fn overlay_position(app: &AppHandle) -> (f64, f64) {
     let (scale, area) = (screen.scale_factor(), screen.work_area());
     let right = f64::from(area.position.x) + f64::from(area.size.width);
     let bottom = f64::from(area.position.y) + f64::from(area.size.height);
-    (right / scale - OVERLAY_SIZE.0, bottom / scale - OVERLAY_SIZE.1)
+    (
+        right / scale - OVERLAY_SIZE.0,
+        bottom / scale - OVERLAY_SIZE.1,
+    )
 }
 
 /// The page closes the window when it is done, which ends the process. It must
@@ -420,10 +402,12 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| focus(app)))
         .invoke_handler(tauri::generate_handler![start_backend, set_glass])
         .setup(|app| {
-            let healthy = !port_is_free() && backend_healthy();
+            let healthy = backend_healthy();
             // Start the backend first: it is usually ready before the webview is.
             let failed = !healthy && spawn_backend().is_err();
-            allow_dashboard(app.handle())?;
+            if healthy {
+                allow_dashboard(app.handle())?;
+            }
             let window = create_window(app.handle(), healthy)?;
             std::thread::spawn(move || watch(window, healthy, failed));
             Ok(())
@@ -434,7 +418,12 @@ fn main() {
         // Closing the window ends this process only; the backend keeps running.
         // The pelican wall goes with it.
         Ok(app) => app.run(|app, event| {
-            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = event {
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = event
+            {
                 if label == WINDOW {
                     app.exit(0);
                 }

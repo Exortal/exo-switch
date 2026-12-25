@@ -1,7 +1,6 @@
 //! Tier 1 & Tier 2 engine modules for Exo Switch:
 //! - Strict model-aware failover & per-provider circuit breaker
 //! - Responses API <-> Chat Completions protocol translation bridge
-//! - Outbound secret / API-key redaction filter (pre-compiled OnceLock regexes)
 //! - Persistent usage telemetry (JSON, zero SQLite overhead)
 //! - On-demand provider balance lookup, multi-mirror speedtest, model identity spoof check
 //! - Windows environment variable conflict scanner
@@ -107,10 +106,7 @@ impl CircuitBreaker {
             e.consecutive_failures = 0;
             trace_line(&format!(
                 "CIRCUIT_OPEN    | pid={:<11} | trip=#{} | cooldown={}s | reason={}",
-                pid,
-                e.total_trips,
-                eff_cd,
-                e.last_error
+                pid, e.total_trips, eff_cd, e.last_error
             ));
             return true;
         }
@@ -331,130 +327,6 @@ pub fn pick_failover_candidates(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Outbound Secret / API-Key Redaction Filter (OnceLock Pre-compiled)
-// ---------------------------------------------------------------------------
-fn secret_patterns() -> &'static Vec<(&'static str, Regex)> {
-    static PATS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
-    PATS.get_or_init(|| {
-        vec![
-            (
-                "[REDACTED_PRIVATE_KEY]",
-                Regex::new(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----")
-                    .unwrap(),
-            ),
-            (
-                "[REDACTED_API_KEY]",
-                Regex::new(r"\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
-            ),
-            (
-                "[REDACTED_GH_TOKEN]",
-                Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap(),
-            ),
-            (
-                "[REDACTED_GOOGLE_KEY]",
-                Regex::new(r"\bAIza[0-9A-Za-z_-]{30,}\b").unwrap(),
-            ),
-            (
-                "[REDACTED_AWS_KEY]",
-                Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
-            ),
-            (
-                "[REDACTED_SLACK_TOKEN]",
-                Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b").unwrap(),
-            ),
-        ]
-    })
-}
-
-fn redact_string(s: &str, count: &mut usize) -> Option<String> {
-    let pats = secret_patterns();
-    let mut cur: Option<String> = None;
-    for (replacement, re) in pats {
-        let target = cur.as_deref().unwrap_or(s);
-        if re.is_match(target) {
-            let mut hits = 0usize;
-            let next = re
-                .replace_all(target, |_caps: &regex::Captures| {
-                    hits += 1;
-                    *replacement
-                })
-                .into_owned();
-            *count += hits;
-            cur = Some(next);
-        }
-    }
-    cur
-}
-
-fn redact_value_in_place(val: &mut Value, count: &mut usize) {
-    match val {
-        Value::String(s) => {
-            if let Some(redacted) = redact_string(s, count) {
-                *s = redacted;
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                redact_value_in_place(item, count);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                // Only redact content/payload fields, never model IDs or schema metadata
-                if matches!(
-                    k.as_str(),
-                    "text"
-                        | "content"
-                        | "input"
-                        | "messages"
-                        | "instructions"
-                        | "prompt"
-                        | "output"
-                        | "arguments"
-                ) {
-                    redact_value_in_place(v, count);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-#[inline]
-fn may_contain_secret(raw: &[u8]) -> bool {
-    const MARKERS: &[&[u8]] = &[
-        b"sk-", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_",
-        b"AIza", b"AKIA", b"xox", b"PRIVATE KEY",
-    ];
-    MARKERS.iter().any(|m| raw.windows(m.len()).any(|w| w == *m))
-}
-
-pub fn redact_outbound_secrets(body: Bytes) -> (Bytes, usize) {
-    // Fast-path byte scan: skip JSON DOM parsing completely on 99.9% of requests
-    if !may_contain_secret(&body) {
-        return (body, 0);
-    }
-    let Ok(mut parsed) = serde_json::from_slice::<Value>(&body) else {
-        return (body, 0);
-    };
-    let mut count = 0usize;
-    if let Some(obj) = parsed.as_object_mut() {
-        for field in ["input", "messages", "instructions", "prompt"] {
-            if let Some(v) = obj.get_mut(field) {
-                redact_value_in_place(v, &mut count);
-            }
-        }
-    }
-    if count == 0 {
-        return (body, 0);
-    }
-    match serde_json::to_vec(&parsed) {
-        Ok(vec) => (Bytes::from(vec), count),
-        Err(_) => (body, 0),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 4. Protocol Translation Bridge (/v1/responses <-> /v1/chat/completions)
 // ---------------------------------------------------------------------------
 fn flatten_content_to_text(v: &Value) -> String {
@@ -557,7 +429,10 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                             .or_else(|| item.get("id"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("call_custom_0");
-                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("apply_patch");
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("apply_patch");
                         let raw_in = item.get("input").and_then(|v| v.as_str()).unwrap_or("");
                         let args = serde_json::to_string(&json!({ "input": raw_in }))
                             .unwrap_or_else(|_| "{}".to_string());
@@ -587,10 +462,7 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                         // Skip OpenAI-only encrypted reasoning items when bridging to Chat Completions
                     }
                     _ => {
-                        let role = item
-                            .get("role")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("user");
+                        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
                         let mapped_role = if role == "developer" { "system" } else { role };
                         let text = item
                             .get("content")
@@ -601,7 +473,8 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                                 if last.get("role").and_then(|v| v.as_str()) == Some(mapped_role)
                                     && last.get("tool_calls").is_none()
                                 {
-                                    if let Some(prev) = last.get("content").and_then(|v| v.as_str()) {
+                                    if let Some(prev) = last.get("content").and_then(|v| v.as_str())
+                                    {
                                         let merged = format!("{}\n\n{}", prev, text);
                                         if let Some(lo) = last.as_object_mut() {
                                             lo.insert("content".into(), json!(merged));
@@ -646,7 +519,8 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                 if let Some(fobj) = t.get("function").and_then(|v| v.as_object()) {
                     let mut clean_f = fobj.clone();
                     clean_f.remove("strict");
-                    chat_tools.push(json!({ "type": "function", "function": Value::Object(clean_f) }));
+                    chat_tools
+                        .push(json!({ "type": "function", "function": Value::Object(clean_f) }));
                 } else if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
                     chat_tools.push(json!({
                         "type": "function",
@@ -685,7 +559,9 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
         }
     }
 
-    serde_json::to_vec(&Value::Object(out)).ok().map(Bytes::from)
+    serde_json::to_vec(&Value::Object(out))
+        .ok()
+        .map(Bytes::from)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -732,7 +608,10 @@ pub fn extract_usage_tokens_full(val: &Value) -> TokenUsage {
     let cached = u
         .get("input_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
-        .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")))
+        .or_else(|| {
+            u.get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+        })
         .or_else(|| u.get("cache_read_input_tokens"))
         .or_else(|| u.get("cached_tokens"))
         .and_then(|v| v.as_u64())
@@ -774,9 +653,8 @@ pub fn extract_tokens_from_sse_line(line: &str, acc: &mut TokenUsage) {
     static IN_RE: OnceLock<Regex> = OnceLock::new();
     static OUT_RE: OnceLock<Regex> = OnceLock::new();
     static CACHE_RE: OnceLock<Regex> = OnceLock::new();
-    let in_re = IN_RE.get_or_init(|| {
-        Regex::new(r#""(?:input_tokens|prompt_tokens)"\s*:\s*(\d+)"#).unwrap()
-    });
+    let in_re = IN_RE
+        .get_or_init(|| Regex::new(r#""(?:input_tokens|prompt_tokens)"\s*:\s*(\d+)"#).unwrap());
     let out_re = OUT_RE.get_or_init(|| {
         Regex::new(r#""(?:output_tokens|completion_tokens)"\s*:\s*(\d+)"#).unwrap()
     });
@@ -920,7 +798,12 @@ impl ChatToResponsesSse {
             return Vec::new();
         };
         if let Some(e) = val.get("error").filter(|e| !e.is_null()) {
-            let why = e.get("message").and_then(|m| m.as_str()).or(e.as_str()).unwrap_or("The provider reported an error.").to_string();
+            let why = e
+                .get("message")
+                .and_then(|m| m.as_str())
+                .or(e.as_str())
+                .unwrap_or("The provider reported an error.")
+                .to_string();
             return self.fail(&why);
         }
         if let Some(r) = val["choices"][0]["finish_reason"].as_str() {
@@ -1002,7 +885,11 @@ impl ChatToResponsesSse {
                     let resp = &self.resp_id;
                     // Without an id from the provider, one that no other answer uses.
                     let entry = self.tool_calls.entry(idx).or_insert_with(|| {
-                        (format!("call_{}_{}", &resp[5..], idx), String::new(), String::new())
+                        (
+                            format!("call_{}_{}", &resp[5..], idx),
+                            String::new(),
+                            String::new(),
+                        )
                     });
                     if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                         if !id.is_empty() {
@@ -1023,7 +910,11 @@ impl ChatToResponsesSse {
                                 }),
                             ));
                         }
-                        if let Some(args) = f.get("arguments").and_then(|v| v.as_str()).filter(|a| !a.is_empty()) {
+                        if let Some(args) = f
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .filter(|a| !a.is_empty())
+                        {
                             entry.2.push_str(args);
                             out.push_str(&Self::fmt_sse(
                                 "response.function_call_arguments.delta",
@@ -1056,7 +947,8 @@ impl ChatToResponsesSse {
         if self.completed {
             return Vec::new();
         }
-        let whole = |args: &str| args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok();
+        let whole =
+            |args: &str| args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok();
         if self.finish_reason.is_empty() && self.tool_calls.values().any(|t| !whole(&t.2)) {
             return self.fail("The provider's answer stopped in the middle of a tool call.");
         }
@@ -1073,31 +965,47 @@ impl ChatToResponsesSse {
                 "response.output_text.done",
                 &json!({ "type": "response.output_text.done", "item_id": self.msg_id, "output_index": 0, "content_index": 0, "text": self.full_text }),
             ));
-            done(&mut out, 0, json!({
-                "id": self.msg_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{ "type": "output_text", "text": self.full_text, "annotations": [] }]
-            }));
+            done(
+                &mut out,
+                0,
+                json!({
+                    "id": self.msg_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": self.full_text, "annotations": [] }]
+                }),
+            );
         }
         let mut tc_keys: Vec<usize> = self.tool_calls.keys().copied().collect();
         tc_keys.sort();
         for idx in tc_keys {
             if let Some((cid, name, args)) = self.tool_calls.get(&idx) {
-                let args = if args.trim().is_empty() { "{}" } else { args.as_str() };
-                done(&mut out, idx + 1, json!({
-                    "id": format!("fc_{}", cid),
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": cid,
-                    "name": name,
-                    "arguments": args
-                }));
+                let args = if args.trim().is_empty() {
+                    "{}"
+                } else {
+                    args.as_str()
+                };
+                done(
+                    &mut out,
+                    idx + 1,
+                    json!({
+                        "id": format!("fc_{}", cid),
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": cid,
+                        "name": name,
+                        "arguments": args
+                    }),
+                );
             }
         }
         let short = self.finish_reason == "length";
-        let kind = if short { "response.incomplete" } else { "response.completed" };
+        let kind = if short {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
         let mut ev = json!({
             "type": kind,
             "response": {
@@ -1215,7 +1123,10 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("toolu_0");
                         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
-                        let args_str = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                        let args_str = item
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("{}");
                         let input_val: Value = serde_json::from_str(args_str)
                             .unwrap_or_else(|_| json!({ "raw": args_str }));
                         push_anthropic_block(
@@ -1230,7 +1141,10 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
                             .or_else(|| item.get("id"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("toolu_custom_0");
-                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("apply_patch");
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("apply_patch");
                         let raw_in = item.get("input").and_then(|v| v.as_str()).unwrap_or("");
                         push_anthropic_block(
                             &mut messages,
@@ -1271,7 +1185,11 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
                         if role == "system" || role == "developer" {
                             system_parts.push(text);
                         } else {
-                            let anth_role = if role == "assistant" { "assistant" } else { "user" };
+                            let anth_role = if role == "assistant" {
+                                "assistant"
+                            } else {
+                                "user"
+                            };
                             push_anthropic_block(
                                 &mut messages,
                                 anth_role,
@@ -1327,7 +1245,9 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
                 let (name, desc, schema) = if let Some(fobj) = t.get("function") {
                     (
                         fobj.get("name").and_then(|v| v.as_str()),
-                        fobj.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                        fobj.get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
                         fobj.get("parameters")
                             .cloned()
                             .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
@@ -1377,7 +1297,9 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
     }
 
     out.insert("messages".into(), Value::Array(messages));
-    serde_json::to_vec(&Value::Object(out)).ok().map(Bytes::from)
+    serde_json::to_vec(&Value::Object(out))
+        .ok()
+        .map(Bytes::from)
 }
 
 pub fn anthropic_json_to_responses_json(anth_val: &Value, requested_model: &str) -> Value {
@@ -1551,7 +1473,8 @@ impl AnthropicToResponsesSse {
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
                         self.cached_tokens = self.cached_tokens.max(cache_read);
-                        self.input_tokens = self.input_tokens.max(base_in + cache_read + cache_create);
+                        self.input_tokens =
+                            self.input_tokens.max(base_in + cache_read + cache_create);
                         if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
                             self.output_tokens = self.output_tokens.max(o);
                         }
@@ -1620,7 +1543,8 @@ impl AnthropicToResponsesSse {
                                     }
                                 }),
                             ));
-                            self.active_tools.insert(idx, (call_id, name, String::new()));
+                            self.active_tools
+                                .insert(idx, (call_id, name, String::new()));
                         }
                         _ => {}
                     }
@@ -1668,7 +1592,9 @@ impl AnthropicToResponsesSse {
                         "input_json_delta" => {
                             if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str()) {
                                 if !pj.is_empty() {
-                                    if let Some((call_id, _name, args)) = self.active_tools.get_mut(&idx) {
+                                    if let Some((call_id, _name, args)) =
+                                        self.active_tools.get_mut(&idx)
+                                    {
                                         args.push_str(pj);
                                         out.push_str(&Self::fmt_sse(
                                             "response.function_call_arguments.delta",
@@ -1688,7 +1614,10 @@ impl AnthropicToResponsesSse {
                 }
             }
             "error" => {
-                let why = val["error"]["message"].as_str().unwrap_or("The provider reported an error.").to_string();
+                let why = val["error"]["message"]
+                    .as_str()
+                    .unwrap_or("The provider reported an error.")
+                    .to_string();
                 return self.fail(&why);
             }
             "message_delta" => {
@@ -1760,7 +1689,11 @@ impl AnthropicToResponsesSse {
         tool_indices.sort_unstable();
         for idx in tool_indices {
             if let Some((call_id, name, args)) = self.active_tools.get(&idx) {
-                let final_args = if args.trim().is_empty() { "{}" } else { args.as_str() };
+                let final_args = if args.trim().is_empty() {
+                    "{}"
+                } else {
+                    args.as_str()
+                };
                 let fc_item = json!({
                     "type": "function_call",
                     "id": format!("fc_{}", call_id),
@@ -1791,7 +1724,11 @@ impl AnthropicToResponsesSse {
         }
 
         let short = self.stop_reason == "max_tokens";
-        let kind = if short { "response.incomplete" } else { "response.completed" };
+        let kind = if short {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
         out.push_str(&Self::fmt_sse(
             kind,
             &json!({
@@ -2008,8 +1945,7 @@ pub async fn speedtest_provider_mirrors(
                 hdrs.insert(reqwest::header::USER_AGENT, uv);
             }
             if !key_cl.is_empty() {
-                if let Ok(v) =
-                    reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key_cl))
+                if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key_cl))
                 {
                     hdrs.insert(reqwest::header::AUTHORIZATION, v);
                 }
@@ -2196,7 +2132,10 @@ pub async fn verify_model_identity(
             reported_model: reported.clone(),
             fingerprint: fp,
             ttft_ms,
-            detail: format!("Blocked: relay silently routed to Luna model '{}'.", reported),
+            detail: format!(
+                "Blocked: relay silently routed to Luna model '{}'.",
+                reported
+            ),
         };
     }
 
@@ -2249,8 +2188,14 @@ pub struct EnvConflict {
 }
 
 const WATCHED_ENV_VARS: &[(&str, &str)] = &[
-    ("OPENAI_BASE_URL", "Overrides OpenAI/Codex base URL globally"),
-    ("OPENAI_API_KEY", "May override Codex provider key selection"),
+    (
+        "OPENAI_BASE_URL",
+        "Overrides OpenAI/Codex base URL globally",
+    ),
+    (
+        "OPENAI_API_KEY",
+        "May override Codex provider key selection",
+    ),
     ("CODEX_API_KEY", "Forces Codex CLI auth key"),
     ("ANTHROPIC_BASE_URL", "Overrides Claude Code base URL"),
     ("ANTHROPIC_API_KEY", "May override Claude Code auth token"),
@@ -2264,7 +2209,9 @@ pub fn scan_env_conflicts() -> Vec<EnvConflict> {
             continue;
         }
         // Ignore our own local Exo Switch proxy wiring
-        if val.contains("127.0.0.1:8791") || val == "exo-local-key" {
+        if val.starts_with(&format!("{}/", crate::config::base_local_url()))
+            || val == "exo-local-key"
+        {
             continue;
         }
         let chars: Vec<char> = val.chars().collect();

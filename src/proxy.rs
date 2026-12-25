@@ -1,6 +1,6 @@
 use crate::anti_luna::{
-    extract_model_from_value, extract_protocol_luna, is_luna_model, luna_block_response,
-    scan_sse_lines, strip_luna_from_models_json,
+    blocked, blocked_protocol_model, extract_model_from_value, luna_block_response, scan_sse_lines,
+    strip_blocked_models,
 };
 use crate::config::{
     normalize_base_url, resolve_active_provider, resolve_provider_display_name, trace_line,
@@ -8,17 +8,19 @@ use crate::config::{
 };
 use crate::features::{
     anthropic_json_to_responses_json, chat_json_to_responses_json, extract_tokens_from_sse_line,
-    extract_usage_tokens_full, load_usage_stats, pick_failover_candidates, redact_outbound_secrets,
+    extract_usage_tokens_full, load_usage_stats, pick_failover_candidates,
     responses_to_anthropic_messages, responses_to_chat_completions, save_usage_stats,
     AnthropicToResponsesSse, ChatToResponsesSse, CircuitBreaker, DailyTokenBucket,
     PersistedUsageStats, TokenUsage,
 };
+use crate::wire::gemini;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BridgeMode {
     None,
     Chat,
     Anthropic,
+    Gemini,
 }
 
 static CLAUDE_ALIAS_MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
@@ -29,7 +31,9 @@ fn claude_alias_map() -> &'static Mutex<HashMap<String, String>> {
         let mut initial = HashMap::new();
         let path = crate::config::claude_desktop_aliases_path();
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(raw.trim_start_matches('\u{feff}')) {
+            if let Ok(map) =
+                serde_json::from_str::<HashMap<String, String>>(raw.trim_start_matches('\u{feff}'))
+            {
                 initial = map;
             }
         }
@@ -67,9 +71,8 @@ fn strip_one_m_suffix(model: &str) -> &str {
 }
 
 fn normalize_claude_model_id(raw_id: &str) -> String {
-    let re = CLAUDE_DOT_RE.get_or_init(|| {
-        Regex::new(r"(?i)(claude-[a-z0-9-]+?-\d+)\.(\d+)").unwrap()
-    });
+    let re =
+        CLAUDE_DOT_RE.get_or_init(|| Regex::new(r"(?i)(claude-[a-z0-9-]+?-\d+)\.(\d+)").unwrap());
     let clean = re.replace_all(raw_id, "$1-$2").to_string();
     if clean != raw_id {
         if let Ok(mut map) = claude_alias_map().lock() {
@@ -89,7 +92,11 @@ fn normalize_claude_models_json(raw: &Bytes) -> Bytes {
     let mut changed = false;
     if let Some(arr) = val.get_mut("data").and_then(|v| v.as_array_mut()) {
         for item in arr.iter_mut() {
-            if let Some(id_str) = item.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+            if let Some(id_str) = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+            {
                 let clean = normalize_claude_model_id(&id_str);
                 if clean != id_str {
                     if let Some(obj) = item.as_object_mut() {
@@ -101,7 +108,9 @@ fn normalize_claude_models_json(raw: &Bytes) -> Bytes {
         }
     }
     if changed {
-        serde_json::to_vec(&val).map(Bytes::from).unwrap_or_else(|_| raw.clone())
+        serde_json::to_vec(&val)
+            .map(Bytes::from)
+            .unwrap_or_else(|_| raw.clone())
     } else {
         raw.clone()
     }
@@ -386,6 +395,7 @@ pub struct AppState {
     /// Copy-on-write Arc<ProxyConfig> for O(1) zero-allocation hot-path reads.
     pub cfg: RwLock<Arc<ProxyConfig>>,
     pub client: reqwest::Client,
+    session_client: reqwest::Client,
     pub circuit_breaker: CircuitBreaker,
     pub slots: Mutex<HashMap<String, Vec<Arc<KeySlot>>>>,
     pub pacers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<f64>>>>,
@@ -419,15 +429,28 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cfg: ProxyConfig) -> Arc<Self> {
-        let client = reqwest::Client::builder()
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(45))
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(300))
+        let client_builder = || {
+            reqwest::Client::builder()
+                .tcp_nodelay(true)
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(45))
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(300))
+        };
+        let session_client = client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
             .build()
-            .expect("build reqwest client");
+            .expect("build session client");
+        // Never redirect a provider's custom API-key headers to another origin.
+        let client = client_builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 10 && attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })).build().expect("build reqwest client");
 
         let (events_tx, _) = broadcast::channel(256);
 
@@ -452,6 +475,7 @@ impl AppState {
             enabled: AtomicBool::new(true),
             cfg: RwLock::new(Arc::new(cfg)),
             client,
+            session_client,
             circuit_breaker: CircuitBreaker::default(),
             slots: Mutex::new(HashMap::new()),
             pacers: Mutex::new(HashMap::new()),
@@ -822,7 +846,8 @@ impl AppState {
     ) {
         let model_clean = model.trim();
         let now_str = Local::now().format("%H:%M:%S").to_string();
-        let updated_probe: Option<ProviderProbeState> = if let Ok(mut map) = self.probe_states.lock()
+        let updated_probe: Option<ProviderProbeState> = if let Ok(mut map) =
+            self.probe_states.lock()
         {
             let pr = map.entry(pid.to_string()).or_default();
             if ok {
@@ -969,7 +994,8 @@ impl AppState {
             self.total_input_tokens.fetch_add(in_tok, Ordering::Relaxed);
         }
         if out_tok > 0 {
-            self.total_output_tokens.fetch_add(out_tok, Ordering::Relaxed);
+            self.total_output_tokens
+                .fetch_add(out_tok, Ordering::Relaxed);
         }
         if cached_tok > 0 {
             self.total_cached_tokens
@@ -1239,11 +1265,32 @@ impl AppState {
     }
 }
 
+pub fn is_gemini_path(clean_sub: &str) -> bool {
+    let path = clean_sub.trim_matches('/').to_ascii_lowercase();
+    path.contains("models/")
+        && [":generatecontent", ":streamgeneratecontent", ":counttokens"]
+            .iter()
+            .any(|suffix| path.ends_with(suffix))
+}
+
+fn gemini_model_from_path(clean_sub: &str) -> String {
+    let path = clean_sub.trim_matches('/');
+    let Some(models) = path.find("models/") else {
+        return String::new();
+    };
+    path[models + 7..]
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
 pub fn is_inference_path(clean_sub: &str) -> bool {
     matches!(
         clean_sub.trim_matches('/').to_lowercase().as_str(),
         "responses" | "chat/completions" | "completions" | "messages"
-    )
+    ) || is_gemini_path(clean_sub)
 }
 
 #[derive(Deserialize, Default)]
@@ -1255,7 +1302,7 @@ struct RequestMeta {
 }
 
 /// Zero-DOM-allocation extraction of (model, is_stream) from large JSON payloads.
-fn extract_request_meta(body: &[u8], query: Option<&str>) -> (String, bool) {
+fn extract_request_meta(body: &[u8], query: Option<&str>, path: &str) -> (String, bool) {
     let mut model = String::new();
     let mut stream = false;
     if !body.is_empty() {
@@ -1282,6 +1329,16 @@ fn extract_request_meta(body: &[u8], query: Option<&str>) -> (String, bool) {
             }
         }
     }
+    if is_gemini_path(path) {
+        model = gemini_model_from_path(path);
+    }
+    if is_gemini_path(path)
+        && path
+            .to_ascii_lowercase()
+            .ends_with(":streamgeneratecontent")
+    {
+        stream = query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")));
+    }
     (model, stream)
 }
 
@@ -1303,12 +1360,37 @@ fn extract_model_from_reqwest_headers(headers: &reqwest::header::HeaderMap) -> S
     String::new()
 }
 
+/// Change routing affinity, not the prompt. Providers may still serve cache hits.
+fn fresh_cache_key(body: Bytes) -> Bytes {
+    let Ok(Value::Object(mut fields)) = serde_json::from_slice(&body) else {
+        return body;
+    };
+    fields.insert(
+        "prompt_cache_key".into(),
+        json!(format!("exo-{}", uuid::Uuid::new_v4())),
+    );
+    Bytes::from(Value::Object(fields).to_string())
+}
+
+#[test]
+fn decacher_replaces_only_the_cache_key() {
+    let req = Bytes::from_static(br#"{"input":"test","prompt_cache_key":"stable"}"#);
+    let run = || serde_json::from_slice::<Value>(&fresh_cache_key(req.clone())).unwrap();
+    let first = run();
+    assert_eq!(first["input"], "test");
+    assert_ne!(first["prompt_cache_key"], "stable");
+    assert_ne!(first["prompt_cache_key"], run()["prompt_cache_key"]);
+}
+
 fn rewrite_request_model(body: &Bytes, new_model: &str) -> Bytes {
     if body.is_empty() || new_model.is_empty() {
         return body.clone();
     }
     if let Ok(mut obj) = serde_json::from_slice::<Value>(body) {
         if let Some(map) = obj.as_object_mut() {
+            if map.contains_key("contents") && !map.contains_key("model") {
+                return body.clone();
+            }
             map.insert("model".to_string(), Value::String(new_model.to_string()));
             if let Ok(out) = serde_json::to_vec(&obj) {
                 return Bytes::from(out);
@@ -1469,6 +1551,11 @@ pub fn apply_provider_headers(
             );
         }
     }
+    if !entry.user_agent.trim().is_empty() {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(entry.user_agent.trim()) {
+            headers.insert(reqwest::header::USER_AGENT, value);
+        }
+    }
 }
 
 fn needs_free_suffix(base_url: &str, entry: &ProviderEntry) -> bool {
@@ -1607,10 +1694,15 @@ struct Lines(Vec<u8>);
 impl Lines {
     fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.0.extend_from_slice(chunk);
-        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
+        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else {
+            return Vec::new();
+        };
         let rest = self.0.split_off(end + 1);
         let whole = std::mem::replace(&mut self.0, rest);
-        String::from_utf8_lossy(&whole).lines().map(String::from).collect()
+        String::from_utf8_lossy(&whole)
+            .lines()
+            .map(String::from)
+            .collect()
     }
     fn rest(&mut self) -> String {
         String::from_utf8_lossy(&std::mem::take(&mut self.0)).into_owned()
@@ -1644,7 +1736,6 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
     let mut has_ua = false;
     let mut client_had_auth = false;
     let mut client_had_x_api_key = false;
-    let local_tok = crate::config::local_proxy_token();
     for (k, v) in req_headers.iter() {
         let kl = k.as_str().to_lowercase();
         if kl == "authorization" {
@@ -1653,14 +1744,11 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
         }
         if kl == "x-api-key" {
             client_had_x_api_key = true;
-            if v.to_str()
-                .map(|s| s.trim() == local_tok || s.trim() == "exo-local-key")
-                .unwrap_or(false)
-            {
-                continue;
-            }
+            continue; // Preserve the auth scheme, never the client's credential.
         }
-        if REQ_STRIP_HEADERS.contains(&kl.as_str()) {
+        if matches!(kl.as_str(), "x-goog-api-key" | "cookie" | "chatgpt-account-id")
+            || REQ_STRIP_HEADERS.contains(&kl.as_str())
+        {
             continue;
         }
         if kl == "user-agent" {
@@ -1855,6 +1943,18 @@ impl ReasoningLoopGuard {
     }
 }
 
+impl ReasoningLoopGuard {
+    // Keep the upstream error type for existing clients, including when the
+    // entire loop arrived in the initial peek or the server forced SSE.
+    fn end_event(&mut self, bytes: &[u8]) -> Option<Bytes> {
+        let trigger = self.feed(&String::from_utf8_lossy(bytes), Instant::now())?;
+        trace_line(&format!("REASONING_LOOP  | count={} | same_len={} ({}x)", trigger.count, trigger.dominant_len, trigger.dominant_count));
+        let error = json!({"type":"error","error":{"type":"reasoning_loop_detected","message":
+            format!("Stopped runaway upstream reasoning loop ({} empty items in 30 seconds). Retry manually.", trigger.count)}});
+        Some(Bytes::from(format!("\n\nevent: error\ndata: {error}\n\n")))
+    }
+}
+
 fn feed_sse_token_buffer(buf: &mut String, chunk_txt: &str, acc: &mut TokenUsage) {
     buf.push_str(chunk_txt);
     while let Some(pos) = buf.find('\n') {
@@ -1906,15 +2006,22 @@ fn stream_error(sub: &str, status: u16, body: &[u8]) -> String {
         .map(String::from)
         .unwrap_or_else(|| {
             let t: String = String::from_utf8_lossy(body).chars().take(300).collect();
-            if t.trim().is_empty() || t.trim_start().starts_with('<') { "The provider sent no details.".into() } else { t }
+            if t.trim().is_empty() || t.trim_start().starts_with('<') {
+                "The provider sent no details.".into()
+            } else {
+                t
+            }
         });
     let message = format!("HTTP {status}: {message}");
-    let code = err.get("code").and_then(Value::as_str).unwrap_or(match status {
-        429 => "rate_limit_exceeded",
-        503 | 529 => "server_is_overloaded",
-        400..=499 => "invalid_request_error",
-        _ => "server_error",
-    });
+    let code = err
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or(match status {
+            429 => "rate_limit_exceeded",
+            503 | 529 => "server_is_overloaded",
+            400..=499 => "invalid_request_error",
+            _ => "server_error",
+        });
     if sub.starts_with("messages") {
         let ev = json!({ "type": "error", "error": { "type": if status == 429 { "rate_limit_error" } else { "api_error" }, "message": message } });
         format!("event: error\ndata: {ev}\n\n")
@@ -1922,7 +2029,10 @@ fn stream_error(sub: &str, status: u16, body: &[u8]) -> String {
         let ev = json!({ "type": "response.failed", "response": { "id": format!("resp_{}", uuid::Uuid::new_v4().simple()), "object": "response", "status": "failed", "error": { "code": code, "message": message }, "output": [] } });
         format!("event: response.failed\ndata: {ev}\n\n")
     } else {
-        format!("data: {}\n\ndata: [DONE]\n\n", json!({ "error": { "message": message, "type": code, "code": code } }))
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({ "error": { "message": message, "type": code, "code": code } })
+        )
     }
 }
 
@@ -1940,12 +2050,33 @@ pub async fn proxy_forward(
 ) -> Response {
     let sub = subpath.trim_start_matches('/').to_ascii_lowercase();
     if method != Method::POST || !is_inference_path(&sub) || !wants_stream(&body_bytes) {
-        return forward(state, explicit_pid, subpath, method, uri, headers, body_bytes).await;
+        return forward(
+            state,
+            explicit_pid,
+            subpath,
+            method,
+            uri,
+            headers,
+            body_bytes,
+        )
+        .await;
     }
-    let mut work = Box::pin(forward(state, explicit_pid, subpath, method, uri, headers, body_bytes));
+    let mut work = Box::pin(forward(
+        state,
+        explicit_pid,
+        subpath,
+        method,
+        uri,
+        headers,
+        body_bytes,
+    ));
     if let Ok(res) = tokio::time::timeout(FIRST_SIGN, &mut work).await {
         let streams = res.status() == StatusCode::OK
-            && res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.contains("event-stream"));
+            && res
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|c| c.contains("event-stream"));
         if !streams {
             return res;
         }
@@ -1975,14 +2106,24 @@ pub async fn proxy_forward(
         if status == 200 {
             keep_alive(res.into_body(), &tx).await;
         } else {
-            let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap_or_default();
-            let _ = tx.send(Ok(Bytes::from(stream_error(&sub, status, &body)))).await;
+            let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap_or_default();
+            let _ = tx
+                .send(Ok(Bytes::from(stream_error(&sub, status, &body))))
+                .await;
         }
     });
     Response::builder()
         .status(StatusCode::OK)
-        .header(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"))
-        .header(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        )
+        .header(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        )
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -2008,7 +2149,11 @@ async fn keep_alive(body: Body, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>
                 return;
             }
             Err(_) if between => {
-                if tx.send(Ok(Bytes::from_static(b": still working\n\n"))).await.is_err() {
+                if tx
+                    .send(Ok(Bytes::from_static(b": still working\n\n")))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -2042,7 +2187,39 @@ async fn forward(
     // O(1) atomic Arc clone â€” zero HashMap/String allocations on hot path
     let cfg_snap = state.config_snapshot();
 
-    let (synced_pid, sync_target) = {
+    let clean_sub = subpath.trim_start_matches('/');
+    let is_post = method == Method::POST;
+    let track_inference = is_post && is_inference_path(clean_sub);
+    let (mut req_model_any, is_stream) =
+        if is_post && (!body_bytes.is_empty() || uri.query().is_some()) {
+            extract_request_meta(&body_bytes, uri.query(), clean_sub)
+        } else {
+            (String::new(), false)
+        };
+    if method == Method::GET
+        && explicit_pid.is_none()
+        && clean_sub.trim_end_matches('/') == "models"
+        && !cfg_snap.aggregated_models.is_empty()
+    {
+        return Json(crate::aggregation::model_list(&cfg_snap)).into_response();
+    }
+    // Never let a stale aggregate selection silently use a different provider.
+    let qualified = is_post && req_model_any.starts_with("exo/");
+    let (synced_pid, sync_target) = if qualified {
+        let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":"Unknown or unavailable aggregated model."}})),
+            )
+                .into_response();
+        };
+        let pid = pid.to_owned();
+        if !is_gemini_path(clean_sub) {
+            body_bytes = rewrite_request_model(&body_bytes, model);
+        }
+        req_model_any = model.to_owned();
+        (Some(pid), None)
+    } else {
         let mut watcher = state.codex_watcher.lock().unwrap();
         watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref())
     };
@@ -2068,7 +2245,24 @@ async fn forward(
     };
 
     let primary_base = normalize_base_url(&primary_entry.base_url);
-    if primary_base.is_empty() || !primary_entry.keys.iter().any(|k| !k.trim().is_empty()) {
+    let session = cfg_snap.sessions.slots(&primary_pid, primary_entry);
+    let client = if session.is_some() {
+        &state.session_client
+    } else {
+        &state.client
+    };
+    if session.is_some()
+        && (!matches!(
+            clean_sub.trim_end_matches('/'),
+            "responses" | "chat/completions"
+        ) || (primary_pid == crate::auth_import::CODEX
+            && (!is_stream || clean_sub.trim_end_matches('/') != "responses")))
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Session imports are for inference only. Codex OAuth requires streaming Responses."}}))).into_response();
+    }
+    if primary_base.is_empty()
+        || (session.is_none() && !primary_entry.keys.iter().any(|k| !k.trim().is_empty()))
+    {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -2081,31 +2275,40 @@ async fn forward(
             .into_response();
     }
 
-    let clean_sub = subpath.trim_start_matches('/');
-    let is_post = method == Method::POST;
-    let track_inference = is_post && is_inference_path(clean_sub);
-    let (req_model_any, is_stream) = if is_post && (!body_bytes.is_empty() || uri.query().is_some()) {
-        extract_request_meta(&body_bytes, uri.query())
-    } else {
-        (String::new(), false)
-    };
     let mut selected_model = if track_inference {
         req_model_any.clone()
     } else {
         String::new()
     };
 
-    if is_luna_model(&req_model_any) {
-        let upgrade_target = [
+    if blocked(&req_model_any, &cfg_snap.blocked_models) {
+        if !crate::anti_luna::is_luna_model(&req_model_any) {
+            // An operator's explicit deny list is not a request to silently
+            // substitute a different (possibly more expensive) model.
+            state.luna_blocks.fetch_add(1, Ordering::Relaxed);
+            state.usage_dirty.store(true, Ordering::Relaxed);
+            state.emit_usage_snapshot();
+            return luna_block_response(&req_model_any, &primary_pid, "outbound", StatusCode::BAD_REQUEST);
+        }
+        let Some(upgrade_target) = [
             primary_entry.default_model.trim().to_string(),
             crate::wiring::read_codex_root_value("model", ""),
             primary_entry.fallback_model.trim().to_string(),
+            "gpt-6.3-astra".into(),
         ]
         .into_iter()
-        .find(|m| !m.is_empty() && !is_luna_model(m))
-        .unwrap_or_else(|| "gpt-6.3-astra".to_string());
+        .find(|m| !m.is_empty() && !blocked(m, &cfg_snap.blocked_models)) else {
+            return luna_block_response(
+                &req_model_any,
+                &primary_pid,
+                "outbound",
+                StatusCode::BAD_REQUEST,
+            );
+        };
 
-        body_bytes = rewrite_request_model(&body_bytes, &upgrade_target);
+        if !is_gemini_path(clean_sub) {
+            body_bytes = rewrite_request_model(&body_bytes, &upgrade_target);
+        }
         if track_inference {
             selected_model = upgrade_target.clone();
         }
@@ -2116,7 +2319,8 @@ async fn forward(
             "LUNA_UPGRADED   | pid={:<11} | dir=outbound       | {} -> {}",
             primary_pid, req_model_any, upgrade_target
         ));
-    } else if cfg_snap.model_upgrader_enabled
+    } else if !qualified
+        && cfg_snap.model_upgrader_enabled
         && !req_model_any.is_empty()
         && (track_inference || clean_sub.ends_with("count_tokens"))
     {
@@ -2131,8 +2335,12 @@ async fn forward(
             &primary_entry,
             probe_snap.as_ref(),
             &req_model_any,
-        ) {
-            body_bytes = rewrite_request_model(&body_bytes, &dec.target);
+        )
+        .filter(|d| !blocked(&d.target, &cfg_snap.blocked_models))
+        {
+            if !is_gemini_path(clean_sub) {
+                body_bytes = rewrite_request_model(&body_bytes, &dec.target);
+            }
             if track_inference {
                 selected_model = dec.target.clone();
             }
@@ -2146,20 +2354,13 @@ async fn forward(
         }
     }
 
-    // Optional Outbound Secret Redaction Filter (with O(n) raw-byte fast path)
-    if cfg_snap.privacy_filter_enabled && track_inference && !body_bytes.is_empty() {
-        let (redacted, count) = redact_outbound_secrets(body_bytes);
-        body_bytes = redacted;
-        if count > 0 {
-            state
-                .secrets_redacted
-                .fetch_add(count as u64, Ordering::Relaxed);
-            state.usage_dirty.store(true, Ordering::Relaxed);
-            trace_line(&format!(
-                "PRIVACY_REDACT  | pid={:<11} | masked={} secret(s) before upstream send",
-                primary_pid, count
-            ));
-        }
+    if cfg_snap.decacher_enabled
+        && track_inference
+        && clean_sub
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("responses")
+    {
+        body_bytes = fresh_cache_key(body_bytes);
     }
 
     let req_started = Instant::now();
@@ -2170,7 +2371,7 @@ async fn forward(
     };
 
     // Build strict model-aware failover candidates
-    let candidates: Vec<String> = if track_inference {
+    let candidates: Vec<String> = if track_inference && !qualified && session.is_none() {
         let probes_snap = state
             .probe_states
             .lock()
@@ -2219,8 +2420,15 @@ async fn forward(
         let Some(entry) = cfg_snap.providers.get(cand_pid) else {
             continue;
         };
+        if track_inference
+            && (is_gemini_path(clean_sub) || matches!(clean_sub, "messages" | "chat/completions"))
+            && !crate::wire::passthrough_path(clean_sub, entry)
+        {
+            continue;
+        }
         let base_url = normalize_base_url(&entry.base_url);
-        if base_url.is_empty() || !entry.keys.iter().any(|k| !k.trim().is_empty()) {
+        let keys = session.as_deref().unwrap_or(&entry.keys);
+        if base_url.is_empty() || !keys.iter().any(|k| !k.trim().is_empty()) {
             continue;
         }
         let provider_name = resolve_provider_display_name(cand_pid, Some(entry));
@@ -2234,11 +2442,15 @@ async fn forward(
         }
 
         let mut fallback_model = entry.fallback_model.trim().to_string();
-        if is_luna_model(&fallback_model) {
+        if qualified || blocked(&fallback_model, &cfg_snap.blocked_models) {
             fallback_model.clear();
         }
 
-        let (mut sent_model, mut req_body) = if track_inference {
+        let (mut sent_model, mut req_body) = if qualified {
+            (req_model_any.clone(), shaped_raw.clone())
+        } else if track_inference && is_gemini_path(clean_sub) {
+            (selected_model.clone(), shaped_raw.clone())
+        } else if track_inference {
             let (m0, b0) = resolve_claude_model_alias(&selected_model, shaped_raw.clone());
             maybe_append_free_suffix(&base_url, entry, &m0, b0)
         } else if is_post
@@ -2251,23 +2463,18 @@ async fn forward(
         };
         let mut base_body = req_body.clone();
 
-        let base_l = base_url.to_ascii_lowercase();
+        let is_gemini_provider = crate::wire::native_path("models", entry);
         let mut bridge_mode = if track_inference && clean_sub.eq_ignore_ascii_case("responses") {
-            if entry.protocol.eq_ignore_ascii_case("anthropic")
-                || base_l.contains("anthropic.com")
-                || base_l.contains("routixai")
-            {
-                BridgeMode::Anthropic
-            } else if entry.protocol.eq_ignore_ascii_case("chat_completions")
-                || base_l.contains("deepseek.com")
-            {
-                BridgeMode::Chat
-            } else if entry.protocol.eq_ignore_ascii_case("responses") {
-                BridgeMode::None
-            } else if entry.stealth_mode {
-                BridgeMode::None
-            } else {
-                spoken().lock().ok().and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied()).unwrap_or(BridgeMode::None)
+            match entry.protocol.as_str() {
+                "gemini" => BridgeMode::Gemini,
+                "anthropic" => BridgeMode::Anthropic,
+                "chat_completions" => BridgeMode::Chat,
+                "responses" => BridgeMode::None,
+                _ if entry.stealth_mode => BridgeMode::None,
+                _ if is_gemini_provider => BridgeMode::Gemini,
+                _ if crate::wire::native_path("messages", entry) => BridgeMode::Anthropic,
+                _ if crate::config::extract_host(&base_url) == "api.deepseek.com" => BridgeMode::Chat,
+                _ => spoken().lock().ok().and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied()).unwrap_or(BridgeMode::None),
             }
         } else {
             BridgeMode::None
@@ -2290,11 +2497,27 @@ async fn forward(
                     bridge_mode = BridgeMode::None;
                 }
             }
+            BridgeMode::Gemini => {
+                let Some(body) = gemini::from_responses(&base_body, &sent_model) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message":"Cannot translate request to Gemini."}})),
+                    )
+                        .into_response();
+                };
+                req_body = body;
+                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+            }
             BridgeMode::None => {}
         }
 
+        // Session consent changes credential selection, not protocol negotiation,
+        // probes, request shaping or any other strict-mode behavior.
+        let pin_key = if session.is_some() { !cfg_snap.sessions.rotates(cand_pid) } else { entry.stealth_mode };
         let max_retries = if is_failover {
             0
+        } else if session.is_some() && !pin_key {
+            base_max_retries.min(keys.len().saturating_sub(1).max(1))
         } else if entry.stealth_mode {
             1
         } else if candidates.len() > 1 && cand_idx + 1 < candidates.len() {
@@ -2309,6 +2532,8 @@ async fn forward(
         let mut provider_failed = false;
         let max_429_hits: u32 = if is_failover {
             0
+        } else if session.is_some() && !pin_key {
+            max_retries as u32
         } else if entry.stealth_mode {
             1
         } else {
@@ -2318,10 +2543,10 @@ async fn forward(
         let mut rate_429_hits: u32 = 0;
 
         while attempt <= max_retries {
-            let active_keys: &[String] = if entry.stealth_mode && !entry.keys.is_empty() {
-                &entry.keys[..1]
+            let active_keys: &[String] = if pin_key && !keys.is_empty() {
+                &keys[..1]
             } else {
-                &entry.keys
+                keys
             };
             let Some(slot) = state.pick_best_slot(cand_pid, active_keys, &bad_keys) else {
                 provider_failed = true;
@@ -2340,19 +2565,77 @@ async fn forward(
             let eff_sub = match bridge_mode {
                 BridgeMode::Chat => "chat/completions",
                 BridgeMode::Anthropic => "messages",
+                BridgeMode::Gemini => "generateContent",
                 BridgeMode::None => clean_sub,
             };
-            let mut target_url = format!("{}/{}", base_url.trim_end_matches('/'), eff_sub);
+            let mut target_url = if bridge_mode == BridgeMode::Gemini {
+                gemini::generate_url(&base_url, &sent_model, is_stream)
+            } else if gemini::is_count_tokens(eff_sub) {
+                gemini::count_url(&base_url, &sent_model)
+            } else if let Some(call) = gemini::parse_call(eff_sub) {
+                let mut url = gemini::generate_url(&base_url, &sent_model, call.stream);
+                if call.stream {
+                    url.truncate(url.find('?').unwrap_or(url.len()));
+                }
+                url
+            } else {
+                format!("{}/{}", base_url.trim_end_matches('/'), eff_sub)
+            };
+
             if let Some(q) = uri.query() {
-                if !q.is_empty() {
-                    target_url.push('?');
-                    target_url.push_str(q);
+                if !q.is_empty() && bridge_mode != BridgeMode::Gemini {
+                    // A Gemini SDK may put its local proxy credential in ?key=.
+                    if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                        if let Ok(mut url) = reqwest::Url::parse(&target_url) {
+                            let mut input = url.clone();
+                            input.set_query(Some(q));
+                            for (k, v) in input.query_pairs() {
+                                if matches!(k.as_ref(), "alt" | "pageToken" | "pageSize") {
+                                    url.query_pairs_mut().append_pair(&k, &v);
+                                }
+                            }
+                            target_url = url.to_string();
+                        }
+                    } else {
+                        if let Ok(mut url) = reqwest::Url::parse(&target_url) {
+                            let mut input = url.clone();
+                            input.set_query(Some(q));
+                            for (key, value) in input.query_pairs() {
+                                if !matches!(key.to_ascii_lowercase().as_str(), "key" | "api_key" | "access_token") {
+                                    url.query_pairs_mut().append_pair(&key, &value);
+                                }
+                            }
+                            target_url = url.to_string();
+                        }
+                    }
                 }
             }
 
             let mut up_headers = build_upstream_headers(&headers, &slot.key);
-            apply_provider_headers(&mut up_headers, entry, &base_url);
-            apply_anthropic_compat_headers(&mut up_headers, &slot.key, eff_sub, &base_url, &sent_model);
+            if session.is_some() {
+                if !cfg_snap
+                    .sessions
+                    .authorize(cand_pid, &slot.key, &mut up_headers)
+                {
+                    break;
+                }
+            } else {
+                apply_anthropic_compat_headers(
+                    &mut up_headers,
+                    &slot.key,
+                    eff_sub,
+                    &base_url,
+                    &sent_model,
+                );
+                if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                    up_headers.remove("x-api-key");
+                    up_headers.remove(reqwest::header::AUTHORIZATION);
+                    if let Ok(value) = HeaderValue::from_str(&slot.key) {
+                        up_headers.insert("x-goog-api-key", value);
+                    }
+                }
+                apply_provider_headers(&mut up_headers, entry, &base_url);
+            }
 
             if let Some(id) = rec_id {
                 state.record_attempt(id, &sent_model);
@@ -2367,8 +2650,7 @@ async fn forward(
                     }
                 }
 
-                let resp_res = state
-                    .client
+                let resp_res = client
                     .request(req_method.clone(), &target_url)
                     .headers(up_headers)
                     .body(req_body.clone())
@@ -2406,8 +2688,8 @@ async fn forward(
                             let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
 
                             forget_format(cand_pid, &sent_model, status_u16);
-                            last_status = StatusCode::from_u16(status_u16)
-                                .unwrap_or(StatusCode::BAD_GATEWAY);
+                            last_status =
+                                StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
                             last_body = err_bytes.clone();
                             last_ct = ct.clone();
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -2423,10 +2705,18 @@ async fn forward(
                                 let is_claude = sent_model.to_ascii_lowercase().contains("claude");
                                 if bridge_mode == BridgeMode::None {
                                     if is_claude && err_lower.contains("/messages") {
-                                        if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
+                                        if let Some(bridged) =
+                                            responses_to_anthropic_messages(&base_body)
+                                        {
                                             bridge_mode = BridgeMode::Anthropic;
                                             req_body = bridged;
-                                            state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                            state.mark_route_flags(
+                                                rec_id,
+                                                cand_pid,
+                                                &provider_name,
+                                                is_failover,
+                                                true,
+                                            );
                                             trace_line(&format!(
                                                 "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to /messages (Anthropic)",
                                                 cand_pid, status_u16
@@ -2434,10 +2724,17 @@ async fn forward(
                                             continue;
                                         }
                                     }
-                                    if let Some(bridged) = responses_to_chat_completions(&base_body) {
+                                    if let Some(bridged) = responses_to_chat_completions(&base_body)
+                                    {
                                         bridge_mode = BridgeMode::Chat;
                                         req_body = bridged;
-                                        state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                        state.mark_route_flags(
+                                            rec_id,
+                                            cand_pid,
+                                            &provider_name,
+                                            is_failover,
+                                            true,
+                                        );
                                         trace_line(&format!(
                                             "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to /chat/completions",
                                             cand_pid, status_u16
@@ -2445,10 +2742,18 @@ async fn forward(
                                         continue;
                                     }
                                 } else if bridge_mode == BridgeMode::Chat && is_claude {
-                                    if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
+                                    if let Some(bridged) =
+                                        responses_to_anthropic_messages(&base_body)
+                                    {
                                         bridge_mode = BridgeMode::Anthropic;
                                         req_body = bridged;
-                                        state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                        state.mark_route_flags(
+                                            rec_id,
+                                            cand_pid,
+                                            &provider_name,
+                                            is_failover,
+                                            true,
+                                        );
                                         trace_line(&format!(
                                             "PROTO_BRIDGE    | pid={:<11} | /chat/completions returned {} -> bridging to /messages (Anthropic)",
                                             cand_pid, status_u16
@@ -2480,7 +2785,8 @@ async fn forward(
                             }
                             if !fallback_model.is_empty()
                                 && !used_fallback
-                                && !(cfg_snap.strict_model_failover && cand_idx + 1 < candidates.len())
+                                && !(cfg_snap.strict_model_failover
+                                    && cand_idx + 1 < candidates.len())
                                 && fallback_model != sent_model
                                 && matches!(status_u16, 400 | 404)
                                 && (err_lower.contains("model")
@@ -2497,8 +2803,17 @@ async fn forward(
                                 );
                                 sent_model = mapped_m;
                                 req_body = match bridge_mode {
-                                    BridgeMode::Chat => responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b),
-                                    BridgeMode::Anthropic => responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b),
+                                    BridgeMode::Chat => {
+                                        responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b)
+                                    }
+                                    BridgeMode::Anthropic => {
+                                        responses_to_anthropic_messages(&mapped_b)
+                                            .unwrap_or(mapped_b)
+                                    }
+                                    BridgeMode::Gemini => {
+                                        gemini::from_responses(&mapped_b, &sent_model)
+                                            .unwrap_or(mapped_b)
+                                    }
                                     BridgeMode::None => mapped_b,
                                 };
                                 continue;
@@ -2586,7 +2901,7 @@ async fn forward(
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
 
                         let hdr_model = extract_model_from_reqwest_headers(upstream_resp.headers());
-                        if is_luna_model(&hdr_model) {
+                        if blocked(&hdr_model, &cfg_snap.blocked_models) {
                             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
                             state.finish_request(rec_id, 502, &hdr_model);
                             return luna_block_response(
@@ -2616,6 +2931,7 @@ async fn forward(
                             let state_bg = state.clone();
                             let sent_m_bg = sent_model.clone();
                             let pid_bg = cand_pid.clone();
+                            let cfg_snap = cfg_snap.clone();
                             tokio::spawn(async move {
                                 let _seat = seat;
                                 let mut conv = AnthropicToResponsesSse::new(&sent_m_bg);
@@ -2626,8 +2942,10 @@ async fn forward(
                                         Ok(chunk) => {
                                             for line in lines.push(&chunk) {
                                                 let out_bytes = conv.push_line(&line);
-                                                if is_luna_model(&conv.model) {
-                                                    state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
+                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
+                                                    state_bg
+                                                        .luna_blocks
+                                                        .fetch_add(1, Ordering::Relaxed);
                                                     trace_line(&format!(
                                                         "LUNA_BLOCKED    | pid={:<11} | dir=anth_stream    | model={}",
                                                         pid_bg, conv.model
@@ -2635,16 +2953,28 @@ async fn forward(
                                                     let ev = json!({
                                                         "type": "error",
                                                         "error": {
-                                                            "message": format!("Blocked banned Luna model '{}'", conv.model),
+                                                            "message": format!("Blocked model '{}' by policy", conv.model),
                                                             "type": "luna_blocked"
                                                         }
                                                     });
-                                                    let _ = tx.send(Ok(Bytes::from(format!("event: error\ndata: {}\n\n", ev)))).await;
-                                                    state_bg.finish_request(rec_id, 502, &conv.model);
+                                                    let _ = tx
+                                                        .send(Ok(Bytes::from(format!(
+                                                            "event: error\ndata: {}\n\n",
+                                                            ev
+                                                        ))))
+                                                        .await;
+                                                    state_bg.finish_request(
+                                                        rec_id,
+                                                        502,
+                                                        &conv.model,
+                                                    );
                                                     return;
                                                 }
                                                 if !out_bytes.is_empty()
-                                                    && tx.send(Ok(Bytes::from(out_bytes))).await.is_err()
+                                                    && tx
+                                                        .send(Ok(Bytes::from(out_bytes)))
+                                                        .await
+                                                        .is_err()
                                                 {
                                                     state_bg.finish_request_usage(
                                                         rec_id,
@@ -2666,14 +2996,20 @@ async fn forward(
                                         }
                                     }
                                 }
-                                let last = lines.rest();
-                                if !last.trim().is_empty() {
-                                    let rem = conv.push_line(&last);
-                                    if !rem.is_empty() {
-                                        let _ = tx.send(Ok(Bytes::from(rem))).await;
-                                    }
+                                let last = conv.push_line(&lines.rest());
+                                if !cut
+                                    && !last.is_empty()
+                                    && tx.send(Ok(last.into())).await.is_err()
+                                {
+                                    return;
                                 }
-                                let tail = if cut { conv.fail("The provider's connection was cut during the answer.") } else { conv.finish() };
+                                let tail = if cut {
+                                    conv.fail(
+                                        "Upstream stream interrupted or blocked by model policy",
+                                    )
+                                } else {
+                                    conv.finish()
+                                };
                                 if !tail.is_empty() {
                                     let _ = tx.send(Ok(Bytes::from(tail))).await;
                                 }
@@ -2711,6 +3047,7 @@ async fn forward(
                             let state_bg = state.clone();
                             let sent_m_bg = sent_model.clone();
                             let pid_bg = cand_pid.clone();
+                            let cfg_snap = cfg_snap.clone();
                             tokio::spawn(async move {
                                 let _seat = seat;
                                 let mut conv = ChatToResponsesSse::new(&sent_m_bg);
@@ -2721,8 +3058,10 @@ async fn forward(
                                         Ok(chunk) => {
                                             for line in lines.push(&chunk) {
                                                 let out_bytes = conv.push_line(&line);
-                                                if is_luna_model(&conv.model) {
-                                                    state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
+                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
+                                                    state_bg
+                                                        .luna_blocks
+                                                        .fetch_add(1, Ordering::Relaxed);
                                                     trace_line(&format!(
                                                         "LUNA_BLOCKED    | pid={:<11} | dir=bridge_stream  | model={}",
                                                         pid_bg, conv.model
@@ -2730,16 +3069,28 @@ async fn forward(
                                                     let ev = json!({
                                                         "type": "error",
                                                         "error": {
-                                                            "message": format!("Blocked banned Luna model '{}'", conv.model),
+                                                            "message": format!("Blocked model '{}' by policy", conv.model),
                                                             "type": "luna_blocked"
                                                         }
                                                     });
-                                                    let _ = tx.send(Ok(Bytes::from(format!("event: error\ndata: {}\n\n", ev)))).await;
-                                                    state_bg.finish_request(rec_id, 502, &conv.model);
+                                                    let _ = tx
+                                                        .send(Ok(Bytes::from(format!(
+                                                            "event: error\ndata: {}\n\n",
+                                                            ev
+                                                        ))))
+                                                        .await;
+                                                    state_bg.finish_request(
+                                                        rec_id,
+                                                        502,
+                                                        &conv.model,
+                                                    );
                                                     return;
                                                 }
                                                 if !out_bytes.is_empty()
-                                                    && tx.send(Ok(Bytes::from(out_bytes))).await.is_err()
+                                                    && tx
+                                                        .send(Ok(Bytes::from(out_bytes)))
+                                                        .await
+                                                        .is_err()
                                                 {
                                                     state_bg.finish_request_with_tokens(
                                                         rec_id,
@@ -2758,14 +3109,20 @@ async fn forward(
                                         }
                                     }
                                 }
-                                let last = lines.rest();
-                                if !last.trim().is_empty() {
-                                    let rem = conv.push_line(&last);
-                                    if !rem.is_empty() {
-                                        let _ = tx.send(Ok(Bytes::from(rem))).await;
-                                    }
+                                let last = conv.push_line(&lines.rest());
+                                if !cut
+                                    && !last.is_empty()
+                                    && tx.send(Ok(last.into())).await.is_err()
+                                {
+                                    return;
                                 }
-                                let tail = if cut { conv.fail("The provider's connection was cut during the answer.") } else { conv.finish() };
+                                let tail = if cut {
+                                    conv.fail(
+                                        "Upstream stream interrupted or blocked by model policy",
+                                    )
+                                } else {
+                                    conv.finish()
+                                };
                                 if !tail.is_empty() {
                                     let _ = tx.send(Ok(Bytes::from(tail))).await;
                                 }
@@ -2794,7 +3151,98 @@ async fn forward(
                                 });
                         }
 
+                        if bridge_mode == BridgeMode::Gemini {
+                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+                            let state_bg = state.clone();
+                            let sent_m_bg = sent_model.clone();
+                            let pid_bg = cand_pid.clone();
+                            let cfg_snap = cfg_snap.clone();
+                            tokio::spawn(async move {
+                                let _seat = seat;
+                                let mut conv = gemini::FromGemini::new(&sent_m_bg);
+                                let mut lines = Lines::default();
+                                let mut cut = false;
+                                while let Some(chunk_res) = stream.next().await {
+                                    match chunk_res {
+                                        Ok(chunk) => {
+                                            for line in lines.push(&chunk) {
+                                                let out_bytes = conv.push_line(&line);
+                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
+                                                    state_bg
+                                                        .luna_blocks
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    trace_line(&format!("LUNA_BLOCKED    | pid={pid_bg} | dir=gemini_stream | model={}", conv.model));
+                                                    cut = true;
+                                                    break;
+                                                }
+                                                if !out_bytes.is_empty()
+                                                    && tx
+                                                        .send(Ok(Bytes::from(out_bytes)))
+                                                        .await
+                                                        .is_err()
+                                                {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => {
+                                            cut = true;
+                                            break;
+                                        }
+                                    }
+                                    if cut {
+                                        break;
+                                    }
+                                }
+                                let last = conv.push_line(&lines.rest());
+                                if !cut
+                                    && !last.is_empty()
+                                    && tx.send(Ok(last.into())).await.is_err()
+                                {
+                                    return;
+                                }
+                                let tail = if cut {
+                                    conv.fail(
+                                        "Upstream stream interrupted or blocked by model policy",
+                                    )
+                                } else {
+                                    conv.finish()
+                                };
+                                if !tail.is_empty() {
+                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
+                                }
+                                state_bg.finish_request_usage(
+                                    rec_id,
+                                    if cut { 502 } else { 200 },
+                                    &conv.model,
+                                    TokenUsage {
+                                        input: conv.usage.0,
+                                        output: conv.usage.1,
+                                        cached: conv.usage.2,
+                                    },
+                                );
+                            });
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(
+                                    axum::http::header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                )
+                                .header(
+                                    axum::http::header::CACHE_CONTROL,
+                                    HeaderValue::from_static("no-cache"),
+                                )
+                                .body(Body::from_stream(ReceiverStream::new(rx)))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                });
+                        }
+
                         // Native Responses SSE streaming path
+                        let mut runaway = (clean_sub
+                                .trim_end_matches('/')
+                                .eq_ignore_ascii_case("responses"))
+                        .then(ReasoningLoopGuard::default);
                         let mut buffered: Vec<Bytes> = Vec::with_capacity(12);
                         let mut carry = String::new();
                         let mut tok_buf = String::new();
@@ -2811,10 +3259,10 @@ async fn forward(
                                     let txt = String::from_utf8_lossy(&chunk);
                                     feed_sse_token_buffer(&mut tok_buf, &txt, &mut stream_tok);
                                     let scan = if carry.is_empty() {
-                                        scan_sse_lines(&txt)
+                                        scan_sse_lines(&txt, &cfg_snap.blocked_models)
                                     } else {
                                         carry.push_str(&txt);
-                                        scan_sse_lines(&carry)
+                                        scan_sse_lines(&carry, &cfg_snap.blocked_models)
                                     };
                                     carry = scan.carry;
                                     if let Some(bad) = scan.bad_luna {
@@ -2831,6 +3279,13 @@ async fn forward(
                                         if let Some(dm) = scan.detected_model {
                                             detected_model = dm;
                                         }
+                                    }
+                                    // Check before the short/empty-stream retry decision. A
+                                    // whole stuck stream can fit in a single HTTP body chunk.
+                                    if let Some(end) = runaway.as_mut().and_then(|g| g.end_event(&chunk)) {
+                                        state.finish_request_usage(rec_id, 502, &detected_model, stream_tok);
+                                        return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/event-stream"),
+                                            (axum::http::header::CACHE_CONTROL,"no-cache")], end).into_response();
                                     }
                                     buffered.push(chunk);
                                     if scan.saw_model
@@ -2849,11 +3304,14 @@ async fn forward(
                             }
                         }
 
-                        let peek_text: String = buffered.iter().map(|b| String::from_utf8_lossy(b)).collect();
+                        let peek_text: String = buffered
+                            .iter()
+                            .map(|b| String::from_utf8_lossy(b))
+                            .collect();
                         let has_done = peek_text.contains("response.completed")
                             || peek_text.contains("response.done")
                             || peek_text.contains("data: [DONE]");
-                        if (peek_err || (!broke_early && !has_done)) && attempt < max_retries {
+                        if clean_sub == "responses" && (peek_err || (!broke_early && !has_done)) && attempt < max_retries {
                             drop(seat);
                             provider_failed = true;
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -2875,6 +3333,7 @@ async fn forward(
                         let state_bg = state.clone();
                         let pid_bg = cand_pid.clone();
 
+                        let cfg_snap = cfg_snap.clone();
                         tokio::spawn(async move {
                             let _seat = seat;
                             let mut late_carry = carry;
@@ -2882,11 +3341,9 @@ async fn forward(
                             let mut final_model = detected_model;
                             let mut final_status: u16 = 200;
                             let mut tok_acc = stream_tok;
-                            let mut reasoning_guard = ReasoningLoopGuard::default();
 
+                            // Peeked chunks have already passed the same guard.
                             for b in buffered {
-                                let b_txt = String::from_utf8_lossy(&b);
-                                let _ = reasoning_guard.feed(&b_txt, Instant::now());
                                 if tx.send(Ok(b)).await.is_err() {
                                     flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
                                     state_bg.finish_request_usage(
@@ -2908,6 +3365,13 @@ async fn forward(
                                 match chunk_res {
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
+                                        if let Some(end) =
+                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
+                                        {
+                                            final_status = 502;
+                                            let _ = tx.send(Ok(end)).await;
+                                            break;
+                                        }
                                         feed_sse_token_buffer(&mut tok_carry, &txt, &mut tok_acc);
                                         if final_model.is_empty() && txt.contains("\"model\"") {
                                             if let Some(c) = mre.captures(&txt) {
@@ -2917,10 +3381,10 @@ async fn forward(
                                             }
                                         }
                                         let scan = if late_carry.is_empty() {
-                                            scan_sse_lines(&txt)
+                                            scan_sse_lines(&txt, &cfg_snap.blocked_models)
                                         } else {
                                             late_carry.push_str(&txt);
-                                            scan_sse_lines(&late_carry)
+                                            scan_sse_lines(&late_carry, &cfg_snap.blocked_models)
                                         };
                                         late_carry = scan.carry;
                                         if let Some(bad) = scan.bad_luna {
@@ -2934,32 +3398,8 @@ async fn forward(
                                             let ev = json!({
                                                 "type": "error",
                                                 "error": {
-                                                    "message": format!("Blocked banned Luna model '{}'", bad),
+                                                "message": format!("Blocked model '{}' by policy", bad),
                                                     "type": "luna_blocked"
-                                                }
-                                            });
-                                            let _ = tx
-                                                .send(Ok(Bytes::from(format!(
-                                                    "event: error\ndata: {}\n\n",
-                                                    ev
-                                                ))))
-                                                .await;
-                                            break;
-                                        }
-                                        if let Some(trig) = reasoning_guard.feed(&txt, Instant::now()) {
-                                            final_status = 502;
-                                            trace_line(&format!(
-                                                "REASONING_LOOP  | pid={:<11} | count={} | same_len={} ({}x) | aborting stuck stream",
-                                                pid_bg, trig.count, trig.dominant_len, trig.dominant_count
-                                            ));
-                                            let ev = json!({
-                                                "type": "error",
-                                                "error": {
-                                                    "message": format!(
-                                                        "Stopped runaway upstream reasoning loop ({} consecutive empty reasoning items, {} with {}B encrypted_content in 30s). Retry manually.",
-                                                        trig.count, trig.dominant_count, trig.dominant_len
-                                                    ),
-                                                    "type": "reasoning_loop_detected"
                                                 }
                                             });
                                             let _ = tx
@@ -2989,7 +3429,7 @@ async fn forward(
                             flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
                             if !late_carry.trim().is_empty() {
                                 late_carry.push('\n');
-                                let scan = scan_sse_lines(&late_carry);
+                                let scan = scan_sse_lines(&late_carry, &cfg_snap.blocked_models);
                                 if final_model.is_empty() {
                                     if let Some(dm) = scan.detected_model {
                                         final_model = dm;
@@ -3011,9 +3451,7 @@ async fn forward(
                         }
                         return resp_builder
                             .body(Body::from_stream(ReceiverStream::new(rx)))
-                            .unwrap_or_else(|_| {
-                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                            });
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
                     Err(exc) => {
                         provider_failed = true;
@@ -3042,8 +3480,7 @@ async fn forward(
                         m.last_used = now_secs();
                     }
                 }
-                state
-                    .client
+                client
                     .request(req_method.clone(), &target_url)
                     .headers(up_headers)
                     .body(req_body.clone())
@@ -3095,7 +3532,7 @@ async fn forward(
                     {
                         state.circuit_breaker.record_success(cand_pid);
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
-                        if is_luna_model(&hdr_model) {
+                        if blocked(&hdr_model, &cfg_snap.blocked_models) {
                             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
                             state.finish_request(rec_id, 502, &hdr_model);
                             return luna_block_response(
@@ -3119,6 +3556,12 @@ async fn forward(
                         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
                         let state_bg = state.clone();
                         let pid_bg = cand_pid.clone();
+                        let mut runaway = (clean_sub
+                                .trim_end_matches('/')
+                                .eq_ignore_ascii_case("responses")
+                            && matches!(bridge_mode, BridgeMode::None))
+                        .then(ReasoningLoopGuard::default);
+                        let cfg_snap = cfg_snap.clone();
                         tokio::spawn(async move {
                             let mut late_carry = String::new();
                             let mut tok_carry = String::new();
@@ -3129,12 +3572,19 @@ async fn forward(
                                 match chunk_res {
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
+                                        if let Some(end) =
+                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
+                                        {
+                                            final_status = 502;
+                                            let _ = tx.send(Ok(end)).await;
+                                            break;
+                                        }
                                         feed_sse_token_buffer(&mut tok_carry, &txt, &mut tok_acc);
                                         let scan = if late_carry.is_empty() {
-                                            scan_sse_lines(&txt)
+                                            scan_sse_lines(&txt, &cfg_snap.blocked_models)
                                         } else {
                                             late_carry.push_str(&txt);
-                                            scan_sse_lines(&late_carry)
+                                            scan_sse_lines(&late_carry, &cfg_snap.blocked_models)
                                         };
                                         late_carry = scan.carry;
                                         if final_model.is_empty() {
@@ -3181,9 +3631,7 @@ async fn forward(
                         }
                         return resp_builder
                             .body(Body::from_stream(ReceiverStream::new(rx)))
-                            .unwrap_or_else(|_| {
-                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                            });
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
 
                     let resp_bytes = match upstream_resp.bytes().await {
@@ -3207,7 +3655,7 @@ async fn forward(
                         state.circuit_breaker.record_success(cand_pid);
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
 
-                        if is_luna_model(&hdr_model) {
+                        if blocked(&hdr_model, &cfg_snap.blocked_models) {
                             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
                             state.finish_request(rec_id, 502, &hdr_model);
                             return luna_block_response(
@@ -3219,17 +3667,18 @@ async fn forward(
                         }
 
                         if clean_sub.trim_end_matches('/').ends_with("models") {
-                            let filtered = strip_luna_from_models_json(&resp_bytes).map(Bytes::from).unwrap_or_else(|| resp_bytes.clone());
+                            let filtered =
+                                strip_blocked_models(&resp_bytes, &cfg_snap.blocked_models)
+                                    .map(Bytes::from)
+                                    .unwrap_or_else(|| resp_bytes.clone());
                             let filtered = normalize_claude_models_json(&filtered);
                             let mut resp_builder = Response::builder().status(StatusCode::OK);
                             for (k, v) in out_headers.iter() {
                                 resp_builder = resp_builder.header(k, v);
                             }
-                            return resp_builder
-                                .body(Body::from(filtered))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                });
+                            return resp_builder.body(Body::from(filtered)).unwrap_or_else(|_| {
+                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                            });
                         }
 
                         let mut actual_model = hdr_model;
@@ -3243,7 +3692,15 @@ async fn forward(
                                     actual_model = m;
                                 }
                             }
-                            if let Some(bad) = extract_protocol_luna(&val) {
+                            if let Some(bad) = val
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .chain(std::iter::once(&val))
+                                .find_map(|item| {
+                                    blocked_protocol_model(item, &cfg_snap.blocked_models)
+                                })
+                            {
                                 state.luna_blocks.fetch_add(1, Ordering::Relaxed);
                                 state.finish_request(rec_id, 502, &bad);
                                 return luna_block_response(
@@ -3261,7 +3718,14 @@ async fn forward(
                                     }
                                 }
                                 BridgeMode::Anthropic => {
-                                    let wrapped = anthropic_json_to_responses_json(&val, &sent_model);
+                                    let wrapped =
+                                        anthropic_json_to_responses_json(&val, &sent_model);
+                                    if let Ok(vec) = serde_json::to_vec(&wrapped) {
+                                        final_bytes = Bytes::from(vec);
+                                    }
+                                }
+                                BridgeMode::Gemini => {
+                                    let wrapped = gemini::answer_to_responses(&val, &sent_model);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
                                     }
@@ -3289,9 +3753,7 @@ async fn forward(
                         }
                         return resp_builder
                             .body(Body::from(final_bytes))
-                            .unwrap_or_else(|_| {
-                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                            });
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
 
                     last_status =
@@ -3314,21 +3776,39 @@ async fn forward(
                                 if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
                                     bridge_mode = BridgeMode::Anthropic;
                                     req_body = bridged;
-                                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                    state.mark_route_flags(
+                                        rec_id,
+                                        cand_pid,
+                                        &provider_name,
+                                        is_failover,
+                                        true,
+                                    );
                                     continue;
                                 }
                             }
                             if let Some(bridged) = responses_to_chat_completions(&base_body) {
                                 bridge_mode = BridgeMode::Chat;
                                 req_body = bridged;
-                                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                state.mark_route_flags(
+                                    rec_id,
+                                    cand_pid,
+                                    &provider_name,
+                                    is_failover,
+                                    true,
+                                );
                                 continue;
                             }
                         } else if bridge_mode == BridgeMode::Chat && is_claude {
                             if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
                                 bridge_mode = BridgeMode::Anthropic;
                                 req_body = bridged;
-                                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+                                state.mark_route_flags(
+                                    rec_id,
+                                    cand_pid,
+                                    &provider_name,
+                                    is_failover,
+                                    true,
+                                );
                                 continue;
                             }
                         }
@@ -3363,16 +3843,19 @@ async fn forward(
                     {
                         used_fallback = true;
                         let rewritten = rewrite_request_model(&base_body, &fallback_model);
-                        let (mapped_m, mapped_b) = maybe_append_free_suffix(
-                            &base_url,
-                            entry,
-                            &fallback_model,
-                            rewritten,
-                        );
+                        let (mapped_m, mapped_b) =
+                            maybe_append_free_suffix(&base_url, entry, &fallback_model, rewritten);
                         sent_model = mapped_m;
                         req_body = match bridge_mode {
-                            BridgeMode::Chat => responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b),
-                            BridgeMode::Anthropic => responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b),
+                            BridgeMode::Chat => {
+                                responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b)
+                            }
+                            BridgeMode::Anthropic => {
+                                responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b)
+                            }
+                            BridgeMode::Gemini => {
+                                gemini::from_responses(&mapped_b, &sent_model).unwrap_or(mapped_b)
+                            }
                             BridgeMode::None => mapped_b,
                         };
                         continue;
@@ -3387,11 +3870,11 @@ async fn forward(
                     if status_u16 == 429 {
                         provider_failed = true;
                         // Some providers allow one request per key at a time. With
-                                // another answer still running, wait for it instead of giving up.
-                                let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
-                                if !key_busy {
-                                    rate_429_hits = rate_429_hits.saturating_add(1);
-                                }
+                        // another answer still running, wait for it instead of giving up.
+                        let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
+                        if !key_busy || entry.stealth_mode {
+                            rate_429_hits = rate_429_hits.saturating_add(1);
+                        }
                         let delay = parse_429_delay_secs(
                             &retry_after_ms,
                             &retry_after,
@@ -3399,8 +3882,7 @@ async fn forward(
                             &err_lower,
                             rate_429_hits.max(1),
                         );
-                        let active_keys = entry
-                            .keys
+                        let active_keys = active_keys
                             .iter()
                             .map(|k| k.trim())
                             .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
@@ -3562,5 +4044,40 @@ mod reasoning_loop_guard_tests {
         for i in 80..150 {
             assert!(g.feed(&empty_reasoning_event(i, 4108), t0).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod forwarding_policy_tests {
+    use super::*;
+
+    #[test]
+    fn rebuilds_auth_using_only_the_selected_provider() {
+        let mut input = HeaderMap::new();
+        for name in ["authorization","x-api-key","x-goog-api-key","cookie","proxy-authorization","chatgpt-account-id"] {
+            input.insert(name, HeaderValue::from_static("local-client-only"));
+        }
+        input.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
+        let out = build_upstream_headers(&input, "upstream-only");
+        assert_eq!(out["authorization"], "Bearer upstream-only");
+        assert_eq!(out["user-agent"], "fixture-desktop/1");
+        assert!(!out.values().any(|v| v == "local-client-only"));
+        input.remove("authorization");
+        assert_eq!(build_upstream_headers(&input, "chosen")["x-api-key"], "chosen");
+    }
+
+    #[test]
+    fn explicit_ua_wins_over_compat_and_legacy_headers_for_this_provider_only() {
+        let mut entry: ProviderEntry = serde_json::from_value(json!({"name":"test","base_url":"https://relay.example/v1",
+            "user_agent":"fixture-harness/2", "extra_headers":{"user-agent":"legacy/1"}})).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
+        apply_anthropic_compat_headers(&mut h, "test", "messages", &entry.base_url, "test");
+        apply_provider_headers(&mut h, &entry, &entry.base_url);
+        assert_eq!(h["user-agent"], "fixture-harness/2");
+        assert_eq!(crate::probe::relay_headers(&entry, "https://relay.example/v1/messages", "test", false)["user-agent"], "fixture-harness/2");
+        entry.user_agent.clear();
+        apply_provider_headers(&mut h, &entry, &entry.base_url);
+        assert_eq!(h["user-agent"], "legacy/1");
     }
 }
