@@ -15,6 +15,7 @@ AppVerName=Exo Switch {#AppVersion}
 AppPublisher=Exo Switch
 VersionInfoVersion={#AppVersion}
 DefaultDirName={localappdata}\ExoSwitch
+UsePreviousAppDir=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -42,6 +43,7 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm
 [InstallDelete]
 ; Tells the open window that an update is running; done once we get here.
 Type: files; Name: "{app}\exo-switch.exe.new"
+Type: files; Name: "{app}\exo-switch.updating"
 
 [Files]
 Source: "target\release\exo-switch.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,11 +68,21 @@ Filename: "{app}\exo-switch.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchP
 [Code]
 procedure CloseExo;
 var
-  Code: Integer;
+  Code, Attempt: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM exo-switch-ui.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM exo-switch.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Sleep(500);
+  for Attempt := 1 to 14 do
+  begin
+    Sleep(250);
+    Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq exo-switch.exe" /NH | find /I "exo-switch.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    if Code <> 0 then
+    begin
+      Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq exo-switch-ui.exe" /NH | find /I "exo-switch-ui.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, Code);
+      if Code <> 0 then
+        Break;
+    end;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

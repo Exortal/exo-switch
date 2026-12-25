@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 pub const CODEX_MODEL_PROVIDER_ID: &str = "custom";
@@ -193,63 +193,59 @@ foreach ($p in $pkgs) {
 }
 
 fn load_codex_bundled_template() -> Option<Value> {
-    static CACHED_TPL: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
-    let lock = CACHED_TPL.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some(ref tpl) = *guard {
-            return Some(tpl.clone());
-        }
-    }
-
-    let mut candidates: Vec<String> = vec!["codex".to_string()];
-    if let Ok(env_cli) = std::env::var("CODEX_CLI_PATH") {
-        let t = env_cli.trim().to_string();
-        if !t.is_empty() && Path::new(&t).exists() {
-            candidates.push(t);
-        }
-    }
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let cand = Path::new(&local_app)
-            .join("OpenAI")
-            .join("Codex")
-            .join("bin")
-            .join("codex.exe");
-        if cand.exists() {
-            candidates.push(cand.to_string_lossy().to_string());
-        }
-    }
-    #[cfg(unix)]
-    {
-        let home = crate::config::home_dir();
-        for cand in [
-            home.join(".local/bin/codex"),
-            home.join(".npm-global/bin/codex"),
-            home.join(".bun/bin/codex"),
-            PathBuf::from("/usr/local/bin/codex"),
-            PathBuf::from("/usr/bin/codex"),
-            PathBuf::from("/opt/Codex/resources/codex"),
-            PathBuf::from("/opt/codex/codex"),
-        ] {
-            if cand.exists() {
-                candidates.push(cand.to_string_lossy().to_string());
+    // Cache both positive and negative results so missing Codex CLI never blocks
+    // Tokio worker threads repeatedly on every `wire_codex` call.
+    static CACHED_TPL: OnceLock<Option<Value>> = OnceLock::new();
+    CACHED_TPL
+        .get_or_init(|| {
+            let mut candidates: Vec<String> = vec!["codex".to_string()];
+            if let Ok(env_cli) = std::env::var("CODEX_CLI_PATH") {
+                let t = env_cli.trim().to_string();
+                if !t.is_empty() && Path::new(&t).exists() {
+                    candidates.push(t);
+                }
             }
-        }
-    }
-    if let Some(msix_cli) = find_windows_codex_msix_cli() {
-        candidates.push(msix_cli);
-    }
-
-    for exe in candidates {
-        if let Some(tpl) = try_codex_bundled_template(&exe) {
-            if let Ok(mut guard) = lock.lock() {
-                *guard = Some(tpl.clone());
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                let cand = Path::new(&local_app)
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin")
+                    .join("codex.exe");
+                if cand.exists() {
+                    candidates.push(cand.to_string_lossy().to_string());
+                }
             }
-            return Some(tpl);
-        }
-    }
+            #[cfg(unix)]
+            {
+                let home = crate::config::home_dir();
+                for cand in [
+                    home.join(".local/bin/codex"),
+                    home.join(".npm-global/bin/codex"),
+                    home.join(".bun/bin/codex"),
+                    PathBuf::from("/usr/local/bin/codex"),
+                    PathBuf::from("/usr/bin/codex"),
+                    PathBuf::from("/opt/Codex/resources/codex"),
+                    PathBuf::from("/opt/codex/codex"),
+                ] {
+                    if cand.exists() {
+                        candidates.push(cand.to_string_lossy().to_string());
+                    }
+                }
+            }
+            if let Some(msix_cli) = find_windows_codex_msix_cli() {
+                candidates.push(msix_cli);
+            }
 
-    trace_line("CODEX_CATALOG   | bundled codex template unavailable; omitting model_catalog_json");
-    None
+            for exe in candidates {
+                if let Some(tpl) = try_codex_bundled_template(&exe) {
+                    return Some(tpl);
+                }
+            }
+
+            trace_line("CODEX_CATALOG   | bundled codex template unavailable; omitting model_catalog_json");
+            None
+        })
+        .clone()
 }
 
 fn build_codex_model_entry(
@@ -357,6 +353,40 @@ fn remove_toml_root_key(head: &str, key: &str) -> String {
         .filter(|line| !re.is_match(line))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn escape_toml_basic_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn reject_session_only(
+    cfg: &ProxyConfig,
+    pid: &str,
+    entry: &ProviderEntry,
+    harness: &str,
+) -> Result<(), String> {
+    if pid == crate::auth_import::CODEX
+        || (!entry.keys.iter().any(|k| !k.trim().is_empty())
+            && cfg.sessions.slots(pid, entry).is_some())
+    {
+        return Err(format!(
+            "{} is a Codex session account and cannot be wired to {}. Wire it to Codex via Exo Proxy instead.",
+            entry.name, harness
+        ));
+    }
+    Ok(())
 }
 
 pub fn wire_codex(
@@ -507,7 +537,9 @@ pub fn wire_codex(
     }
 
     let body = kept.join("\n").trim_end().to_string();
-    let safe_name = display_name.replace('"', "\\\"");
+    let safe_name = escape_toml_basic_str(&display_name);
+    let safe_url = escape_toml_basic_str(&target_url);
+    let safe_env = escape_toml_basic_str(&env_key_name);
 
     let mut extra_hdr_line = String::new();
     if !via_proxy && !entry.extra_headers.is_empty() {
@@ -518,8 +550,8 @@ pub fn wire_codex(
             .map(|(k, v)| {
                 format!(
                     "\"{}\" = \"{}\"",
-                    k.replace('"', "\\\""),
-                    v.replace('"', "\\\"")
+                    escape_toml_basic_str(k),
+                    escape_toml_basic_str(v)
                 )
             })
             .collect();
@@ -535,7 +567,7 @@ pub fn wire_codex(
     };
 
     let new_block = format!(
-        "[model_providers.{codex_pid}]\nname = \"{safe_name}\"\nbase_url = \"{target_url}\"\nenv_key = \"{env_key_name}\"\nwire_api = \"responses\"\n{ws_line}{extra_hdr_line}"
+        "[model_providers.{codex_pid}]\nname = \"{safe_name}\"\nbase_url = \"{safe_url}\"\nenv_key = \"{safe_env}\"\nwire_api = \"responses\"\n{ws_line}{extra_hdr_line}"
     );
 
     let clean = if body.is_empty() {
@@ -561,10 +593,8 @@ pub fn wire_codex(
         }
     }
 
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, clean.as_bytes())
-        .map_err(|e| format!("write temp config.toml failed: {}", e))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("replace config.toml failed: {}", e))?;
+    crate::config::atomic_write_file(&path, clean.as_bytes())
+        .map_err(|e| format!("write config.toml failed: {}", e))?;
 
     cfg.default_provider = pid.clone();
     let _ = save_config(cfg);
@@ -617,6 +647,7 @@ pub fn wire_opencode(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
+    reject_session_only(cfg, &pid, entry, "OpenCode")?;
     let harness_models =
         filter_harness_models("opencode", entry, available_models, requested_model);
     let target_model = harness_models
@@ -678,10 +709,9 @@ pub fn wire_opencode(
             .insert("model".to_string(), json!(format!("exoproxy/{}", m)));
     }
 
-    let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-    fs::write(&tmp, format!("{}\n", body)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    crate::config::atomic_write_file(&path, format!("{}\n", body).as_bytes())
+        .map_err(|e| format!("write opencode.json failed: {}", e))?;
     trace_line(&format!(
         "WIRE_OPENCODE   | pid={:<11} | model={} | url={}",
         pid,
@@ -723,6 +753,7 @@ pub fn wire_cli_env(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
+    reject_session_only(cfg, &pid, entry, "CLI Environment")?;
     let harness_models = filter_harness_models("cli", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
@@ -1093,7 +1124,9 @@ fn linux_restart_desktop_app(kind: &str) -> bool {
         };
 
     // Never attempt GUI relaunch in a headless non-graphical session.
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        && !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    {
         return false;
     }
 
@@ -1129,25 +1162,26 @@ fn linux_restart_desktop_app(kind: &str) -> bool {
                 let cmdline_raw = fs::read(proc_dir.join("cmdline")).unwrap_or_default();
                 let cmdline_lower = String::from_utf8_lossy(&cmdline_raw).to_ascii_lowercase();
 
-                let name_matches = comms
-                    .iter()
-                    .any(|pat| comm == *pat || exe_str.contains(pat.as_str()));
+                let is_electron_host = exe_str.contains("electron")
+                    || cmdline_lower.contains("--type=renderer")
+                    || cmdline_lower.contains("--type=gpu-process")
+                    || cmdline_lower.contains("--ozone-platform");
+                let name_matches = comms.iter().any(|pat| {
+                    comm == *pat
+                        || exe_str.ends_with(&format!("/{pat}"))
+                        || (is_electron_host && cmdline_lower.contains(pat.as_str()))
+                });
                 if !name_matches {
                     continue;
                 }
-                // Guard: avoid killing interactive CLI sessions running inside a TTY.
-                let is_gui = exe_str.contains("appimage")
-                    || exe_str.contains("electron")
+                // Guard: only match explicit GUI/Electron/AppImage/Flatpak desktop apps,
+                // never piped/non-interactive CLI or subagent processes.
+                let is_gui = is_electron_host
+                    || exe_str.contains("appimage")
                     || exe_str.contains("desktop")
                     || exe_str.contains("harness")
                     || exe_str.contains("/opt/")
-                    || exe_str.contains("/app/")
-                    || cmdline_lower.contains("--type=renderer")
-                    || cmdline_lower.contains("--type=gpu-process")
-                    || cmdline_lower.contains("--ozone-platform")
-                    || fs::read_link(proc_dir.join("fd/0"))
-                        .map(|t| !t.to_string_lossy().starts_with("/dev/pts/"))
-                        .unwrap_or(false);
+                    || exe_str.contains("/app/");
                 if !is_gui {
                     continue;
                 }
@@ -1223,7 +1257,14 @@ fn linux_restart_desktop_app(kind: &str) -> bool {
                     cmd.current_dir(dir);
                 }
             }
-            cmd.spawn().is_ok()
+            if let Ok(mut child) = cmd.spawn() {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            } else {
+                false
+            }
         };
 
         // 1. Relaunch captured AppImage/binary from running process
@@ -1239,30 +1280,42 @@ fn linux_restart_desktop_app(kind: &str) -> bool {
                 return;
             }
         }
-        // 3. Installed desktop entry via gtk-launch
+        // 3. Installed desktop entry via gtk-launch (respecting XDG_DATA_HOME / XDG_DATA_DIRS)
         let home = crate::config::home_dir();
-        let app_dirs = [
-            home.join(".local/share/applications"),
-            PathBuf::from("/usr/local/share/applications"),
-            PathBuf::from("/usr/share/applications"),
-            PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
+        let mut app_dirs = vec![
+            data_home.join("applications"),
             home.join(".local/share/flatpak/exports/share/applications"),
         ];
+        if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
+            for d in xdg_dirs.split(':').filter(|s| !s.is_empty()) {
+                app_dirs.push(PathBuf::from(d).join("applications"));
+            }
+        } else {
+            app_dirs.push(PathBuf::from("/usr/local/share/applications"));
+            app_dirs.push(PathBuf::from("/usr/share/applications"));
+            app_dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+        }
         for dir in &app_dirs {
             let Ok(rd) = fs::read_dir(dir) else { continue };
             for entry in rd.flatten() {
                 let fname = entry.file_name().to_string_lossy().into_owned();
                 let low = fname.to_ascii_lowercase();
                 if low.ends_with(".desktop") && desktops.iter().any(|d| low.contains(d.as_str())) {
-                    let ok = Command::new("gtk-launch")
+                    if let Ok(mut child) = Command::new("gtk-launch")
                         .arg(&fname)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .process_group(0)
                         .spawn()
-                        .is_ok();
-                    if ok {
+                    {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
                         return;
                     }
                 }
@@ -1499,7 +1552,7 @@ pub fn match_provider_id(
             }
         }
         let host = extract_host(u);
-        if !host.is_empty() && host != "127.0.0.1" && host != "localhost" {
+        if !host.is_empty() && host != "127.0.0.1" && host != "localhost" && host != "::1" {
             for (k, e) in &cfg.providers {
                 if !usable(k) {
                     continue;
@@ -1522,9 +1575,9 @@ pub fn restore_codex_backup() -> Result<String, String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension("toml.restore");
-    fs::copy(&backup, &tmp).map_err(|e| format!("copy backup failed: {}", e))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("restore config.toml failed: {}", e))?;
+    let bytes = fs::read(&backup).map_err(|e| format!("read backup failed: {}", e))?;
+    crate::config::atomic_write_file(&path, &bytes)
+        .map_err(|e| format!("restore config.toml failed: {}", e))?;
     trace_line("RESTORE_CODEX   | restored original ~/.codex/config.toml from backup");
     Ok("Restored original ~/.codex/config.toml from backup.".to_string())
 }
@@ -1539,6 +1592,7 @@ pub fn wire_claude_code(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
+    reject_session_only(cfg, &pid, entry, "Claude Code")?;
     let harness_models = filter_harness_models("claude", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
@@ -1874,6 +1928,7 @@ pub fn wire_gemini_cli(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
+    reject_session_only(cfg, &pid, entry, "Gemini CLI")?;
     let harness_models = filter_harness_models("gemini", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
@@ -2053,6 +2108,7 @@ pub fn wire_deepseek_harness(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
+    reject_session_only(cfg, &pid, entry, "DeepSeek Harness")?;
     let harness_models =
         filter_harness_models("deepseek", entry, available_models, requested_model);
     let target_model = harness_models

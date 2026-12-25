@@ -898,9 +898,10 @@ impl FromGemini {
         );
     }
 
-    /// Where the call at `position` sits in the output: after the text.
+    /// Reserve index 0 for text message if/when text arrives; calls occupy 1..
+    /// so a functionCall arriving before text never collides with output_index 0.
     fn call_index(&self, position: usize) -> usize {
-        position + usize::from(self.text_open)
+        position + 1
     }
 
     pub fn push_line(&mut self, line: &str) -> Vec<u8> {
@@ -1374,7 +1375,7 @@ impl ToGemini {
                 self.describe(index, item_id, item.unwrap_or(&Value::Null));
                 self.send_tool(index, &mut out);
             }
-            "response.completed" | "response.incomplete" | "response.failed" => {
+            "response.completed" | "response.incomplete" => {
                 if let Some(resp) = v.get("response") {
                     if let Some(model) = s(resp.get("model")) {
                         self.model = model.to_string();
@@ -1405,6 +1406,18 @@ impl ToGemini {
                     }
                 }
                 out.extend(self.finish());
+            }
+            "response.failed" => {
+                let message = v
+                    .pointer("/response/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The upstream response failed.");
+                let err = json!({ "error": { "code": 502, "message": message, "status": "UNAVAILABLE" } });
+                self.chunk(&mut out, &err);
+                self.finished = true;
+                if self.array {
+                    out.push(b']');
+                }
             }
             "error" => {
                 let error = v.get("error").cloned().unwrap_or_else(

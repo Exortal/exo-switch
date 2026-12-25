@@ -561,14 +561,18 @@ impl ToAnthropic {
     }
 
     /// Streams a slice of a call's arguments. A call the stream announced
-    /// streams as it goes; one it did not waits for its name.
+    /// streams as it goes; if another call is currently open (parallel interleaved
+    /// tool deltas), buffer this call's args so `send_tool` emits it whole on completion.
     fn arguments(&mut self, index: u64, item_id: Option<&str>, delta: &str, out: &mut Vec<u8>) {
         self.tool(index, item_id).args.push_str(delta);
         let (named, streaming) = {
             let tool = &self.tools[&index];
             (tool.name.is_some(), tool.block.is_some())
         };
-        if named && !streaming {
+        let other_tool_open = self
+            .open
+            .is_some_and(|(open_idx, _)| open_idx != index && self.tools.contains_key(&open_idx));
+        if named && !streaming && !other_tool_open {
             let first = json!({
                 "type": "tool_use",
                 "id": self.tools[&index].call_id,
@@ -717,7 +721,7 @@ impl ToAnthropic {
                 }
                 _ => {}
             },
-            "response.completed" | "response.incomplete" | "response.failed" => {
+            "response.completed" | "response.incomplete" => {
                 if let Some(resp) = v.get("response") {
                     self.note(resp);
                     // The final output names every call, even ones the stream
@@ -734,6 +738,15 @@ impl ToAnthropic {
                     self.stop = Some(stop_reason(resp, tool_use));
                 }
                 out.extend(self.finish());
+            }
+            "response.failed" => {
+                let message = v
+                    .pointer("/response/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("The upstream response failed.");
+                let err = error(502, message);
+                out.extend(sse(Some("error"), &err));
+                self.finished = true;
             }
             "error" => {
                 out.extend(sse(Some("error"), &v));

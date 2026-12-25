@@ -11,7 +11,14 @@ cd "$SCRIPT_DIR"
 echo "Stopping any running Exo Switch process..."
 pkill -TERM -x exo-switch-ui 2>/dev/null || true
 pkill -TERM -x exo-switch 2>/dev/null || true
-sleep 0.4
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if ! pgrep -x exo-switch >/dev/null 2>&1 && ! pgrep -x exo-switch-ui >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+pkill -KILL -x exo-switch-ui 2>/dev/null || true
+pkill -KILL -x exo-switch 2>/dev/null || true
 
 echo "Building Exo Switch backend (Rust Release - LTO Optimized)..."
 cargo build --release --locked

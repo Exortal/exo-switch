@@ -635,8 +635,20 @@ fn wire_hermes(local_url: &str, primary_model: &str, models: &[String]) -> Resul
     let mut cp_section = String::from("custom_providers:\n");
     cp_section.push_str(&exo_item);
     for item in other_custom_items {
-        cp_section.push('\n');
-        cp_section.push_str(item.trim_end());
+        let trimmed = item.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Normalize 0-space sequence items (`- name: ...`) to 2-space indentation
+        // matching `exo_item`, while leaving already 2-space-indented items intact.
+        let needs_indent = trimmed.starts_with("- ");
+        for line in trimmed.lines() {
+            cp_section.push('\n');
+            if needs_indent && !line.trim().is_empty() {
+                cp_section.push_str("  ");
+            }
+            cp_section.push_str(line);
+        }
     }
 
     let model_section = format!(

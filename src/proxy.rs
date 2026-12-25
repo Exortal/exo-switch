@@ -70,6 +70,11 @@ fn strip_one_m_suffix(model: &str) -> &str {
     }
 }
 
+fn model_bytes_regex() -> &'static Regex {
+    static MODEL_BYTES_RE: OnceLock<Regex> = OnceLock::new();
+    MODEL_BYTES_RE.get_or_init(|| Regex::new(r#""model"\s*:\s*"([^"]{1,160})""#).unwrap())
+}
+
 fn normalize_claude_model_id(raw_id: &str) -> String {
     let re =
         CLAUDE_DOT_RE.get_or_init(|| Regex::new(r"(?i)(claude-[a-z0-9-]+?-\d+)\.(\d+)").unwrap());
@@ -201,11 +206,13 @@ fn apply_anthropic_compat_headers(
         return;
     }
     // Preserve single-auth parity: only inject x-api-key if Authorization was not sent
-    // (or when hitting official anthropic.com / routixai which expect x-api-key).
+    // (or when hitting official anthropic.com / routixai which expect x-api-key — in which
+    // case remove Authorization so we never leak dual auth headers).
     let needs_x_api_key = !headers.contains_key(reqwest::header::AUTHORIZATION)
         || bl.contains("anthropic.com")
         || bl.contains("routixai");
     if needs_x_api_key && !api_key.is_empty() {
+        headers.remove(reqwest::header::AUTHORIZATION);
         if let Ok(hv) = reqwest::header::HeaderValue::from_str(api_key) {
             headers.insert("x-api-key", hv);
         }
@@ -276,6 +283,8 @@ const REQ_STRIP_HEADERS: &[&str] = &[
     "x-forwarded-proto",
     "forwarded",
     "via",
+    "origin",
+    "referer",
 ];
 
 const RESP_STRIP_HEADERS: &[&str] = &[
@@ -404,6 +413,7 @@ pub struct AppState {
     pub probe_states: Mutex<HashMap<String, ProviderProbeState>>,
     pub codex_watcher: Mutex<CodexSyncWatcher>,
     pub events_tx: broadcast::Sender<String>,
+    pub shutdown: Arc<tokio::sync::Notify>,
     pub probe_sem: Arc<Semaphore>,
     pub batch_cancel: AtomicBool,
     pub batch_id: AtomicU64,
@@ -484,6 +494,7 @@ impl AppState {
             probe_states: Mutex::new(probe_states),
             codex_watcher: Mutex::new(CodexSyncWatcher::default()),
             events_tx,
+            shutdown: Arc::new(tokio::sync::Notify::new()),
             probe_sem: Arc::new(Semaphore::new(4)),
             batch_cancel: AtomicBool::new(false),
             batch_id: AtomicU64::new(0),
@@ -978,14 +989,17 @@ impl AppState {
         let out_tok = usage.output;
         let cached_tok = usage.cached;
         let Some(id) = rec_id else { return };
-        let prev_in = self.in_progress.load(Ordering::Relaxed);
-        if prev_in > 0 {
-            let _ = self.in_progress.compare_exchange(
-                prev_in,
-                prev_in - 1,
+        let mut cur = self.in_progress.load(Ordering::Relaxed);
+        while let Some(next) = cur.checked_sub(1) {
+            match self.in_progress.compare_exchange_weak(
+                cur,
+                next,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
-            );
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
         if status != 200 {
             self.failed_requests.fetch_add(1, Ordering::Relaxed);
@@ -1453,7 +1467,21 @@ fn strip_stateless_responses_fields(body: &Bytes, strip_prev_id: bool) -> (Bytes
 fn is_orphan_tool_output(item: &Value) -> bool {
     let t = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let r = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    matches!(t, "function_call_output" | "custom_tool_call_output") || r == "tool"
+    if matches!(t, "function_call_output" | "custom_tool_call_output") || r == "tool" {
+        return true;
+    }
+    // Anthropic Messages API sends tool results as user messages containing tool_result content blocks.
+    if r == "user" {
+        if let Some(arr) = item.get("content").and_then(|v| v.as_array()) {
+            if arr
+                .iter()
+                .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn turbo_shape_body(body: Bytes, turn_limit_max: usize, keep_recent: usize) -> Bytes {
@@ -1855,9 +1883,19 @@ impl ReasoningLoopGuard {
         };
         let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ev_type {
-            "response.output_text.delta"
-            | "response.output_text.done"
-            | "response.reasoning_summary_text.delta"
+            "response.output_text.delta" | "response.reasoning_summary_text.delta" => {
+                // Only reset when the delta actually carries non-empty text; empty
+                // keepalive deltas must not defeat runaway reasoning loop detection.
+                if val
+                    .get("delta")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|d| !d.is_empty())
+                {
+                    self.reset();
+                }
+                return None;
+            }
+            "response.output_text.done"
             | "response.reasoning_summary_text.done"
             | "response.reasoning_summary_part.done"
             | "response.function_call_arguments.delta"
@@ -2203,22 +2241,67 @@ async fn forward(
     {
         return Json(crate::aggregation::model_list(&cfg_snap)).into_response();
     }
-    // Never let a stale aggregate selection silently use a different provider.
-    let qualified = is_post && req_model_any.starts_with("exo/");
+    // Never let a stale aggregate selection silently use a different provider on normal inference.
+    // Exception: Codex `/v1/responses/compact` can still carry a stale `exo/<pid>/<model>` ID
+    // after aggregation is cleared; resolve it to the named provider if still usable, or fall
+    // back to the active provider so session compaction never gets permanently wedged.
+    let is_compact_path = clean_sub
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case("responses/compact");
+    let mut qualified = is_post && req_model_any.starts_with("exo/");
     let (synced_pid, sync_target) = if qualified {
-        let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) else {
+        if let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) {
+            let pid = pid.to_owned();
+            if !is_gemini_path(clean_sub) {
+                body_bytes = rewrite_request_model(&body_bytes, model);
+            }
+            req_model_any = model.to_owned();
+            (Some(pid), None)
+        } else if is_compact_path {
+            qualified = false;
+            let usable_parsed = crate::aggregation::parse(&req_model_any).and_then(|(pid, model)| {
+                let m = model.trim();
+                let ok = !m.is_empty()
+                    && !blocked(m, &cfg_snap.blocked_models)
+                    && cfg_snap.providers.get(pid).is_some_and(|e| {
+                        !e.base_url.trim().is_empty()
+                            && (e.keys.iter().any(|k| !k.trim().is_empty())
+                                || cfg_snap.sessions.slots(pid, e).is_some())
+                    });
+                ok.then(|| (pid.to_owned(), m.to_owned()))
+            });
+            if let Some((pid_owned, model_owned)) = usable_parsed {
+                body_bytes = rewrite_request_model(&body_bytes, &model_owned);
+                req_model_any = model_owned;
+                (Some(pid_owned), None)
+            } else {
+                let mut watcher = state.codex_watcher.lock().unwrap();
+                let res = watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref());
+                let valid_fallback = |m: &str| {
+                    let t = m.trim();
+                    !t.is_empty()
+                        && !t.starts_with("exo/")
+                        && !blocked(t, &cfg_snap.blocked_models)
+                };
+                let fallback_m = resolve_active_provider(&cfg_snap, res.0.as_deref())
+                    .map(|(_, e, _)| e.default_model.trim().to_string())
+                    .filter(|m| valid_fallback(m))
+                    .or_else(|| {
+                        let c = crate::wiring::read_codex_root_value("model", "");
+                        valid_fallback(&c).then_some(c)
+                    })
+                    .unwrap_or_else(|| "gpt-6.3-astra".to_string());
+                body_bytes = rewrite_request_model(&body_bytes, &fallback_m);
+                req_model_any = fallback_m;
+                res
+            }
+        } else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error":{"message":"Unknown or unavailable aggregated model."}})),
             )
                 .into_response();
-        };
-        let pid = pid.to_owned();
-        if !is_gemini_path(clean_sub) {
-            body_bytes = rewrite_request_model(&body_bytes, model);
         }
-        req_model_any = model.to_owned();
-        (Some(pid), None)
     } else {
         let mut watcher = state.codex_watcher.lock().unwrap();
         watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref())
@@ -2515,6 +2598,7 @@ async fn forward(
             }
             BridgeMode::Gemini => {
                 let Some(body) = gemini::from_responses(&base_body, &sent_model) else {
+                    state.finish_request(rec_id, 400, &sent_model);
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(json!({"error":{"message":"Cannot translate request to Gemini."}})),
@@ -2559,8 +2643,12 @@ async fn forward(
         let mut rate_429_hits: u32 = 0;
 
         while attempt <= max_retries {
-            let active_keys: &[String] = if pin_key && !keys.is_empty() {
-                &keys[..1]
+            let active_keys: &[String] = if pin_key {
+                if let Some(first_idx) = keys.iter().position(|k| !k.trim().is_empty()) {
+                    &keys[first_idx..=first_idx]
+                } else {
+                    &[]
+                }
             } else {
                 keys
             };
@@ -3017,6 +3105,16 @@ async fn forward(
                                     && !last.is_empty()
                                     && tx.send(Ok(last.into())).await.is_err()
                                 {
+                                    state_bg.finish_request_usage(
+                                        rec_id,
+                                        200,
+                                        &conv.model,
+                                        TokenUsage {
+                                            input: conv.input_tokens,
+                                            output: conv.output_tokens,
+                                            cached: conv.cached_tokens,
+                                        },
+                                    );
                                     return;
                                 }
                                 let tail = if cut {
@@ -3031,7 +3129,7 @@ async fn forward(
                                 }
                                 state_bg.finish_request_usage(
                                     rec_id,
-                                    200,
+                                    if cut { 502 } else { 200 },
                                     &conv.model,
                                     TokenUsage {
                                         input: conv.input_tokens,
@@ -3130,6 +3228,13 @@ async fn forward(
                                     && !last.is_empty()
                                     && tx.send(Ok(last.into())).await.is_err()
                                 {
+                                    state_bg.finish_request_with_tokens(
+                                        rec_id,
+                                        200,
+                                        &conv.model,
+                                        conv.input_tokens,
+                                        conv.output_tokens,
+                                    );
                                     return;
                                 }
                                 let tail = if cut {
@@ -3144,7 +3249,7 @@ async fn forward(
                                 }
                                 state_bg.finish_request_with_tokens(
                                     rec_id,
-                                    200,
+                                    if cut { 502 } else { 200 },
                                     &conv.model,
                                     conv.input_tokens,
                                     conv.output_tokens,
@@ -3197,6 +3302,16 @@ async fn forward(
                                                         .await
                                                         .is_err()
                                                 {
+                                                    state_bg.finish_request_usage(
+                                                        rec_id,
+                                                        200,
+                                                        &conv.model,
+                                                        TokenUsage {
+                                                            input: conv.usage.0,
+                                                            output: conv.usage.1,
+                                                            cached: conv.usage.2,
+                                                        },
+                                                    );
                                                     return;
                                                 }
                                             }
@@ -3215,6 +3330,16 @@ async fn forward(
                                     && !last.is_empty()
                                     && tx.send(Ok(last.into())).await.is_err()
                                 {
+                                    state_bg.finish_request_usage(
+                                        rec_id,
+                                        200,
+                                        &conv.model,
+                                        TokenUsage {
+                                            input: conv.usage.0,
+                                            output: conv.usage.1,
+                                            cached: conv.usage.2,
+                                        },
+                                    );
                                     return;
                                 }
                                 let tail = if cut {
@@ -3326,6 +3451,8 @@ async fn forward(
                             .collect();
                         let has_done = peek_text.contains("response.completed")
                             || peek_text.contains("response.done")
+                            || peek_text.contains("response.failed")
+                            || peek_text.contains("event: error")
                             || peek_text.contains("data: [DONE]");
                         if clean_sub
                             .trim_end_matches('/')
@@ -3377,10 +3504,7 @@ async fn forward(
                                 }
                             }
 
-                            static MODEL_BYTES_RE: OnceLock<Regex> = OnceLock::new();
-                            let mre = MODEL_BYTES_RE.get_or_init(|| {
-                                Regex::new(r#""model"\s*:\s*"([^"]{1,160})""#).unwrap()
-                            });
+                            let mre = model_bytes_regex();
 
                             while let Some(chunk_res) = stream.next().await {
                                 match chunk_res {
@@ -3408,6 +3532,9 @@ async fn forward(
                                             scan_sse_lines(&late_carry, &cfg_snap.blocked_models)
                                         };
                                         late_carry = scan.carry;
+                                        if late_carry.len() > 65_536 {
+                                            late_carry.clear();
+                                        }
                                         if let Some(bad) = scan.bad_luna {
                                             state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
                                             final_status = 502;
@@ -3437,10 +3564,7 @@ async fn forward(
                                     }
                                     Err(e) => {
                                         let _ = tx
-                                            .send(Err(std::io::Error::new(
-                                                std::io::ErrorKind::Other,
-                                                e.to_string(),
-                                            )))
+                                            .send(Err(std::io::Error::other(e.to_string())))
                                             .await;
                                         break;
                                     }
@@ -3608,6 +3732,9 @@ async fn forward(
                                             scan_sse_lines(&late_carry, &cfg_snap.blocked_models)
                                         };
                                         late_carry = scan.carry;
+                                        if late_carry.len() > 65_536 {
+                                            late_carry.clear();
+                                        }
                                         if final_model.is_empty() {
                                             if let Some(dm) = scan.detected_model {
                                                 final_model = dm;
@@ -3621,6 +3748,19 @@ async fn forward(
                                                 "LUNA_BLOCKED    | pid={:<11} | dir=stream_auto    | model={}",
                                                 pid_bg, bad,
                                             ));
+                                            let ev = json!({
+                                                "type": "error",
+                                                "error": {
+                                                    "message": format!("Blocked model '{}' by policy", bad),
+                                                    "type": "luna_blocked"
+                                                }
+                                            });
+                                            let _ = tx
+                                                .send(Ok(Bytes::from(format!(
+                                                    "event: error\ndata: {}\n\n",
+                                                    ev
+                                                ))))
+                                                .await;
                                             break;
                                         }
                                         if tx.send(Ok(chunk)).await.is_err() {
@@ -3629,10 +3769,7 @@ async fn forward(
                                     }
                                     Err(e) => {
                                         let _ = tx
-                                            .send(Err(std::io::Error::new(
-                                                std::io::ErrorKind::Other,
-                                                e.to_string(),
-                                            )))
+                                            .send(Err(std::io::Error::other(e.to_string())))
                                             .await;
                                         break;
                                     }
@@ -3910,7 +4047,7 @@ async fn forward(
                             .count();
                         if is_failover
                             || rate_429_hits > max_429_hits
-                            || (!key_busy && req_started.elapsed().as_secs() >= 180)
+                            || req_started.elapsed().as_secs() >= 180
                         {
                             break;
                         }

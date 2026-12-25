@@ -94,10 +94,12 @@ pub async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if method != Method::POST
-        || (!is_inference_path(subpath.trim_start_matches('/'))
-            && !subpath.ends_with("count_tokens"))
-    {
+    let clean_sub = subpath.trim_matches('/').to_ascii_lowercase();
+    let guarded_path = is_inference_path(&clean_sub)
+        || clean_sub == "responses/compact"
+        || clean_sub == "responses/input_tokens"
+        || clean_sub.ends_with("count_tokens");
+    if method != Method::POST || !guarded_path {
         return proxy_forward(state, explicit_pid, subpath, method, uri, headers, body).await;
     }
 

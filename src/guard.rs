@@ -10,30 +10,49 @@ use axum::Json;
 use serde_json::json;
 
 /// `localhost:8791` -> `localhost`, `[::1]:8791` -> `::1`.
+/// Rejects malformed trailing authority junk (e.g. `[::1]evil.test`, `localhost:80@evil.test`).
 fn name(host: &str) -> String {
     let h = host.trim().to_ascii_lowercase();
-    match h.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default().to_string(),
-        None => h
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches('.')
-            .to_string(),
+    if h.is_empty() || h.contains(['/', '?', '#', '@', ' ', '\t']) {
+        return String::new();
     }
+    if let Some(v6) = h.strip_prefix('[') {
+        let Some((addr, rest)) = v6.split_once(']') else {
+            return String::new();
+        };
+        if !rest.is_empty() {
+            let Some(port) = rest.strip_prefix(':') else {
+                return String::new();
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return String::new();
+            }
+        }
+        return addr.to_string();
+    }
+    if let Some((hostname, port)) = h.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return String::new();
+        }
+        return hostname.trim_end_matches('.').to_string();
+    }
+    h.trim_end_matches('.').to_string()
 }
 
 /// Addresses that no website can own: IP numbers, names without a dot, and the
 /// names Windows and Docker use for this PC.
 fn is_local_name(host: &str, extra: &str) -> bool {
     let n = name(host);
+    if n.is_empty() {
+        return false;
+    }
     let known = matches!(
         n.as_str(),
         "localhost" | "host.docker.internal" | "gateway.docker.internal" | "tauri.localhost"
     );
     known
         || n.parse::<std::net::IpAddr>().is_ok()
-        || (!n.is_empty() && !n.contains('.'))
+        || !n.contains('.')
         || [".localhost", ".local", ".lan", ".internal"]
             .iter()
             .any(|end| n.ends_with(end))
@@ -43,15 +62,31 @@ fn is_local_name(host: &str, extra: &str) -> bool {
 }
 
 fn allowed(path: &str, headers: &HeaderMap, extra: &str) -> bool {
-    let get = |k: header::HeaderName| headers.get(k).and_then(|v| v.to_str().ok());
-    if get(header::HOST).is_some_and(|h| !is_local_name(h, extra)) {
-        return false;
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    if let Some(first_host) = host_iter.next() {
+        // Fail closed on duplicate or non-UTF-8 Host headers.
+        if host_iter.next().is_some() {
+            return false;
+        }
+        let Ok(h) = first_host.to_str() else {
+            return false;
+        };
+        if !is_local_name(h, extra) {
+            return false;
+        }
     }
     let api = path.starts_with("/_api/");
-    if let Some(origin) = get(header::ORIGIN) {
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let Ok(origin) = origin_val.to_str() else {
+            return false;
+        };
         return match origin.split_once("://") {
-            // A page: only one served from this PC.
-            Some(("http" | "https", host)) => is_local_origin(host, extra),
+            // A page: only one served from this PC (case-insensitive scheme!).
+            Some((scheme, host))
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+            {
+                is_local_origin(host, extra)
+            }
             // Desktop apps and extensions may use models, not change settings.
             Some(_) => !api,
             None => false,
@@ -67,6 +102,9 @@ fn allowed(path: &str, headers: &HeaderMap, extra: &str) -> bool {
 /// Another device on the network can serve pages too, so only this PC counts here.
 fn is_local_origin(host: &str, extra: &str) -> bool {
     let n = name(host);
+    if n.is_empty() {
+        return false;
+    }
     n == "localhost"
         || n.ends_with(".localhost")
         || n.parse::<std::net::IpAddr>()
@@ -172,5 +210,11 @@ mod tests {
             &[("host", "127.0.0.1:8791"), ("sec-fetch-site", "cross-site")]
         ));
         assert!(!ask("/_api/state", &[("host", "127.0.0.1.evil.test")]));
+        assert!(!ask("/_api/state", &[("host", "[::1]evil.test")]));
+        assert!(!ask("/_api/state", &[("host", "localhost:80@evil.test")]));
+        assert!(!ask(
+            "/v1/responses",
+            &[("host", "127.0.0.1:8791"), ("origin", "HTTP://evil.test")]
+        ));
     }
 }

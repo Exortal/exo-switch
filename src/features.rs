@@ -1221,8 +1221,39 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
     out.insert("max_tokens".into(), json!(max_tok));
     let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     out.insert("stream".into(), json!(stream));
-    if let Some(temp) = obj.get("temperature") {
-        out.insert("temperature".into(), temp.clone());
+    let model_low = model.to_ascii_lowercase();
+    let is_adaptive_claude = model_low.contains("claude")
+        && (model_low.contains("-4-6")
+            || model_low.contains("-4.6")
+            || model_low.contains("-5-")
+            || model_low.contains("-5.")
+            || model_low.ends_with("-5"));
+    let mut thinking_on = false;
+    if let Some(effort_raw) = obj
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(|v| v.as_str())
+    {
+        let effort = effort_raw.trim().to_ascii_lowercase();
+        if is_adaptive_claude && !effort.is_empty() {
+            // Claude 4.6 / 5.x (including 5.6) prefer adaptive thinking; map "none"
+            // to adaptive "low" instead of `thinking: disabled` so strict relays
+            // and 5.6 models don't reject the request.
+            let mapped = match effort.as_str() {
+                "none" | "minimal" | "low" => "low",
+                "high" => "high",
+                "xhigh" | "max" => "max",
+                _ => "medium",
+            };
+            out.insert("thinking".into(), json!({ "type": "adaptive" }));
+            out.insert("output_config".into(), json!({ "effort": mapped }));
+            thinking_on = true;
+        }
+    }
+    if !thinking_on {
+        if let Some(temp) = obj.get("temperature") {
+            out.insert("temperature".into(), temp.clone());
+        }
     }
 
     if !system_parts.is_empty() {
@@ -2240,4 +2271,37 @@ pub fn clear_env_conflicts(names: &[String]) -> usize {
         }
     }
     cleared
+}
+
+#[cfg(test)]
+mod claude_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_thinking_maps_effort_for_claude_56_and_omits_temperature() {
+        let req = json!({
+            "model": "claude-opus-5-6",
+            "input": "Solve this.",
+            "temperature": 0.4,
+            "reasoning": { "effort": "none" }
+        })
+        .to_string();
+        let out_bytes = responses_to_anthropic_messages(req.as_bytes()).unwrap();
+        let out: Value = serde_json::from_slice(&out_bytes).unwrap();
+        assert_eq!(out["thinking"]["type"], "adaptive");
+        assert_eq!(out["output_config"]["effort"], "low");
+        assert!(out.get("temperature").is_none());
+
+        let plain = json!({
+            "model": "claude-opus-5-6",
+            "input": "Hello",
+            "temperature": 0.3
+        })
+        .to_string();
+        let plain_out: Value =
+            serde_json::from_slice(&responses_to_anthropic_messages(plain.as_bytes()).unwrap())
+                .unwrap();
+        assert!(plain_out.get("thinking").is_none());
+        assert_eq!(plain_out["temperature"], 0.3);
+    }
 }

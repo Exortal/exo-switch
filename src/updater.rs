@@ -1,21 +1,46 @@
 //! Safe GitHub Releases auto-updater for Exo Switch (Windows & Linux).
 //! - Checks GitHub Releases API with graceful offline & rate-limit fallbacks
-//! - Restricts downloads strictly to GitHub release asset hosts
+//!   (falls back to `/releases/latest` redirect + `SHA256SUMS.txt` on 403/429)
+//! - Uses a dedicated HTTPS-only updater client that strictly validates every
+//!   cross-origin GitHub release asset redirect (`github.com` -> `objects.githubusercontent.com`)
+//! - Binds downloads strictly to the configured `owner/repo` release path
+//! - Streams downloads with a 200 MiB safety cap and live SSE progress events
 //! - Verifies executable/archive magic bytes and SHA-256 against `SHA256SUMS.txt`
 //!   (pure Rust, zero extra crates); a download that cannot be verified is never installed
-//! - On Windows: runs the release's installer silently (replaces proxy + window together)
-//!   or swaps `exo-switch.exe` in place.
+//! - On Windows: prefers Inno Setup installer for Inno installs and portable `.zip`
+//!   for portable folders (updating both `exo-switch.exe` and `exo-switch-ui.exe`)
 //! - On Linux: extracts the `.tar.gz` bundle (replaces `exo-switch` + `exo-switch-ui`
-//!   together) or swaps the standalone ELF binary in place and restarts cleanly.
+//!   together) or swaps the standalone ELF binary atomically and restarts cleanly.
 
 use crate::config::trace_line;
+use crate::proxy::AppState;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_UPDATE_BYTES: usize = 200 * 1024 * 1024;
+static APPLY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct ApplyGuard;
+impl ApplyGuard {
+    fn acquire() -> Option<Self> {
+        APPLY_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        APPLY_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateCheckResult {
@@ -57,6 +82,14 @@ pub struct ApplyUpdateResult {
     pub restarting: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum WindowsUpdateKind {
+    Installer,
+    ZipBundle,
+    StandaloneExe,
+}
+
 pub fn parse_semver(raw: &str) -> (u64, u64, u64) {
     let clean = raw
         .trim()
@@ -92,16 +125,147 @@ pub fn is_valid_repo_slug(repo: &str) -> bool {
     if parts.next().is_some() || owner.is_empty() || name.is_empty() {
         return false;
     }
+    if owner == "." || owner == ".." || name == "." || name == ".." {
+        return false;
+    }
     let valid_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     owner.chars().all(valid_char) && name.chars().all(valid_char)
 }
 
-fn is_allowed_github_download_url(url: &str) -> bool {
-    let u = url.trim();
-    u.starts_with("https://github.com/")
-        || u.starts_with("https://objects.githubusercontent.com/")
-        || u.starts_with("https://release-assets.githubusercontent.com/")
-        || u.starts_with("https://api.github.com/")
+fn is_safe_asset_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty()
+        && n.len() <= 160
+        && !n.contains("..")
+        && !n.contains(['/', '\\', '\0'])
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn is_allowed_github_download_host(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
+
+fn is_allowed_github_download_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .map(|u| is_allowed_github_download_host(&u))
+        .unwrap_or(false)
+}
+
+fn is_repo_release_download_url(raw: &str, repo: &str) -> bool {
+    if !is_valid_repo_slug(repo) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !is_allowed_github_download_host(&url) {
+        return false;
+    }
+    if !url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return false;
+    }
+    let expected_prefix = format!("/{}/releases/download/", repo.trim());
+    let path = url.path();
+    if path.len() <= expected_prefix.len()
+        || !path[..expected_prefix.len()].eq_ignore_ascii_case(&expected_prefix)
+    {
+        return false;
+    }
+    !url.path_segments()
+        .map(|mut segs| segs.any(|s| s == "." || s == ".."))
+        .unwrap_or(true)
+}
+
+fn sanitize_release_html_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        if url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            return url.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Dedicated updater HTTP client: allows GitHub's cross-origin 302 redirects
+/// (`github.com` -> `objects.githubusercontent.com` / `release-assets.githubusercontent.com`)
+/// while strictly validating every hop against our HTTPS host allowlist.
+fn updater_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 {
+                return attempt.error("too many redirects");
+            }
+            if is_allowed_github_download_host(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("blocked redirect to untrusted host")
+            }
+        });
+        reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .redirect(policy)
+            .build()
+            .expect("build updater HTTP client")
+    })
+}
+
+fn no_redirect_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build no-redirect updater HTTP client")
+    })
+}
+
+/// Marker file watched by `exo-switch-ui` during restart/update; cleared on clean startup.
+pub fn updating_marker_path(target_exe: &Path) -> PathBuf {
+    target_exe
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("exo-switch.updating")
+}
+
+/// Clears any leftover update marker once the new process has bound its listener.
+pub fn clear_updating_marker() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = fs::remove_file(updating_marker_path(&exe));
+        let legacy = PathBuf::from(format!("{}.new", exe.display()));
+        if fs::metadata(&legacy).is_ok_and(|m| m.len() == 0) {
+            let _ = fs::remove_file(legacy);
+        }
+    }
 }
 
 fn base_result(repo: &str, state: &str, message: String, ok: bool) -> UpdateCheckResult {
@@ -123,13 +287,26 @@ fn base_result(repo: &str, state: &str, message: String, ok: bool) -> UpdateChec
     }
 }
 
-/// `ExoSwitch-Setup-v1.4.0.exe`: replaces the proxy and the window together on Windows.
+/// `ExoSwitch-Setup-v2.0.3.exe`: Inno Setup installer on Windows.
 fn is_installer(name: &str) -> bool {
     let low = name.to_lowercase();
     low.starts_with("exoswitch-setup") && low.ends_with(".exe")
 }
 
-/// `exo-switch-v2.0.2-linux-x64.tar.gz`: replaces `exo-switch` and `exo-switch-ui` together on Linux.
+/// `exo-switch-v2.0.3-windows-x64.zip`: portable Windows bundle with proxy + UI.
+fn is_windows_zip(name: &str, arch: &str) -> bool {
+    let low = name.to_lowercase();
+    if !(low.starts_with("exo-switch") && low.contains("windows") && low.ends_with(".zip")) {
+        return false;
+    }
+    match arch {
+        "x86_64" => low.contains("x64") || low.contains("x86_64") || low.contains("amd64"),
+        "aarch64" => low.contains("arm64") || low.contains("aarch64"),
+        _ => false,
+    }
+}
+
+/// `exo-switch-v2.0.3-linux-x64.tar.gz`: replaces `exo-switch` and `exo-switch-ui` together on Linux.
 fn is_linux_bundle(name: &str, arch: &str) -> bool {
     let low = name.to_lowercase();
     if !(low.starts_with("exo-switch") && low.contains("linux") && low.ends_with(".tar.gz")) {
@@ -144,7 +321,13 @@ fn is_linux_bundle(name: &str, arch: &str) -> bool {
 
 fn is_linux_standalone(name: &str, arch: &str) -> bool {
     let low = name.to_lowercase();
-    if low.ends_with(".exe") || low.ends_with(".zip") || low.ends_with(".tar.gz") || low.ends_with(".txt") || low.ends_with(".sha256") || low.contains("-ui") {
+    if low.ends_with(".exe")
+        || low.ends_with(".zip")
+        || low.ends_with(".tar.gz")
+        || low.ends_with(".txt")
+        || low.ends_with(".sha256")
+        || low.contains("-ui")
+    {
         return false;
     }
     if low == "exo-switch" {
@@ -160,15 +343,39 @@ fn is_linux_standalone(name: &str, arch: &str) -> bool {
     }
 }
 
+/// Detects whether this Windows binary lives in an Inno Setup installation directory.
+fn is_inno_install() -> bool {
+    #[cfg(windows)]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("unins000.exe").is_file()))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Platform-aware asset ranking; 0 is not usable.
-fn asset_rank_for(name: &str, os: &str, arch: &str) -> u8 {
+fn asset_rank_for(name: &str, os: &str, arch: &str, windows_inno: bool) -> u8 {
+    if !is_safe_asset_name(name) {
+        return 0;
+    }
     let low = name.to_lowercase();
     match os {
-        "windows" => match low.as_str() {
-            n if is_installer(n) => 2,
-            "exo-switch.exe" | "exoproxy.exe" => 1,
-            _ => 0,
-        },
+        "windows" => {
+            if is_installer(&low) {
+                if windows_inno { 3 } else { 1 }
+            } else if is_windows_zip(&low, arch) {
+                if windows_inno { 2 } else { 3 }
+            } else if matches!(low.as_str(), "exo-switch.exe" | "exoproxy.exe") {
+                if windows_inno { 1 } else { 2 }
+            } else {
+                0
+            }
+        }
         "linux" => {
             if is_linux_bundle(&low, arch) {
                 2
@@ -184,7 +391,151 @@ fn asset_rank_for(name: &str, os: &str, arch: &str) -> u8 {
 
 /// Which release file to update from on the current OS/arch; 0 is not usable.
 fn asset_rank(name: &str) -> u8 {
-    asset_rank_for(name, std::env::consts::OS, std::env::consts::ARCH)
+    asset_rank_for(
+        name,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_inno_install(),
+    )
+}
+
+fn build_check_result(
+    repo_clean: &str,
+    latest_ver: String,
+    release_name: String,
+    release_url: String,
+    published_at: String,
+    notes_preview: String,
+    asset_name: String,
+    asset_url: String,
+    asset_size: u64,
+    checksum_url: String,
+) -> UpdateCheckResult {
+    let cur_sem = parse_semver(APP_VERSION);
+    let lat_sem = parse_semver(&latest_ver);
+    if latest_ver.is_empty() || lat_sem == (0, 0, 0) {
+        return base_result(
+            repo_clean,
+            "error",
+            "GitHub returned an unparseable release version.".to_string(),
+            false,
+        );
+    }
+    // Versions before 1.4 replaced only exo-switch.exe, leaving the UI window out.
+    let window_missing = cfg!(windows)
+        && lat_sem == cur_sem
+        && (is_installer(&asset_name) || is_windows_zip(&asset_name, std::env::consts::ARCH))
+        && crate::overlay::window_exe().is_none();
+    let is_newer = lat_sem > cur_sem || window_missing;
+    let has_auto_asset = !asset_url.is_empty() && !checksum_url.is_empty();
+
+    let message = if window_missing {
+        format!(
+            "The Exo Switch window is not installed yet. Install v{} to add it.",
+            latest_ver
+        )
+    } else if is_newer && !has_auto_asset {
+        format!(
+            "Exo Switch v{} is available (you have v{}), but no verified prebuilt asset for {}/{} was found. Download manually from GitHub.",
+            latest_ver,
+            APP_VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    } else if is_newer {
+        format!(
+            "Exo Switch v{} is available (you have v{}).",
+            latest_ver, APP_VERSION
+        )
+    } else {
+        format!("You are running the latest release (v{}).", APP_VERSION)
+    };
+
+    UpdateCheckResult {
+        ok: true,
+        state: if is_newer {
+            "update_available".to_string()
+        } else {
+            "up_to_date".to_string()
+        },
+        message,
+        current_version: APP_VERSION.to_string(),
+        latest_version: latest_ver,
+        repo: repo_clean.to_string(),
+        release_name,
+        release_url: sanitize_release_html_url(&release_url),
+        published_at,
+        notes_preview,
+        asset_name,
+        asset_url,
+        asset_size,
+        checksum_url,
+    }
+}
+
+/// Fallback when GitHub API returns 403/429 (60 req/hr unauthenticated limit):
+/// resolves the latest tag via `https://github.com/{repo}/releases/latest` 302 Location,
+/// then fetches `SHA256SUMS.txt` to discover verified release assets without API quota.
+async fn check_latest_release_via_redirect(repo_clean: &str) -> Option<UpdateCheckResult> {
+    let latest_url = format!("https://github.com/{repo_clean}/releases/latest");
+    let resp = no_redirect_client()
+        .get(&latest_url)
+        .timeout(Duration::from_secs(10))
+        .header("User-Agent", format!("ExoSwitch/{APP_VERSION}"))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let loc = resp.headers().get("location")?.to_str().ok()?.trim();
+    let (_, tag_raw) = loc.rsplit_once("/releases/tag/")?;
+    let tag = tag_raw.split(['?', '#']).next()?.trim();
+    if tag.is_empty() || tag.contains(['/', '\\']) {
+        return None;
+    }
+    let latest_ver = tag.trim_start_matches(['v', 'V']).to_string();
+    let checksum_url = format!(
+        "https://github.com/{repo_clean}/releases/download/{tag}/SHA256SUMS.txt"
+    );
+    let mut asset_name = String::new();
+    let mut asset_url = String::new();
+    let mut verified_checksum_url = String::new();
+
+    if let Ok(sum_resp) = updater_client()
+        .get(&checksum_url)
+        .timeout(Duration::from_secs(12))
+        .header("User-Agent", format!("ExoSwitch/{APP_VERSION}"))
+        .send()
+        .await
+    {
+        if sum_resp.status().is_success() {
+            if let Ok(sums_text) = sum_resp.text().await {
+                verified_checksum_url = checksum_url;
+                for name in list_checksum_asset_names(&sums_text) {
+                    if asset_rank(&name) > asset_rank(&asset_name) {
+                        asset_url = format!(
+                            "https://github.com/{repo_clean}/releases/download/{tag}/{name}"
+                        );
+                        asset_name = name;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(build_check_result(
+        repo_clean,
+        latest_ver,
+        format!("Exo Switch {tag}"),
+        format!("https://github.com/{repo_clean}/releases/tag/{tag}"),
+        String::new(),
+        String::new(),
+        asset_name,
+        asset_url,
+        0,
+        verified_checksum_url,
+    ))
 }
 
 pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> UpdateCheckResult {
@@ -198,10 +549,7 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         );
     }
 
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/latest",
-        repo_clean
-    );
+    let url = format!("https://api.github.com/repos/{}/releases/latest", repo_clean);
     let mut req = client
         .get(&url)
         .timeout(Duration::from_secs(10))
@@ -222,7 +570,10 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
             return base_result(
                 repo_clean,
                 "offline",
-                format!("Could not reach GitHub Releases (offline or network blocked): {}", e),
+                format!(
+                    "Could not reach GitHub Releases (offline or network blocked): {}",
+                    e
+                ),
                 false,
             );
         }
@@ -230,6 +581,9 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
 
     let status = resp.status().as_u16();
     if status == 403 || status == 429 {
+        if let Some(fallback) = check_latest_release_via_redirect(repo_clean).await {
+            return fallback;
+        }
         return base_result(
             repo_clean,
             "rate_limited",
@@ -266,6 +620,17 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         }
     };
 
+    if body.get("draft").and_then(Value::as_bool) == Some(true)
+        || body.get("prerelease").and_then(Value::as_bool) == Some(true)
+    {
+        return base_result(
+            repo_clean,
+            "up_to_date",
+            format!("You are running the latest stable release (v{}).", APP_VERSION),
+            true,
+        );
+    }
+
     let tag = body
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -296,12 +661,13 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let notes_preview: String = notes_raw.chars().take(1200).collect();
+    let notes_preview: String = notes_raw.chars().take(1800).collect();
 
     let mut asset_name = String::new();
     let mut asset_url = String::new();
     let mut asset_size = 0u64;
     let mut checksum_url = String::new();
+    let mut checksum_exact = false;
 
     if let Some(assets) = body.get("assets").and_then(|v| v.as_array()) {
         for a in assets {
@@ -314,9 +680,15 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
             let sz = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
             let low = name.to_lowercase();
 
-            if low.contains("sha256") && (low.ends_with(".txt") || low.ends_with(".sha256")) {
+            if low == "sha256sums.txt" {
                 checksum_url = dl.to_string();
-            } else if asset_rank(&low) > asset_rank(&asset_name.to_lowercase()) {
+                checksum_exact = true;
+            } else if !checksum_exact
+                && low.contains("sha256")
+                && (low.ends_with(".txt") || low.ends_with(".sha256"))
+            {
+                checksum_url = dl.to_string();
+            } else if asset_rank(name) > asset_rank(&asset_name) {
                 asset_name = name.to_string();
                 asset_url = dl.to_string();
                 asset_size = sz;
@@ -324,37 +696,9 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         }
     }
 
-    let cur_sem = parse_semver(APP_VERSION);
-    let lat_sem = parse_semver(&latest_ver);
-    // Versions before 1.4 replace only exo-switch.exe, which leaves the window
-    // out; offer the same version's installer to complete the installation.
-    let window_missing = cfg!(windows)
-        && lat_sem == cur_sem
-        && is_installer(&asset_name)
-        && crate::overlay::window_exe().is_none();
-    let is_newer = lat_sem > cur_sem || window_missing;
-
-    UpdateCheckResult {
-        ok: true,
-        state: if is_newer {
-            "update_available".to_string()
-        } else {
-            "up_to_date".to_string()
-        },
-        message: if window_missing {
-            format!("The Exo Switch window is not installed yet. Install v{} to add it.", latest_ver)
-        } else if is_newer {
-            format!("Exo Switch v{} is available (you have v{}).", latest_ver, APP_VERSION)
-        } else {
-            format!("You are running the latest release (v{}).", APP_VERSION)
-        },
-        current_version: APP_VERSION.to_string(),
-        latest_version: if latest_ver.is_empty() {
-            APP_VERSION.to_string()
-        } else {
-            latest_ver
-        },
-        repo: repo_clean.to_string(),
+    build_check_result(
+        repo_clean,
+        latest_ver,
         release_name,
         release_url,
         published_at,
@@ -363,28 +707,85 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         asset_url,
         asset_size,
         checksum_url,
-    }
+    )
+}
+
+fn emit_progress(state: &AppState, phase: &str, bytes: u64, total: u64, message: &str) {
+    state.emit_event(
+        "update_progress",
+        json!({
+            "phase": phase,
+            "bytes": bytes,
+            "total": total,
+            "message": message,
+        }),
+    );
 }
 
 pub async fn download_and_stage_update(
-    client: &reqwest::Client,
+    state: &AppState,
+    configured_repo: &str,
     req: &ApplyUpdateReq,
 ) -> Result<ApplyUpdateResult, String> {
-    if !is_allowed_github_download_url(&req.asset_url) {
-        return Err("Refused update: download URL is not a verified GitHub Releases host.".to_string());
+    let Some(_guard) = ApplyGuard::acquire() else {
+        return Err("An update is already in progress.".to_string());
+    };
+    let result = download_and_stage_update_inner(state, configured_repo, req).await;
+    if let Err(ref msg) = result {
+        emit_progress(state, "error", 0, 0, msg);
     }
-    if !req.checksum_url.trim().is_empty() && !is_allowed_github_download_url(&req.checksum_url) {
-        return Err("Refused update: checksum URL is not a verified GitHub Releases host.".to_string());
+    if result.as_ref().is_ok_and(|r| r.restarting) {
+        // Keep APPLY_IN_FLIGHT locked until process exits so no second apply starts during the 650ms window.
+        std::mem::forget(_guard);
+    }
+    result
+}
+
+async fn download_and_stage_update_inner(
+    state: &AppState,
+    configured_repo: &str,
+    req: &ApplyUpdateReq,
+) -> Result<ApplyUpdateResult, String> {
+    if !is_safe_asset_name(&req.asset_name) || asset_rank(&req.asset_name) == 0 {
+        return Err(format!(
+            "Refused update: '{}' is not a supported release asset for {} ({}).",
+            req.asset_name,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    }
+    if !is_repo_release_download_url(&req.asset_url, configured_repo) {
+        return Err(format!(
+            "Refused update: download URL must belong to configured repository '{}'.",
+            configured_repo
+        ));
+    }
+    if req.checksum_url.trim().is_empty() {
+        return Err("This release has no SHA256SUMS.txt, so the download cannot be verified. Update aborted.".to_string());
+    }
+    if !is_repo_release_download_url(&req.checksum_url, configured_repo) {
+        return Err(format!(
+            "Refused update: checksum URL must belong to configured repository '{}'.",
+            configured_repo
+        ));
     }
 
     trace_line(&format!(
         "UPDATE_DOWNLOAD | ver={} | asset={}",
         req.latest_version, req.asset_name
     ));
+    emit_progress(
+        state,
+        "downloading",
+        0,
+        0,
+        &format!("Downloading {}...", req.asset_name),
+    );
 
-    let resp = client
+    let dl_client = updater_client();
+    let resp = dl_client
         .get(req.asset_url.trim())
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(180))
         .header("User-Agent", format!("ExoSwitch/{}", APP_VERSION))
         .send()
         .await
@@ -396,11 +797,42 @@ pub async fn download_and_stage_update(
             resp.status().as_u16()
         ));
     }
+    if !is_allowed_github_download_host(resp.url()) {
+        return Err("Refused update: final download host is not an allowed GitHub host.".to_string());
+    }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading release binary stream: {}", e))?;
+    let total_bytes = resp.content_length().unwrap_or(0);
+    if total_bytes as usize > MAX_UPDATE_BYTES {
+        return Err("Release asset exceeds maximum allowed size (200 MB).".to_string());
+    }
+
+    let mut bytes = Vec::with_capacity((total_bytes as usize).min(32 * 1024 * 1024));
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = std::time::Instant::now();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Failed reading release binary stream: {}", e))?;
+        if bytes.len() + chunk.len() > MAX_UPDATE_BYTES {
+            return Err("Release asset exceeded maximum allowed size (200 MB).".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            emit_progress(
+                state,
+                "downloading",
+                bytes.len() as u64,
+                total_bytes,
+                &format!("Downloading {}...", req.asset_name),
+            );
+            last_emit = std::time::Instant::now();
+        }
+    }
+    emit_progress(
+        state,
+        "verifying",
+        bytes.len() as u64,
+        total_bytes.max(bytes.len() as u64),
+        "Verifying SHA-256 checksum...",
+    );
 
     if bytes.len() < 64 * 1024 {
         return Err("Downloaded file is unexpectedly small; aborting update.".to_string());
@@ -408,6 +840,9 @@ pub async fn download_and_stage_update(
     let low_asset = req.asset_name.to_lowercase();
     if low_asset.ends_with(".exe") && !bytes.starts_with(b"MZ") {
         return Err("Downloaded file is not a valid Windows executable (missing PE header).".to_string());
+    }
+    if low_asset.ends_with(".zip") && !bytes.starts_with(b"PK\x03\x04") {
+        return Err("Downloaded file is not a valid ZIP archive.".to_string());
     }
     if low_asset.ends_with(".tar.gz") && !bytes.starts_with(&[0x1f, 0x8b]) {
         return Err("Downloaded file is not a valid gzip tarball archive.".to_string());
@@ -421,22 +856,31 @@ pub async fn download_and_stage_update(
     }
 
     let actual_sha = sha256_hex(&bytes);
-    if req.checksum_url.trim().is_empty() {
-        return Err("This release has no SHA256SUMS.txt, so the download cannot be verified. Update aborted.".to_string());
-    }
-    let sums = client
+    let sums_resp = dl_client
         .get(req.checksum_url.trim())
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
         .header("User-Agent", format!("ExoSwitch/{}", APP_VERSION))
         .send()
         .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?
+        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?;
+    if !sums_resp.status().is_success() {
+        return Err(format!(
+            "Failed to fetch SHA256SUMS.txt (HTTP {}).",
+            sums_resp.status().as_u16()
+        ));
+    }
+    if !is_allowed_github_download_host(sums_resp.url()) {
+        return Err("Refused update: checksum redirect host is not trusted.".to_string());
+    }
+    let sums = sums_resp
         .text()
         .await
         .map_err(|e| format!("Failed to read SHA256SUMS.txt: {}", e))?;
     let Some(expected) = find_expected_sha256(&sums, &req.asset_name) else {
-        return Err(format!("SHA256SUMS.txt does not list {}. Update aborted.", req.asset_name));
+        return Err(format!(
+            "SHA256SUMS.txt does not list {}. Update aborted.",
+            req.asset_name
+        ));
     };
     if !expected.eq_ignore_ascii_case(&actual_sha) {
         return Err(format!(
@@ -445,35 +889,86 @@ pub async fn download_and_stage_update(
         ));
     }
 
+    emit_progress(
+        state,
+        "staging",
+        bytes.len() as u64,
+        bytes.len() as u64,
+        "SHA-256 verified. Staging update...",
+    );
+
     let target_exe = std::env::current_exe()
         .map_err(|e| format!("Could not resolve current executable path: {}", e))?;
-    // The open window watches for this file and shows "updating" while it exists.
-    let marker = PathBuf::from(format!("{}.new", target_exe.display()));
+    let target_dir = target_exe.parent().unwrap_or_else(|| Path::new("."));
+    // The open window watches for this marker and shows "Updating..." while it exists.
+    let marker = updating_marker_path(&target_exe);
+    let legacy_marker = PathBuf::from(format!("{}.new", target_exe.display()));
     let installer = is_installer(&req.asset_name);
+    let win_zip = low_asset.ends_with(".zip");
     let linux_bundle = low_asset.ends_with(".tar.gz");
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+
+    fs::write(&marker, req.latest_version.as_bytes())
+        .map_err(|e| format!("Failed to write to the install folder: {}", e))?;
+
     let staged_path = if installer {
-        fs::write(&marker, b"")
-            .map_err(|e| format!("Failed to write to the install folder: {}", e))?;
-        std::env::temp_dir().join(format!("ExoSwitch-Setup-{}.exe", std::process::id()))
+        let _ = fs::write(&legacy_marker, b"");
+        std::env::temp_dir().join(format!("ExoSwitch-Setup-{nonce}.exe"))
+    } else if win_zip {
+        std::env::temp_dir().join(format!("exo-switch-update-{nonce}.zip"))
     } else if linux_bundle {
-        fs::write(&marker, b"")
-            .map_err(|e| format!("Failed to write to the install folder: {}", e))?;
-        std::env::temp_dir().join(format!("exo-switch-update-{}.tar.gz", std::process::id()))
+        target_dir.join(format!(".exo-switch-update-{nonce}.tar.gz"))
     } else {
-        marker
+        legacy_marker.clone()
     };
-    fs::write(&staged_path, &bytes)
-        .map_err(|e| format!("Failed to stage update binary to {}: {}", staged_path.display(), e))?;
+
+    if let Err(e) = crate::config::atomic_write_file(&staged_path, &bytes) {
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_file(&legacy_marker);
+        return Err(format!(
+            "Failed to stage update binary to {}: {}",
+            staged_path.display(),
+            e
+        ));
+    }
 
     trace_line(&format!(
-        "UPDATE_STAGED   | ver={} | sha256={} | installer={} | bundle={}",
-        req.latest_version, actual_sha, installer, linux_bundle
+        "UPDATE_STAGED   | ver={} | sha256={} | installer={} | zip={} | bundle={}",
+        req.latest_version, actual_sha, installer, win_zip, linux_bundle
     ));
 
     #[cfg(windows)]
     {
-        run_after_exit(&swap_script(&target_exe, &staged_path, installer, std::process::id()))?;
-        return Ok(ApplyUpdateResult {
+        let headless = std::env::args().any(|a| a == "--headless" || a == "--background");
+        let kind = if installer {
+            WindowsUpdateKind::Installer
+        } else if win_zip {
+            WindowsUpdateKind::ZipBundle
+        } else {
+            WindowsUpdateKind::StandaloneExe
+        };
+        if let Err(e) = run_after_exit(&swap_script(
+            &target_exe,
+            &staged_path,
+            kind,
+            std::process::id(),
+            headless,
+        )) {
+            let _ = fs::remove_file(&marker);
+            let _ = fs::remove_file(&legacy_marker);
+            if staged_path != legacy_marker {
+                let _ = fs::remove_file(&staged_path);
+            }
+            return Err(e);
+        }
+        emit_progress(
+            state,
+            "restarting",
+            bytes.len() as u64,
+            bytes.len() as u64,
+            &format!("Verified v{} (SHA-256). Restarting Exo Switch...", req.latest_version),
+        );
+        Ok(ApplyUpdateResult {
             ok: true,
             status: "applying".to_string(),
             message: format!(
@@ -485,20 +980,34 @@ pub async fn download_and_stage_update(
             sha256: actual_sha,
             staged_path: staged_path.to_string_lossy().to_string(),
             restarting: true,
-        });
+        })
     }
 
     #[cfg(target_os = "linux")]
     {
         let headless = std::env::args().any(|a| a == "--headless" || a == "--background");
-        run_after_exit_unix(&swap_script_unix(
+        if let Err(e) = run_after_exit_unix(&swap_script_unix(
             &target_exe,
             &staged_path,
             linux_bundle,
             std::process::id(),
             headless,
-        ))?;
-        return Ok(ApplyUpdateResult {
+        )) {
+            let _ = fs::remove_file(&marker);
+            let _ = fs::remove_file(&legacy_marker);
+            if staged_path != legacy_marker {
+                let _ = fs::remove_file(&staged_path);
+            }
+            return Err(e);
+        }
+        emit_progress(
+            state,
+            "restarting",
+            bytes.len() as u64,
+            bytes.len() as u64,
+            &format!("Verified v{} (SHA-256). Restarting Exo Switch...", req.latest_version),
+        );
+        Ok(ApplyUpdateResult {
             ok: true,
             status: "applying".to_string(),
             message: format!(
@@ -510,11 +1019,12 @@ pub async fn download_and_stage_update(
             sha256: actual_sha,
             staged_path: staged_path.to_string_lossy().to_string(),
             restarting: true,
-        });
+        })
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
     {
+        let _ = fs::remove_file(&marker);
         Ok(ApplyUpdateResult {
             ok: true,
             status: "staged".to_string(),
@@ -532,24 +1042,49 @@ pub async fn download_and_stage_update(
     }
 }
 
-fn find_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String> {
-    let target = asset_name.trim().to_lowercase();
-    for raw_line in sums_text.lines() {
-        let line = raw_line.trim();
+fn clean_checksum_filename(raw: &str) -> String {
+    let norm = raw
+        .trim()
+        .trim_start_matches('*')
+        .replace('\\', "/");
+    let no_dot = norm.strip_prefix("./").unwrap_or(&norm);
+    no_dot.rsplit('/').next().unwrap_or(no_dot).to_string()
+}
+
+fn list_checksum_asset_names(sums_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in sums_text.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
+        let Some((hash, rest)) = line.split_once(char::is_whitespace) else {
             continue;
         };
-        let Some(file_part) = parts.next() else {
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            let clean = clean_checksum_filename(rest);
+            if is_safe_asset_name(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+fn find_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.trim().to_lowercase();
+    for raw_line in sums_text.trim_start_matches('\u{feff}').lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((hash, rest)) = line.split_once(char::is_whitespace) else {
             continue;
         };
-        let clean_name = file_part.trim_start_matches('*').to_lowercase();
+        let clean_name = clean_checksum_filename(rest).to_lowercase();
         if hash.len() == 64
             && hash.chars().all(|c| c.is_ascii_hexdigit())
-            && (clean_name == target || clean_name.ends_with(&format!("/{}", target)))
+            && clean_name == target
         {
             return Some(hash.to_lowercase());
         }
@@ -557,32 +1092,100 @@ fn find_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String> {
     None
 }
 
-/// Waits for this process to end, then installs. If the installer fails, the
-/// version that is still in place is started again, so the proxy never stays down.
+/// Waits for this process to end, then installs. If installation fails, the
+/// previous version is restarted so the proxy never stays down.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn swap_script(target: &Path, staged: &Path, installer: bool, pid: u32) -> String {
-    // A percent sign in a path would be read as a variable.
-    let clean = |p: &Path| p.to_string_lossy().replace('"', "").replace('%', "%%");
-    let install = if installer {
-        // Closing and restarting Exo Switch is done by installer/ExoSwitch.iss.
-        "for %%D in (\"%TARGET%\") do set \"DIR=%%~dpD\"\r\n\
-         start \"\" /wait \"%STAGED%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR:~0,-1%\"\r\n\
-         if errorlevel 1 start \"\" \"%TARGET%\"\r\n\
-         del /F /Q \"%TARGET%.new\" \"%STAGED%\" >NUL 2>&1\r\n"
-    } else {
-        "move /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1\r\n\
-         if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n"
+fn swap_script(
+    target: &Path,
+    staged: &Path,
+    kind: WindowsUpdateKind,
+    pid: u32,
+    headless: bool,
+) -> String {
+    let clean = |p: &Path| {
+        p.to_string_lossy()
+            .replace(['"', '\r', '\n'], "")
+            .replace('%', "%%")
     };
+    let dir_path = target.parent().unwrap_or_else(|| Path::new("."));
+    let dir_clean = {
+        let s = clean(dir_path);
+        // Strip trailing backslash except for drive root like `C:\`
+        if s.len() > 3 && s.ends_with('\\') {
+            s.trim_end_matches('\\').to_string()
+        } else {
+            s
+        }
+    };
+    let marker = clean(&updating_marker_path(target));
+    let launch_args = if headless { " --headless" } else { "" };
+
+    let install = match kind {
+        WindowsUpdateKind::Installer => format!(
+            "\"%STAGED%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR%\"\r\n\
+             if errorlevel 1 (\r\n\
+               del /F /Q \"%MARKER%\" \"%TARGET%.new\" \"%STAGED%\" >NUL 2>&1\r\n\
+               if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n\
+             ) else (\r\n\
+               del /F /Q \"%MARKER%\" \"%TARGET%.new\" \"%STAGED%\" >NUL 2>&1\r\n\
+             )\r\n"
+        ),
+        WindowsUpdateKind::ZipBundle => format!(
+            "set \"EXTDIR=%TEMP%\\exo-upd-{pid}\"\r\n\
+             if exist \"%EXTDIR%\" rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
+             mkdir \"%EXTDIR%\" >NUL 2>&1\r\n\
+             tar.exe -xf \"%STAGED%\" -C \"%EXTDIR%\" >NUL 2>&1\r\n\
+             if errorlevel 1 powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Expand-Archive -LiteralPath $env:STAGED -DestinationPath $env:EXTDIR -Force\" >NUL 2>&1\r\n\
+             taskkill /F /IM exo-switch-ui.exe >NUL 2>&1\r\n\
+             for /L %%w in (1,1,15) do (\r\n\
+               tasklist /FI \"IMAGENAME eq exo-switch-ui.exe\" /NH /FO CSV 2>NUL | find /I \"exo-switch-ui.exe\" >NUL\r\n\
+               if errorlevel 1 goto copyzip\r\n\
+               ping -n 2 -w 200 127.0.0.1 >NUL\r\n\
+             )\r\n\
+             :copyzip\r\n\
+             for /R \"%EXTDIR%\" %%F in (exo-switch.exe) do set \"NEW_EXE=%%~fF\"\r\n\
+             for /R \"%EXTDIR%\" %%F in (exo-switch-ui.exe) do set \"NEW_UI=%%~fF\"\r\n\
+             if defined NEW_EXE (\r\n\
+               for /L %%r in (1,1,10) do (\r\n\
+                 move /Y \"%NEW_EXE%\" \"%TARGET%\" >NUL 2>&1 && goto swapped_exe\r\n\
+                 ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
+               )\r\n\
+             )\r\n\
+             :swapped_exe\r\n\
+             if defined NEW_UI (\r\n\
+               for /L %%r in (1,1,10) do (\r\n\
+                 move /Y \"%NEW_UI%\" \"%DIR%\\exo-switch-ui.exe\" >NUL 2>&1 && goto swapped_ui\r\n\
+                 ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
+               )\r\n\
+             )\r\n\
+             :swapped_ui\r\n\
+             rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
+             del /F /Q \"%STAGED%\" \"%MARKER%\" \"%TARGET%.new\" >NUL 2>&1\r\n\
+             if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n"
+        ),
+        WindowsUpdateKind::StandaloneExe => format!(
+            "for /L %%r in (1,1,10) do (\r\n\
+               move /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1 && goto moved\r\n\
+               ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
+             )\r\n\
+             :moved\r\n\
+             del /F /Q \"%MARKER%\" \"%TARGET%.new\" >NUL 2>&1\r\n\
+             if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n"
+        ),
+    };
+
     format!(
         "@echo off\r\n\
          chcp 65001 >NUL\r\n\
          setlocal\r\n\
          set \"TARGET={target}\"\r\n\
+         set \"DIR={dir_clean}\"\r\n\
          set \"STAGED={staged}\"\r\n\
-         for /L %%i in (1,1,40) do (\r\n\
-           tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
+         set \"MARKER={marker}\"\r\n\
+         for /L %%i in (1,1,24) do (\r\n\
+           tasklist /FI \"PID eq {pid}\" /NH /FO CSV 2>NUL | findstr /C:\",\\\"{pid}\\\",\" >NUL\r\n\
            if errorlevel 1 goto swap\r\n\
-           ping -n 1 -w 250 127.0.0.1 >NUL\r\n\
+           ping -n 2 -w 250 127.0.0.1 >NUL\r\n\
          )\r\n\
          :swap\r\n\
          {install}\
@@ -597,19 +1200,24 @@ fn run_after_exit(script: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let path = std::env::temp_dir().join(format!("exo-switch-update-{}.cmd", std::process::id()));
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let path = std::env::temp_dir().join(format!("exo-switch-update-{nonce}.cmd"));
     fs::write(&path, script)
         .map_err(|e| format!("Failed to write updater helper script: {}", e))?;
+    // Use raw_arg with explicit quotes so paths containing `&` or spaces in %TEMP% never break cmd.exe.
+    let quoted = path.to_string_lossy().replace('"', "");
     std::process::Command::new("cmd.exe")
-        .args(["/C", &path.to_string_lossy()])
+        .raw_arg(format!("/D /C call \"{quoted}\""))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed to launch updater swap script: {}", e))?;
     Ok(())
 }
 
-/// POSIX shell swap helper for Linux: waits for the exiting PID, installs the
-/// verified bundle or ELF binary atomically, and relaunches Exo Switch.
+/// POSIX shell swap helper for Linux: waits for the exiting PID, stops any
+/// running `exo-switch-ui` for this install (with wait + KILL fallback so
+/// `tauri-plugin-single-instance` never keeps the old binary alive), installs
+/// the verified bundle or ELF binary atomically on the same filesystem, and relaunches.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn swap_script_unix(
     target: &Path,
@@ -623,26 +1231,71 @@ fn swap_script_unix(
     let staged_q = sh_quote(staged);
     let target_dir = target.parent().unwrap_or_else(|| Path::new("."));
     let dir_q = sh_quote(target_dir);
-    let marker_path = PathBuf::from(format!("{}.new", target.display()));
-    let marker_q = sh_quote(&marker_path);
+    let marker_q = sh_quote(&updating_marker_path(target));
+    let legacy_q = sh_quote(&PathBuf::from(format!("{}.new", target.display())));
     let launch_flag = if headless { " --headless" } else { "" };
 
     let install = if bundle {
-        "TMPDIR=$(mktemp -d)\n\
-         if tar -xzf \"$STAGED\" -C \"$TMPDIR\" 2>/dev/null; then\n\
-           NEW_BIN=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch' | head -n 1)\n\
-           NEW_UI=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch-ui' | head -n 1)\n\
-           if [ -n \"$NEW_BIN\" ]; then\n\
-             chmod 0755 \"$NEW_BIN\" && mv -f \"$NEW_BIN\" \"$TARGET\"\n\
-           fi\n\
-           if [ -n \"$NEW_UI\" ]; then\n\
-             chmod 0755 \"$NEW_UI\" && mv -f \"$NEW_UI\" \"$DIR/exo-switch-ui\"\n\
-           fi\n\
-         fi\n\
-         rm -rf \"$TMPDIR\" \"$STAGED\" \"$MARKER\"\n"
+        // Only spawn exo-switch-ui separately when headless=true (non-headless TARGET launches it).
+        let ui_relaunch = if headless {
+            "if [ \"$UI_WAS_UP\" -eq 1 ] && [ -x \"$DIR/exo-switch-ui\" ]; then\n\
+               sleep 0.5\n\
+               nohup \"$DIR/exo-switch-ui\" </dev/null >/dev/null 2>&1 &\n\
+             fi\n"
+        } else {
+            ""
+        };
+        format!(
+            "UI_WAS_UP=0\n\
+             UI_PIDS=\"\"\n\
+             for p in /proc/[0-9]*; do\n\
+               pid_num=\"${{p#/proc/}}\"\n\
+               exe=$(readlink -f \"$p/exe\" 2>/dev/null || true)\n\
+               if [ \"$exe\" = \"$DIR/exo-switch-ui\" ] || [ \"$exe\" = \"$DIR/exo-switch-ui (deleted)\" ]; then\n\
+                 UI_PIDS=\"$UI_PIDS $pid_num\"\n\
+                 if ! tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null | grep -q -- '--overlay='; then\n\
+                   UI_WAS_UP=1\n\
+                 fi\n\
+               fi\n\
+             done\n\
+             TMPDIR=$(mktemp -d \"$DIR/.exo-upd-XXXXXX\" 2>/dev/null || true)\n\
+             if [ -n \"$TMPDIR\" ] && tar --no-same-owner -xzf \"$STAGED\" -C \"$TMPDIR\" 2>/dev/null; then\n\
+               NEW_BIN=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch' | head -n 1)\n\
+               NEW_UI=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch-ui' | head -n 1)\n\
+               if [ -n \"$NEW_UI\" ] && [ -n \"$UI_PIDS\" ]; then\n\
+                 for up in $UI_PIDS; do kill -TERM \"$up\" 2>/dev/null || true; done\n\
+                 w=0\n\
+                 while [ \"$w\" -lt 20 ]; do\n\
+                   still=0\n\
+                   for up in $UI_PIDS; do if kill -0 \"$up\" 2>/dev/null; then still=1; fi; done\n\
+                   [ \"$still\" -eq 0 ] && break\n\
+                   sleep 0.25\n\
+                   w=$((w + 1))\n\
+                 done\n\
+                 for up in $UI_PIDS; do kill -KILL \"$up\" 2>/dev/null || true; done\n\
+               fi\n\
+               if [ -n \"$NEW_BIN\" ]; then\n\
+                 chmod 0755 \"$NEW_BIN\" && mv -f \"$NEW_BIN\" \"$TARGET\"\n\
+               fi\n\
+               if [ -n \"$NEW_UI\" ]; then\n\
+                 chmod 0755 \"$NEW_UI\" && mv -f \"$NEW_UI\" \"$DIR/exo-switch-ui\"\n\
+               fi\n\
+             fi\n\
+             [ -n \"$TMPDIR\" ] && rm -rf \"$TMPDIR\"\n\
+             rm -f \"$STAGED\" \"$MARKER\" \"$LEGACY_MARKER\"\n\
+             if [ -x \"$TARGET\" ]; then\n\
+               nohup \"$TARGET\"{launch_flag} </dev/null >/dev/null 2>&1 &\n\
+             fi\n\
+             {ui_relaunch}"
+        )
     } else {
-        "chmod 0755 \"$STAGED\" && mv -f \"$STAGED\" \"$TARGET\"\n\
-         rm -f \"$MARKER\"\n"
+        format!(
+            "chmod 0755 \"$STAGED\" && mv -f \"$STAGED\" \"$TARGET\"\n\
+             rm -f \"$MARKER\" \"$LEGACY_MARKER\"\n\
+             if [ -x \"$TARGET\" ]; then\n\
+               nohup \"$TARGET\"{launch_flag} </dev/null >/dev/null 2>&1 &\n\
+             fi\n"
+        )
     };
 
     format!(
@@ -651,6 +1304,7 @@ fn swap_script_unix(
          DIR={dir_q}\n\
          STAGED={staged_q}\n\
          MARKER={marker_q}\n\
+         LEGACY_MARKER={legacy_q}\n\
          i=0\n\
          while [ \"$i\" -lt 40 ]; do\n\
            if ! kill -0 {pid} 2>/dev/null; then break; fi\n\
@@ -658,23 +1312,27 @@ fn swap_script_unix(
            i=$((i + 1))\n\
          done\n\
          {install}\
-         if [ -x \"$TARGET\" ]; then\n\
-           nohup \"$TARGET\"{launch_flag} >/dev/null 2>&1 &\n\
-         fi\n\
          rm -f \"$0\"\n"
     )
 }
 
 #[cfg(target_os = "linux")]
 fn run_after_exit_unix(script: &str) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
 
-    let path = std::env::temp_dir().join(format!("exo-switch-update-{}.sh", std::process::id()));
-    fs::write(&path, script)
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let path = std::env::temp_dir().join(format!("exo-switch-update-{nonce}.sh"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&path)
+        .map_err(|e| format!("Failed to create updater helper script: {}", e))?;
+    file.write_all(script.as_bytes())
         .map_err(|e| format!("Failed to write updater helper script: {}", e))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("Failed to mark updater helper script executable: {}", e))?;
+    drop(file);
     std::process::Command::new("/bin/sh")
         .arg(&path)
         .stdin(std::process::Stdio::null())
@@ -782,33 +1440,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn update_prefers_the_installer_and_ignores_other_programs() {
-        let pick_for = |names: &[&str], os: &str, arch: &str| {
+    fn update_prefers_the_installer_for_inno_and_zip_for_portable() {
+        let pick_for = |names: &[&str], os: &str, arch: &str, inno: bool| {
             names
                 .iter()
                 .copied()
-                .filter(|n| asset_rank_for(n, os, arch) > 0)
-                .max_by_key(|n| asset_rank_for(n, os, arch))
+                .filter(|n| asset_rank_for(n, os, arch, inno) > 0)
+                .max_by_key(|n| asset_rank_for(n, os, arch, inno))
                 .map(str::to_string)
         };
+        // Windows Inno Setup install prefers installer over zip over standalone exe
         assert_eq!(
             pick_for(
-                &["exo-switch.exe", "exoswitch-setup-v1.5.0.exe", "a.zip"],
+                &[
+                    "exo-switch.exe",
+                    "exo-switch-v2.0.3-windows-x64.zip",
+                    "ExoSwitch-Setup-v2.0.3.exe",
+                    "a.zip"
+                ],
                 "windows",
-                "x86_64"
+                "x86_64",
+                true
             )
             .as_deref(),
-            Some("exoswitch-setup-v1.5.0.exe")
+            Some("ExoSwitch-Setup-v2.0.3.exe")
+        );
+        // Windows portable install prefers portable zip over standalone exe over installer
+        assert_eq!(
+            pick_for(
+                &[
+                    "exo-switch.exe",
+                    "exo-switch-v2.0.3-windows-x64.zip",
+                    "ExoSwitch-Setup-v2.0.3.exe"
+                ],
+                "windows",
+                "x86_64",
+                false
+            )
+            .as_deref(),
+            Some("exo-switch-v2.0.3-windows-x64.zip")
         );
         assert_eq!(
-            pick_for(&["exo-switch-ui.exe", "exo-switch.exe"], "windows", "x86_64").as_deref(),
+            pick_for(
+                &["exo-switch-ui.exe", "exo-switch.exe"],
+                "windows",
+                "x86_64",
+                true
+            )
+            .as_deref(),
             Some("exo-switch.exe")
         );
         assert_eq!(
-            pick_for(&["other.exe", "exo-switch-ui.exe"], "windows", "x86_64"),
+            pick_for(&["other.exe", "exo-switch-ui.exe"], "windows", "x86_64", true),
             None
         );
-        assert!(is_installer("ExoSwitch-Setup-v1.4.0.exe"));
 
         // Linux x86_64 prefers the full tar.gz bundle over standalone ELF, and ignores Windows/arm64 assets.
         assert_eq!(
@@ -820,7 +1505,8 @@ mod tests {
                     "exo-switch-v2.0.3-linux-arm64.tar.gz",
                 ],
                 "linux",
-                "x86_64"
+                "x86_64",
+                false
             )
             .as_deref(),
             Some("exo-switch-v2.0.3-linux-x64.tar.gz")
@@ -829,24 +1515,113 @@ mod tests {
             pick_for(
                 &["exo-switch-ui", "exo-switch-linux-x64"],
                 "linux",
-                "x86_64"
+                "x86_64",
+                false
             )
             .as_deref(),
             Some("exo-switch-linux-x64")
         );
         assert_eq!(
-            pick_for(&["ExoSwitch-Setup-v2.0.3.exe", "exo-switch.exe"], "linux", "x86_64"),
+            pick_for(
+                &["ExoSwitch-Setup-v2.0.3.exe", "exo-switch.exe"],
+                "linux",
+                "x86_64",
+                false
+            ),
             None
         );
     }
 
     #[test]
+    fn url_and_repo_binding_rejects_untrusted_targets() {
+        assert!(is_repo_release_download_url(
+            "https://github.com/Exortal/exo-switch/releases/download/v2.0.3/ExoSwitch-Setup-v2.0.3.exe",
+            "Exortal/exo-switch"
+        ));
+        assert!(!is_repo_release_download_url(
+            "https://github.com/attacker/exo-switch/releases/download/v2.0.3/ExoSwitch-Setup-v2.0.3.exe",
+            "Exortal/exo-switch"
+        ));
+        assert!(!is_repo_release_download_url(
+            "http://github.com/Exortal/exo-switch/releases/download/v2.0.3/exo-switch.exe",
+            "Exortal/exo-switch"
+        ));
+        assert!(!is_repo_release_download_url(
+            "https://github.com/Exortal/exo-switch/releases/download/v2.0.3/../../../attacker/x.exe",
+            "Exortal/exo-switch"
+        ));
+        assert!(is_allowed_github_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(is_allowed_github_download_url(
+            "https://release-assets.githubusercontent.com/asset/123"
+        ));
+        assert!(!is_allowed_github_download_url(
+            "https://github.com@evil.test/foo"
+        ));
+        assert!(!is_allowed_github_download_url(
+            "https://api.github.com/repos/Exortal/exo-switch"
+        ));
+        assert!(!is_safe_asset_name("../exo-switch.exe"));
+        assert!(!is_safe_asset_name("dir/exo-switch.exe"));
+    }
+
+    #[test]
+    fn sha256_vectors_and_bom_prefixed_manifests_verify() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let h = "a59f937a0663c51c7b13d6b82c75f463fa7ab6a7134448d8cba5cd6cd253a8ae";
+        let bom_manifest = format!(
+            "\u{feff}{}  *ExoSwitch-Setup-v2.0.3.exe\r\n{}  .\\exo-switch.exe\r\n{}  ./dist/exo-switch-v2.0.3-linux-x64.tar.gz\n",
+            h.to_uppercase(),
+            h,
+            h
+        );
+        assert_eq!(
+            find_expected_sha256(&bom_manifest, "ExoSwitch-Setup-v2.0.3.exe").as_deref(),
+            Some(h)
+        );
+        assert_eq!(
+            find_expected_sha256(&bom_manifest, "exo-switch.exe").as_deref(),
+            Some(h)
+        );
+        assert_eq!(
+            find_expected_sha256(&bom_manifest, "exo-switch-v2.0.3-linux-x64.tar.gz").as_deref(),
+            Some(h)
+        );
+        assert_eq!(find_expected_sha256(&bom_manifest, "missing.exe"), None);
+    }
+
+    #[test]
     fn installer_script_installs_in_place_and_recovers() {
-        let s = swap_script(Path::new(r"C:\Users\a 50% b\ExoSwitch\exo-switch.exe"), Path::new(r"C:\T\s.exe"), true, 42);
+        let s = swap_script(
+            Path::new(r"C:\Users\a 50% b\ExoSwitch\exo-switch.exe"),
+            Path::new(r"C:\T\s.exe"),
+            WindowsUpdateKind::Installer,
+            42,
+            false,
+        );
         assert!(s.contains("set \"TARGET=C:\\Users\\a 50%% b\\ExoSwitch\\exo-switch.exe\"\r\n"));
-        assert!(s.contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR:~0,-1%\"\r\n"));
-        assert!(s.contains("if errorlevel 1 start \"\" \"%TARGET%\"\r\n"));
-        assert!(!s.contains("move /Y") && s.lines().all(|l| !l.starts_with(' ')));
+        assert!(s.contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR%\"\r\n"));
+        assert!(s.contains("findstr /C:\",\\\"42\\\",\" >NUL\r\n"));
+        assert!(s.contains("if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n"));
+
+        let zip_s = swap_script(
+            Path::new(r"C:\Portable\exo-switch.exe"),
+            Path::new(r"C:\T\bundle.zip"),
+            WindowsUpdateKind::ZipBundle,
+            42,
+            false,
+        );
+        assert!(zip_s.contains("tar.exe -xf \"%STAGED%\""));
+        assert!(zip_s.contains("exo-switch-ui.exe"));
+        assert!(zip_s.contains("move /Y \"%NEW_UI%\" \"%DIR%\\exo-switch-ui.exe\""));
     }
 
     #[test]
@@ -860,8 +1635,19 @@ mod tests {
         );
         assert!(s.starts_with("#!/bin/sh\n"));
         assert!(s.contains("TARGET='/home/user'\\''s dir/.local/lib/exo-switch/exo-switch'\n"));
-        assert!(s.contains("tar -xzf \"$STAGED\""));
-        assert!(s.contains("exo-switch-ui"));
+        assert!(s.contains("tar --no-same-owner -xzf \"$STAGED\""));
+        assert!(s.contains("kill -KILL"));
         assert!(s.contains("nohup \"$TARGET\" --headless"));
+        assert!(s.contains("nohup \"$DIR/exo-switch-ui\""));
+
+        // Non-headless restart lets TARGET spawn exo-switch-ui instead of double-launching.
+        let non_headless = swap_script_unix(
+            Path::new("/opt/exo/exo-switch"),
+            Path::new("/opt/exo/.upd.tar.gz"),
+            true,
+            42,
+            false,
+        );
+        assert!(!non_headless.contains("nohup \"$DIR/exo-switch-ui\""));
     }
 }

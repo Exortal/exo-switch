@@ -1803,10 +1803,10 @@
           <div class="sys-row">
             <div class="sys-info">
               <div class="sys-title">Auto-Updates (GitHub Releases)</div>
-              <div class="sys-desc">Checks your GitHub repository for new releases, verifies <code>SHA256SUMS.txt</code>, and updates <code>exo-switch.exe</code> in place.</div>
+              <div class="sys-desc">Checks GitHub Releases, verifies <code>SHA256SUMS.txt</code>, and updates Exo Switch cleanly in place on Windows &amp; Linux.</div>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <input id="setUpdateRepo" type="text" placeholder="owner/exo-switch" style="width:195px;padding:7px 11px;border-radius:12px;background:rgba(255,255,255,0.04);border:1px solid var(--border);color:var(--text-1);font-size:12px;font-family:var(--mono)" />
+              <input id="setUpdateRepo" type="text" placeholder="owner/exo-switch" onkeydown="if(event.key==='Enter'){event.preventDefault();saveUpdateRepo();}" style="width:195px;padding:7px 11px;border-radius:12px;background:rgba(255,255,255,0.04);border:1px solid var(--border);color:var(--text-1);font-size:12px;font-family:var(--mono)" />
               <button class="btn btn-sm" onclick="saveUpdateRepo()">Save</button>
               <button class="btn btn-sm btn-primary" onclick="openUpdateModal(true)">Check Updates</button>
             </div>
@@ -1872,7 +1872,7 @@
       <span class="magnet"><a id="lnkSource" href="https://github.com/Exortal/exo-switch" target="_blank" rel="noopener" title="Source code" aria-label="Source code on GitHub"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5"/></svg></a></span>
       <span class="magnet"><a id="lnkStar" href="https://github.com/Exortal/exo-switch" target="_blank" rel="noopener" title="Star on GitHub" aria-label="Star on GitHub"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.5 2.600 5.300 5.900.900-4.300 4.100 1 5.800-5.200-2.700-5.200 2.700 1-5.800L3.500 9.700l5.900-.900z"/></svg></a></span>
       <span class="magnet"><a href="https://discord.gg/mp72DbHSK" target="_blank" rel="noopener" title="Join the Discord" aria-label="Join the Discord"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.500a7.500 7.500 0 0 1-7.500 7.500c-1.200 0-2.400-.300-3.400-.800L4 20l1.700-4.600A7.500 7.500 0 1 1 20 11.500Z"/><path d="M9.500 11.500h.010M12.500 11.500h.010M15.500 11.500h.010"/></svg></a></span>
-      <span class="magnet"><button class="update-pill" id="btnUpdatePill" type="button" onclick="window._updInfo?.isNewer ? openUpdateModal() : switchView('changelog')" title="Version v1.4.0"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3.500 11.500V5a1.500 1.500 0 0 1 1.500-1.500h6.500l9 9-8 8z"/><circle cx="8" cy="8" r="1.200"/></svg><span class="u-dot"></span><span class="sr" id="lblVersionPill">v1.4.0</span></button></span>
+      <span class="magnet"><button class="update-pill" id="btnUpdatePill" type="button" onclick="window._updInfo?.isNewer ? openUpdateModal() : switchView('changelog')" title="Releases &amp; updates"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3.500 11.500V5a1.500 1.500 0 0 1 1.500-1.500h6.500l9 9-8 8z"/><circle cx="8" cy="8" r="1.200"/></svg><span class="u-dot"></span><span class="sr" id="lblVersionPill">v—</span></button></span>
       <details class="menu look"><summary title="Appearance" aria-label="Appearance"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.800" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9m5 0h2M4 17h2m5 0h9"/><circle cx="15.500" cy="7" r="2.300"/><circle cx="8.500" cy="17" r="2.300"/></svg></summary>
         <div class="look-pop" id="lookPop">
           <h3>Appearance</h3>
@@ -2124,11 +2124,15 @@
     </div>
     <div style="padding:16px 18px">
       <div class="update-meta-grid">
-        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v1.4.0</div></div>
+        <div class="update-meta-card"><div class="um-lbl">Installed</div><div class="um-val" id="updCurVer">v—</div></div>
         <div class="update-meta-card"><div class="um-lbl">Latest Release</div><div class="um-val" id="updLatVer">—</div></div>
         <div class="update-meta-card"><div class="um-lbl">Verification</div><div class="um-val" id="updVerify" style="color:var(--green)">SHA-256</div></div>
       </div>
       <div id="updStatusMsg" style="font-size:13px;color:var(--text-1);margin-bottom:12px;line-height:1.45">Click Check Now to query GitHub Releases.</div>
+      <div class="upd-prog" id="updProg">
+        <div class="upd-prog-top"><span id="updProgPhase">Downloading...</span><span id="updProgDetail"></span></div>
+        <div class="upd-prog-bar"><div class="upd-prog-fill" id="updProgFill"></div></div>
+      </div>
       <div id="updNotesWrap" style="display:none;margin-bottom:14px">
         <div style="font-size:11px;color:var(--text-3);margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em">Release Notes</div>
         <div class="update-notes" id="updNotes"></div>
@@ -3076,7 +3080,16 @@ function applyMascotSetting() {
   document.documentElement.classList.toggle('no-mascot', muted);
   byId('lookMascot').checked = hide;
   byId('ocTop').closest('button').disabled = muted;
-  if (Exa.wasMuted !== muted) { Exa.wasMuted = muted; Exa.mood = ''; Exa.paint(); }
+  if (Exa.wasMuted !== muted) {
+    Exa.wasMuted = muted;
+    Exa.mood = '';
+    Exa.paint();
+    if (typeof Dubias !== 'undefined' && Dubias.built) {
+      Dubias.blobs?.clear();
+      Dubias.history();
+      Dubias.result();
+    }
+  }
 }
 
 function renderSettings() {
@@ -3153,14 +3166,36 @@ function renderSettings() {
 }
 
 // API Calls
+let _bootVersion = '';
+let _autoCheckScheduled = false;
 async function fetchState() {
   const r = await fetch('/_api/state');
   S = await r.json();
+  if (S.version) {
+    if (_bootVersion && _bootVersion !== S.version) {
+      location.reload();
+      return;
+    }
+    _bootVersion = S.version;
+    const curEl = document.getElementById('updCurVer');
+    if (curEl) curEl.textContent = 'v' + S.version;
+    const pillTxt = document.getElementById('lblVersionPill');
+    const pill = document.getElementById('btnUpdatePill');
+    if (pillTxt && !window._updInfo?.isNewer) {
+      pillTxt.textContent = 'v' + S.version;
+      if (pill) pill.title = 'Version v' + S.version;
+    }
+  }
   applyMascotSetting();
   renderAll();
   if (!S.onboarding_seen && !guideShownOnBoot) {
     guideShownOnBoot = true;
     openGuide(0);
+  }
+  if (!_autoCheckScheduled && S.settings?.update_repo) {
+    _autoCheckScheduled = true;
+    setTimeout(() => checkForUpdates(false), 2500);
+    setInterval(() => { if (!document.hidden && !_updApplying) checkForUpdates(false); }, 6 * 60 * 60 * 1000);
   }
 }
 
@@ -3445,7 +3480,12 @@ async function toggleTestAll() {
 }
 
 async function wireClient(kind, viaProxy = true) {
-  await Setup.run(kind, selectedPid || S.default_provider || '', '/_api/wire/' + kind, {
+  const targetPid = selectedPid || S.default_provider || '';
+  const targetProv = S.providers.find(p => p.id === targetPid);
+  if (targetProv?.session_only && (kind !== 'codex' || !viaProxy)) {
+    return toast(`${targetProv.name} is a Codex session account and can only be wired to Codex via Exo Proxy.`);
+  }
+  await Setup.run(kind, targetPid, '/_api/wire/' + kind, {
     provider_id: selectedPid || undefined,
     via_proxy: viaProxy,
     restart_app: S.restart_codex_on_switch,
@@ -4448,6 +4488,8 @@ function connectSSE() {
       } else if (msg.kind === 'proxy_toggle' && msg.data) {
         S.enabled = !!msg.data.enabled;
         renderAll();
+      } else if (msg.kind === 'update_progress' && msg.data) {
+        renderUpdateProgress(msg.data);
       }
     } catch {}
   };
@@ -4462,11 +4504,12 @@ function connectSSE() {
 }
 
 document.addEventListener('keydown', (e) => {
-  if (document.getElementById('toolDialog').open) return;
+  if (byId('guideBg')?.open || document.getElementById('toolDialog')?.open) return;
   const inField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '');
   if (e.key === '/' && !inField) {
-    e.preventDefault(); document.getElementById('txtSearch')?.focus();
-  } else if (byId('guideBg').open || toolDialog.open) { return;
+    if (document.body.dataset.tab === 'providers') {
+      e.preventDefault(); document.getElementById('txtSearch')?.focus();
+    }
   } else if (e.key === 'Escape') {
     closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops();
   } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -4501,16 +4544,59 @@ const later = window.requestIdleCallback ? (f) => requestIdleCallback(f, { timeo
 later(() => { Exa.load(); Context.refresh(); if (!UA.data) fetchUsageAnalytics(true); });
 
 window._updInfo = null;
+let _updApplying = false;
+
+function fmtBytes(n) {
+  if (!n || n <= 0) return '';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+
+function renderUpdateProgress(p) {
+  const wrap = document.getElementById('updProg');
+  const phaseEl = document.getElementById('updProgPhase');
+  const detEl = document.getElementById('updProgDetail');
+  const fillEl = document.getElementById('updProgFill');
+  const msgEl = document.getElementById('updStatusMsg');
+  if (!wrap || !p) return;
+  if (p.phase === 'error') {
+    wrap.classList.remove('show', 'indet');
+    return;
+  }
+  wrap.classList.add('show');
+  if (p.message && msgEl) msgEl.textContent = p.message;
+  const labels = { downloading: 'Downloading release', verifying: 'Verifying SHA-256', staging: 'Staging binaries', restarting: 'Installing & restarting' };
+  if (phaseEl) phaseEl.textContent = labels[p.phase] || 'Updating...';
+  if (p.phase === 'downloading' && p.total > 0) {
+    wrap.classList.remove('indet');
+    const pct = Math.min(100, Math.round((p.bytes / p.total) * 100));
+    if (fillEl) fillEl.style.width = pct + '%';
+    if (detEl) detEl.textContent = `${fmtBytes(p.bytes)} / ${fmtBytes(p.total)} (${pct}%)`;
+  } else if (p.phase === 'verifying' || p.phase === 'staging' || p.phase === 'restarting') {
+    wrap.classList.remove('indet');
+    if (fillEl) fillEl.style.width = '100%';
+    if (detEl) detEl.textContent = p.phase === 'restarting' ? 'Waiting for new version...' : '100%';
+  } else {
+    wrap.classList.add('indet');
+    if (detEl) detEl.textContent = p.bytes > 0 ? fmtBytes(p.bytes) : '';
+  }
+}
 
 function openUpdateModal(autoCheck = false) {
+  const curEl = document.getElementById('updCurVer');
+  if (curEl && S.version) curEl.textContent = 'v' + S.version;
   document.getElementById('updateModal').classList.add('open');
   document.body.classList.add('modal-open');
-  if (autoCheck || !window._updInfo) checkForUpdates(false);
+  if (!_updApplying && (autoCheck || !window._updInfo)) checkForUpdates(false);
 }
 
 function closeUpdateModal() {
+  if (_updApplying) return;
   document.getElementById('updateModal').classList.remove('open');
-  document.body.classList.remove('modal-open');
+  if (!document.querySelector('.overlay.open')) {
+    document.body.classList.remove('modal-open');
+  }
 }
 
 async function saveUpdateRepo() {
@@ -4519,14 +4605,19 @@ async function saveUpdateRepo() {
   const r = await resp.json();
   if (r && r.ok) {
     S.settings.update_repo = val;
+    if (typeof Changelog !== 'undefined') Changelog.data = null;
     toast(val ? ('Update repo saved: ' + val) : 'Update repo cleared');
-    if (val) checkForUpdates(false);
+    if (val) checkForUpdates(false, true);
+  } else {
+    toast(r?.message || 'Invalid update repository (use owner/repo)');
   }
 }
 
-async function checkForUpdates(showToast = false) {
+async function checkForUpdates(showToast = false, useInputRepo = false) {
+  if (_updApplying) return;
   const btn = document.getElementById('btnCheckUpd');
   const msgEl = document.getElementById('updStatusMsg');
+  const curEl = document.getElementById('updCurVer');
   const latEl = document.getElementById('updLatVer');
   const verEl = document.getElementById('updVerify');
   const notesWrap = document.getElementById('updNotesWrap');
@@ -4535,18 +4626,21 @@ async function checkForUpdates(showToast = false) {
   const applyBtn = document.getElementById('btnApplyUpd');
   const pill = document.getElementById('btnUpdatePill');
   const pillTxt = document.getElementById('lblVersionPill');
+  const prog = document.getElementById('updProg');
 
+  if (prog) prog.classList.remove('show', 'indet');
   if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
   if (msgEl) msgEl.textContent = 'Checking GitHub Releases...';
 
   try {
-    const repo = (document.getElementById('setUpdateRepo')?.value || S.settings?.update_repo || '').trim();
+    const repo = (useInputRepo ? (document.getElementById('setUpdateRepo')?.value || '') : (S.settings?.update_repo || '')).trim();
     const qs = repo ? ('?repo=' + encodeURIComponent(repo)) : '';
     const resp = await fetch('/_api/update/check' + qs);
     const d = await resp.json();
     const isNewer = d.state === 'update_available';
     window._updInfo = { ...d, isNewer };
 
+    if (curEl && (d.current_version || S.version)) curEl.textContent = 'v' + (d.current_version || S.version);
     if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : '—';
     if (verEl) {
       verEl.textContent = d.checksum_url ? 'SHA-256 Ready' : 'Manual';
@@ -4559,36 +4653,85 @@ async function checkForUpdates(showToast = false) {
     } else if (notesWrap) {
       notesWrap.style.display = 'none';
     }
-    if (d.release_url && linkEl) {
-      linkEl.href = d.release_url;
+    const safeUrl = (typeof d.release_url === 'string' && /^https:\/\//i.test(d.release_url)) ? d.release_url : '';
+    if (safeUrl && linkEl) {
+      linkEl.href = safeUrl;
       linkEl.style.display = 'inline';
     } else if (linkEl) {
       linkEl.style.display = 'none';
     }
     if (applyBtn) {
-      applyBtn.style.display = (isNewer && d.asset_url && d.checksum_url) ? 'inline-flex' : 'none';
+      const canAuto = isNewer && !!d.asset_url && !!d.checksum_url;
+      applyBtn.style.display = canAuto ? 'inline-flex' : 'none';
+      if (canAuto) {
+        const sz = d.asset_size > 0 ? ` (${fmtBytes(d.asset_size)})` : '';
+        applyBtn.textContent = `Download, Verify & Restart${sz}`;
+        applyBtn.disabled = false;
+      }
     }
     if (pill && pillTxt) {
       pill.classList.toggle('has-update', isNewer);
-      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + (d.current_version || S.version || '1.4.0'));
-      pill.title = isNewer ? `Update to v${d.latest_version}` : `Version ${pillTxt.textContent}`;
+      const verLabel = d.current_version || S.version || '—';
+      pillTxt.textContent = isNewer ? ('Update v' + d.latest_version) : ('v' + verLabel);
+      pill.title = isNewer ? `Update available: v${d.latest_version}` : `Version v${verLabel}`;
     }
     if (showToast && d.message) toast(d.message);
   } catch (e) {
+    window._updInfo = null;
+    if (applyBtn) applyBtn.style.display = 'none';
     if (msgEl) msgEl.textContent = 'Offline or unable to reach update endpoint.';
+    if (showToast) toast('Could not check for updates');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = 'Check Now'; }
+    if (btn && !_updApplying) { btn.disabled = false; btn.textContent = 'Check Now'; }
   }
+}
+
+async function waitForUpdateRestart(oldVer, targetVer) {
+  const msgEl = document.getElementById('updStatusMsg');
+  const applyBtn = document.getElementById('btnApplyUpd');
+  let sawDown = false;
+  const deadline = Date.now() + 60000;
+  await new Promise(r => setTimeout(r, 1500));
+  while (Date.now() < deadline) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1500);
+      const r = await fetch('/_api/health', { cache: 'no-store', signal: ctrl.signal });
+      clearTimeout(t);
+      if (r.ok) {
+        const h = await r.json();
+        const ver = h?.version || '';
+        if (sawDown || (ver && oldVer && ver !== oldVer) || (targetVer && ver === targetVer)) {
+          if (msgEl) msgEl.textContent = `Exo Switch v${ver || targetVer} is live! Reloading...`;
+          location.reload();
+          return;
+        }
+      } else {
+        sawDown = true;
+      }
+    } catch {
+      sawDown = true;
+      if (msgEl) msgEl.textContent = 'Installing update and restarting Exo Switch...';
+    }
+    await new Promise(r => setTimeout(r, 750));
+  }
+  _updApplying = false;
+  if (msgEl) msgEl.textContent = 'Restart is taking longer than expected. Reload this page once Exo Switch is back.';
+  if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = 'Reload Now'; applyBtn.onclick = () => location.reload(); }
 }
 
 async function applyAppUpdate() {
   const info = window._updInfo;
-  if (!info || !info.asset_url) return;
+  if (_updApplying || !info || !info.asset_url) return;
+  _updApplying = true;
   const applyBtn = document.getElementById('btnApplyUpd');
+  const checkBtn = document.getElementById('btnCheckUpd');
   const msgEl = document.getElementById('updStatusMsg');
+  const oldVer = info.current_version || S.version || '';
+  if (checkBtn) checkBtn.disabled = true;
   applyBtn.disabled = true;
-  applyBtn.textContent = 'Downloading & Verifying...';
-  msgEl.textContent = 'Downloading release binary and verifying SHA-256 checksum...';
+  applyBtn.textContent = 'Updating...';
+  renderUpdateProgress({ phase: 'downloading', bytes: 0, total: info.asset_size || 0, message: `Downloading ${info.asset_name || 'release'}...` });
   try {
     const resp = await fetch('/_api/update/apply', {
       headers: { 'Content-Type': 'application/json' },
@@ -4600,28 +4743,45 @@ async function applyAppUpdate() {
         latest_version: info.latest_version || '',
       }),
     });
-    const res = await resp.json();
-    if (res && res.ok) {
+    let res = null;
+    try { res = await resp.json(); } catch {}
+    if (resp.ok && res && res.ok) {
       msgEl.textContent = res.message || 'Update verified! Restarting Exo Switch...';
       toast(res.message || 'Updating & restarting...');
       if (res.restarting) {
-        setTimeout(() => location.reload(), 3800);
+        renderUpdateProgress({ phase: 'restarting', bytes: 1, total: 1, message: res.message });
+        await waitForUpdateRestart(oldVer, info.latest_version || '');
+        return;
       }
-    } else {
-      msgEl.textContent = (res && res.message) ? res.message : 'Update failed.';
-      applyBtn.disabled = false;
-      applyBtn.textContent = 'Download, Verify & Restart';
+      _updApplying = false;
+      if (checkBtn) checkBtn.disabled = false;
+      applyBtn.textContent = 'Staged on Disk';
+      return;
     }
+    const errMsg = res?.message || `Update failed (HTTP ${resp.status}).`;
+    msgEl.textContent = errMsg;
+    toast(errMsg);
+    renderUpdateProgress({ phase: 'error' });
+    _updApplying = false;
+    if (checkBtn) checkBtn.disabled = false;
+    applyBtn.disabled = false;
+    applyBtn.textContent = 'Download, Verify & Restart';
   } catch (e) {
-    msgEl.textContent = 'Update request failed: ' + e;
+    // If the proxy already began shutting down to apply the update, poll for restart instead of failing.
+    if (document.getElementById('updProgPhase')?.textContent?.includes('restarting')) {
+      await waitForUpdateRestart(oldVer, info.latest_version || '');
+      return;
+    }
+    const errMsg = 'Update request failed: ' + (e?.message || e);
+    msgEl.textContent = errMsg;
+    toast(errMsg);
+    renderUpdateProgress({ phase: 'error' });
+    _updApplying = false;
+    if (checkBtn) checkBtn.disabled = false;
     applyBtn.disabled = false;
     applyBtn.textContent = 'Download, Verify & Restart';
   }
 }
-
-setTimeout(() => {
-  if (S?.settings?.update_repo) checkForUpdates(false);
-}, 8000);
 
 
 const PROVIDER_PRESETS = {

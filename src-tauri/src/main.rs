@@ -61,13 +61,24 @@ fn backend_exe() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name(name))
 }
 
-/// The backend's updater stages `exo-switch.exe.new` just before it restarts.
+/// The backend's updater writes `exo-switch.updating` (or legacy `.new`) before restarting.
 fn update_in_progress() -> bool {
-    backend_exe()
-        .and_then(|p| std::fs::metadata(format!("{}.new", p.display())).ok())
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(120))
+    let Some(exe) = backend_exe() else {
+        return false;
+    };
+    let markers = [
+        exe.parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("exo-switch.updating"),
+        PathBuf::from(format!("{}.new", exe.display())),
+    ];
+    markers.iter().any(|p| {
+        std::fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(120))
+    })
 }
 
 fn spawn_backend() -> Result<(), String> {
@@ -204,9 +215,11 @@ fn focus(app: &AppHandle) {
     }
 }
 
-fn create_window(app: &AppHandle, healthy: bool) -> tauri::Result<WebviewWindow> {
+fn create_window(app: &AppHandle, healthy: bool, failed: bool) -> tauri::Result<WebviewWindow> {
     let url = if healthy {
         WebviewUrl::External(dashboard_url())
+    } else if failed {
+        WebviewUrl::App("index.html#stopped".into())
     } else {
         WebviewUrl::App("index.html".into())
     };
@@ -288,6 +301,11 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
         granted.insert(backend_addr());
     }
     let mut misses = 0u32;
+    let mut last_version = if live {
+        endpoint::health_version(backend_addr())
+    } else {
+        None
+    };
     let mut waiting_until = Instant::now() + START_GRACE;
     let mut view = "starting";
     let show = |v: &str| {
@@ -300,11 +318,15 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
     loop {
         let starting = !live && view != "stopped" && Instant::now() < waiting_until;
         std::thread::sleep(if starting { POLL_STARTING } else { POLL });
-        if backend_healthy() {
+        let addr = backend_addr();
+        if let Some(ver) = endpoint::health_version(addr) {
             misses = 0;
             start_error = false;
-            let addr = backend_addr();
+            let version_changed = last_version
+                .as_deref()
+                .is_some_and(|prev| !prev.is_empty() && !ver.is_empty() && prev != ver);
             if !live
+                || version_changed
                 || window
                     .url()
                     .is_ok_and(|url| url.origin() != dashboard_url().origin())
@@ -316,6 +338,11 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
                     granted.insert(addr);
                 }
                 live = window.navigate(dashboard_url()).is_ok();
+                if live {
+                    last_version = Some(ver);
+                }
+            } else if last_version.is_none() && !ver.is_empty() {
+                last_version = Some(ver);
             }
             continue;
         }
@@ -347,11 +374,13 @@ fn overlay_position(app: &AppHandle) -> (f64, f64) {
         return (0.0, 0.0);
     };
     let (scale, area) = (screen.scale_factor(), screen.work_area());
+    let origin_x = f64::from(area.position.x) / scale;
+    let origin_y = f64::from(area.position.y) / scale;
     let right = f64::from(area.position.x) + f64::from(area.size.width);
     let bottom = f64::from(area.position.y) + f64::from(area.size.height);
     (
-        (right / scale - OVERLAY_SIZE.0).max(0.0),
-        (bottom / scale - OVERLAY_SIZE.1).max(0.0),
+        (right / scale - OVERLAY_SIZE.0).max(origin_x),
+        (bottom / scale - OVERLAY_SIZE.1).max(origin_y),
     )
 }
 
@@ -429,7 +458,7 @@ fn main() {
             if healthy {
                 allow_dashboard(app.handle())?;
             }
-            let window = create_window(app.handle(), healthy)?;
+            let window = create_window(app.handle(), healthy, failed)?;
             std::thread::spawn(move || watch(window, healthy, failed));
             Ok(())
         })

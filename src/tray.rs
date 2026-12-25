@@ -41,6 +41,15 @@ pub fn notify(title: &str, body: &str) {
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn notify(_title: &str, _body: &str) {}
 
+/// Removes the native tray icon cleanly before exiting (prevents ghost icons on update/restart).
+#[cfg(windows)]
+pub fn shutdown_tray() {
+    win_tray::remove_icon();
+}
+
+#[cfg(not(windows))]
+pub fn shutdown_tray() {}
+
 #[cfg(windows)]
 mod win_tray {
     use std::ffi::c_void;
@@ -284,6 +293,17 @@ mod win_tray {
         };
         write_tip(&mut nid.sz_tip, tip);
         nid
+    }
+
+    pub fn remove_icon() {
+        let hwnd = TRAY_HWND.swap(0, Ordering::SeqCst);
+        if hwnd != 0 {
+            let nid = make_nid(hwnd as HWND, ptr::null_mut(), "");
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                PostMessageW(hwnd as HWND, WM_DESTROY, 0, 0);
+            }
+        }
     }
 
     pub fn notify(title: &str, body: &str) {
@@ -685,7 +705,7 @@ mod linux_tray {
                 MenuItem::Standard(StandardItem {
                     label: "Quit Exo Switch".into(),
                     activate: Box::new(|this: &mut Self| {
-                        this.shutdown_notify.notify_one();
+                        this.shutdown_notify.notify_waiters();
                     }),
                     ..Default::default()
                 }),
@@ -693,11 +713,30 @@ mod linux_tray {
         }
     }
 
+    fn has_nonempty_env(name: &str) -> bool {
+        std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    }
+
+    fn spawn_and_reap(mut cmd: Command) -> bool {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn spawn(state: Arc<AppState>, shutdown_notify: Arc<Notify>) {
         // Skip spawning D-Bus tray when there is no graphical/D-Bus session.
-        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
-            && std::env::var_os("DISPLAY").is_none()
-            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        if !has_nonempty_env("DBUS_SESSION_BUS_ADDRESS")
+            && !has_nonempty_env("DISPLAY")
+            && !has_nonempty_env("WAYLAND_DISPLAY")
         {
             return;
         }
@@ -751,21 +790,28 @@ mod linux_tray {
         "exo-switch".into()
     }
 
+    pub fn remove_icon() {
+        let hwnd = TRAY_HWND.swap(0, Ordering::SeqCst);
+        if hwnd != 0 {
+            let nid = make_nid(hwnd as HWND, ptr::null_mut(), "");
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                PostMessageW(hwnd as HWND, WM_DESTROY, 0, 0);
+            }
+        }
+    }
+
     pub fn notify(title: &str, body: &str) {
-        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
-            && std::env::var_os("DISPLAY").is_none()
-            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        if !has_nonempty_env("DBUS_SESSION_BUS_ADDRESS")
+            && !has_nonempty_env("DISPLAY")
+            && !has_nonempty_env("WAYLAND_DISPLAY")
         {
             return;
         }
         let icon = installed_icon_arg();
-        let sent = Command::new("notify-send")
-            .args(["--app-name=Exo Switch", "--icon", &icon, "--", title, body])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok();
+        let mut ns = Command::new("notify-send");
+        ns.args(["--app-name=Exo Switch", "--icon", &icon, "--", title, body]);
+        let sent = spawn_and_reap(ns);
         if !sent {
             let gvariant_str = |s: &str| {
                 format!(
@@ -776,29 +822,26 @@ mod linux_tray {
                         .replace('\r', "")
                 )
             };
-            let _ = Command::new("gdbus")
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.Notifications",
-                    "--object-path",
-                    "/org/freedesktop/Notifications",
-                    "--method",
-                    "org.freedesktop.Notifications.Notify",
-                    "'Exo Switch'",
-                    "0",
-                    &gvariant_str(&icon),
-                    &gvariant_str(title),
-                    &gvariant_str(body),
-                    "[]",
-                    "{}",
-                    "5000",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            let mut gb = Command::new("gdbus");
+            gb.args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                "'Exo Switch'",
+                "0",
+                &gvariant_str(&icon),
+                &gvariant_str(title),
+                &gvariant_str(body),
+                "[]",
+                "{}",
+                "5000",
+            ]);
+            let _ = spawn_and_reap(gb);
         }
     }
 }

@@ -1,5 +1,26 @@
 # Changelog
 
+## v2.0.3 | 2026-12-26 | Bulletproof Auto-Update, Security & Full-Stack Polish
+
+Delivers a completely rebuilt SHA-256 verified auto-update pipeline for Windows (Installer & Portable) and Linux x64, along with comprehensive proxy, wire-adapter, CC Switch, Dubias, Linux, and UI hardening.
+
+### New
+- **Bulletproof Cross-Platform Auto-Updater**: Dedicated HTTPS-only updater client that follows GitHub release asset redirects (`github.com` to `objects.githubusercontent.com`) with strict repo & host binding, live SSE download progress bar, 200 MiB size cap, automatic GitHub API rate-limit fallback (`/releases/latest` redirect + `SHA256SUMS.txt`), and smart Windows Installer vs Portable `.zip` selection
+- **Seamless Update Recovery**: Dedicated `exo-switch.updating` marker, Tauri live version-change detection (auto-reloads on upgrade), browser `/_api/health` restart polling (no more `ERR_CONNECTION_REFUSED`), clean native tray icon removal on restart, and `UsePreviousAppDir=no` + process-exit polling in Inno Setup
+- **Claude 4.6 / 5.x Adaptive Thinking Bridge**: Maps reasoning effort (`none`/`minimal`/`low` to `low`) and omits `temperature` when adaptive thinking is active on Anthropic Messages requests
+- **Aggregated Compaction Routing**: Routes `POST /v1/responses/compact` through `exo/<provider>/<model>` aggregation targets seamlessly
+
+### Improved
+- **CC Switch 4.0.62 Round-Trip Compatibility**: Resilient JSON import (handles `null` fields, integer booleans, object-shaped endpoints, and stringified `settingsConfig`) plus lossless protocol preservation (`auto`, `responses`, `chat_completions`, `anthropic`, `gemini`) on export/import
+- **Deterministic Privacy Guard**: Process-salted SHA-256 redaction markers preserve upstream prompt caching across turns, with `github_pat_` fast-path detection and `responses/compact` + `responses/input_tokens` coverage
+- **Linux Native Reliability**: Thread-safe mutex + tombstone Unix environment management, clean tray/SSE shutdown (`notify_waiters`), proper child process reaping, GUI-only desktop app restart detection, and atomic Linux `.tar.gz` bundle updates with `exo-switch-ui` exit polling
+
+### Fixed
+- Fixed GitHub Releases HTTP 302 redirect failure during in-app updates and UTF-8 BOM handling in `SHA256SUMS.txt`
+- Fixed invisible update badge CSS specificity in the footer corner and added automatic silent startup & periodic update checks
+- Fixed Dubias `(pid, model)` endpoint caching, stopped OpenAI models on `Auto` from falling back to `/v1/messages`, serialized fingerprint loading, and resolved `exo/<pid>/<model>` in auto-verify
+- Fixed loopback `Host`/`Origin` spoofing edge cases, Anthropic/Gemini `response.failed` stream errors, parallel tool-call buffering, Gemini `functionCall`-before-text index collision, single-auth `x-api-key` header parity, `pin_key` empty-key handling, `429` wait cap, `wire_codex` TOML escaping + atomic writes, Hermes YAML list indentation, and UI `Ribbon`/`Shredder`/shortcut/`no-mascot` edge cases
+
 ## v2.0.2 | 2026-12-25 | Stealth Anti-Detect Proxy & Runaway Reasoning Guard
 
 Hardens upstream proxy traffic so strict relays see clean, native client requests out of the box, and stops runaway upstream reasoning loops before they freeze Codex.

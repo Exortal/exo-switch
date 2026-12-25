@@ -393,7 +393,11 @@ pub fn native_path(path: &str, e: &crate::config::ProviderEntry) -> bool {
     let gem = e.protocol == "gemini" || (auto && gemini::is_gemini_endpoint(&e.base_url));
     let anth = e.protocol == "anthropic"
         || (auto && (host == "api.anthropic.com" || host.contains("routixai")));
-    match path.trim_matches('/') {
+    let normalized = path
+        .trim_matches('/')
+        .strip_prefix("v1/")
+        .unwrap_or(path.trim_matches('/'));
+    match normalized {
         "messages" | "messages/count_tokens" => anth,
         // Chat Completions is a client-facing compatibility route unless the
         // provider is explicitly configured as a native Chat endpoint. This

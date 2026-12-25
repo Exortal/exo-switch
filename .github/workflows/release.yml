@@ -51,7 +51,14 @@ jobs:
           }
           $ver = $tag.TrimStart('v', 'V')
           if ($ver -ne $cargoVer) {
-            Write-Warning "Tag version ($ver) differs from Cargo.toml ($cargoVer)."
+            throw "Tag version ($ver) differs from Cargo.toml ($cargoVer)."
+          }
+          $tauriToml = Get-Content -Raw -LiteralPath "src-tauri\Cargo.toml"
+          if ($tauriToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $tauriVer = $Matches[1]
+            if ($tauriVer -ne $cargoVer) {
+              throw "src-tauri/Cargo.toml version ($tauriVer) differs from Cargo.toml ($cargoVer)."
+            }
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -82,6 +89,9 @@ jobs:
           workspaces: |
             .
             src-tauri
+
+      - name: Run Rust test suite
+        run: cargo test --locked
 
       - name: Build LTO-optimized Windows release binary
         run: cargo build --release --locked

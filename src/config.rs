@@ -453,13 +453,17 @@ pub fn normalize_base_url(url: &str) -> String {
 }
 
 pub fn extract_host(url: &str) -> String {
-    let stripped = url
-        .trim()
+    let trimmed = url.trim();
+    let stripped = trimmed
         .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("http://"))
-        .unwrap_or(url.trim());
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
     let host_port = stripped.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
     host.to_lowercase()
 }
 
@@ -663,9 +667,13 @@ fn render_systemd_env_conf(map: &BTreeMap<String, String>) -> String {
     let mut out = String::from("# Managed by Exo Switch\n");
     for (k, v) in map {
         if is_valid_env_name(k) {
+            // In systemd environment.d(5), double-quoted strings expand $VAR and backticks.
             let escaped = v
+                .replace('\r', "")
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`")
                 .replace('\n', "\\n");
             out.push_str(&format!("{}=\"{}\"\n", k, escaped));
         }
@@ -675,12 +683,14 @@ fn render_systemd_env_conf(map: &BTreeMap<String, String>) -> String {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn format_xdg_desktop_entry(exe: &std::path::Path) -> String {
+    // FreeDesktop Desktop Entry Spec requires two escaping passes for quoted Exec= args:
+    // string-level unescaping happens first, then Exec argument unescaping.
     let raw = exe.to_string_lossy();
     let escaped = raw
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('$', "\\$")
-        .replace('`', "\\`")
+        .replace('\\', "\\\\\\\\")
+        .replace('"', "\\\\\"")
+        .replace('$', "\\\\$")
+        .replace('`', "\\\\`")
         .replace('%', "%%");
     format!(
         "[Desktop Entry]\n\
@@ -694,6 +704,18 @@ fn format_xdg_desktop_entry(exe: &std::path::Path) -> String {
          Categories=Development;Utility;\n\
          X-GNOME-Autostart-enabled=true\n"
     )
+}
+
+#[cfg(unix)]
+fn unix_env_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+#[cfg(unix)]
+fn unix_deleted_vars() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static DEL: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    DEL.get_or_init(Default::default)
 }
 
 #[cfg(unix)]
@@ -734,12 +756,16 @@ fn unix_ensure_shell_source_hook() {
         if existing.contains(START) {
             continue;
         }
-        let mut next = existing;
-        if !next.is_empty() && !next.ends_with('\n') {
-            next.push('\n');
+        // Append in-place so dotfile symlinks (e.g. chezmoi/stow/dotfiles repos) are preserved.
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let prefix = if !existing.is_empty() && !existing.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let _ = f.write_all(prefix.as_bytes());
+            let _ = f.write_all(BLOCK.as_bytes());
         }
-        next.push_str(BLOCK);
-        let _ = atomic_write_file(&path, next.as_bytes());
     }
 }
 
@@ -765,6 +791,18 @@ fn unix_write_env_map(map: &BTreeMap<String, String>, touch_profiles: bool) {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_spawn_reaped(mut cmd: std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn linux_autostart_path() -> PathBuf {
     unix_xdg_config_home()
         .join("autostart")
@@ -775,6 +813,25 @@ pub fn get_user_env_var(name: &str) -> String {
     let key = name.trim();
     if key.is_empty() {
         return String::new();
+    }
+    // On Unix, read our synchronized managed env file first (and respect tombstones)
+    // so we never invoke unsafe multi-threaded `std::env::set_var` / `remove_var`.
+    #[cfg(unix)]
+    {
+        let _g = unix_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = unix_read_env_map().get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if unix_deleted_vars()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+        {
+            return String::new();
+        }
     }
     if let Ok(v) = std::env::var(key) {
         let trimmed = v.trim();
@@ -795,15 +852,6 @@ pub fn get_user_env_var(name: &str) -> String {
             }
         }
     }
-    #[cfg(unix)]
-    {
-        if let Some(val) = unix_read_env_map().get(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
     String::new()
 }
 
@@ -813,9 +861,9 @@ pub fn set_user_env_var(name: &str, value: &str) {
         return;
     }
     let clean = value.trim();
-    std::env::set_var(key, clean);
     #[cfg(windows)]
     {
+        std::env::set_var(key, clean);
         use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
         use winreg::RegKey;
         if let Ok(hkcu) =
@@ -826,17 +874,19 @@ pub fn set_user_env_var(name: &str, value: &str) {
     }
     #[cfg(unix)]
     {
+        let _g = unix_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        unix_deleted_vars()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         let mut map = unix_read_env_map();
         map.insert(key.to_string(), clean.to_string());
         unix_write_env_map(&map, true);
         #[cfg(target_os = "linux")]
         if !cfg!(test) {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "set-environment", &format!("{key}={clean}")])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let mut cmd = std::process::Command::new("systemctl");
+            cmd.args(["--user", "set-environment", &format!("{key}={clean}")]);
+            linux_spawn_reaped(cmd);
         }
     }
 }
@@ -846,9 +896,9 @@ pub fn delete_user_env_var(name: &str) {
     if !is_valid_env_name(key) {
         return;
     }
-    std::env::remove_var(key);
     #[cfg(windows)]
     {
+        std::env::remove_var(key);
         use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
         use winreg::RegKey;
         if let Ok(hkcu) =
@@ -859,18 +909,20 @@ pub fn delete_user_env_var(name: &str) {
     }
     #[cfg(unix)]
     {
+        let _g = unix_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        unix_deleted_vars()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
         let mut map = unix_read_env_map();
         if map.remove(key).is_some() {
             unix_write_env_map(&map, false);
         }
         #[cfg(target_os = "linux")]
         if !cfg!(test) {
-            let _ = std::process::Command::new("systemctl")
-                .args(["--user", "unset-environment", key])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let mut cmd = std::process::Command::new("systemctl");
+            cmd.args(["--user", "unset-environment", key]);
+            linux_spawn_reaped(cmd);
         }
     }
 }
@@ -1044,10 +1096,11 @@ mod first_launch_tests {
 
         let conf = render_systemd_env_conf(&map);
         assert!(conf.contains("OPENAI_BASE_URL=\"http://127.0.0.1:8791/v1\"\n"));
-        assert!(conf.contains("CUSTOM_NOTE=\"user's $HOME \\\"test\\\"\"\n"));
+        assert!(conf.contains("CUSTOM_NOTE=\"user's \\$HOME \\\"test\\\"\"\n"));
 
         let desktop = format_xdg_desktop_entry(std::path::Path::new("/home/a $b/exo-switch"));
-        assert!(desktop.contains("Exec=\"/home/a \\$b/exo-switch\" --background\n"));
+        assert!(desktop.contains("Exec=\"/home/a \\\\$b/exo-switch\" --background\n"));
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true\n"));
+        assert_eq!(extract_host("http://[::1]:8791/v1"), "::1");
     }
 }

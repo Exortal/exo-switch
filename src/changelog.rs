@@ -122,7 +122,9 @@ fn plain(s: &str) -> String {
 }
 
 fn from_github(v: &Value) -> Option<Release> {
-    if v.get("draft").and_then(Value::as_bool) == Some(true) {
+    if v.get("draft").and_then(Value::as_bool) == Some(true)
+        || v.get("prerelease").and_then(Value::as_bool) == Some(true)
+    {
         return None;
     }
     let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -133,13 +135,19 @@ fn from_github(v: &Value) -> Option<Release> {
     }
     let (summary, sections) = parse_notes(&text("body"));
     let name = text("name");
+    let raw_url = text("html_url");
+    let url = if raw_url.starts_with("https://") {
+        raw_url
+    } else {
+        String::new()
+    };
     Some(Release {
         title: if name.is_empty() { format!("Version {version}") } else { plain(&name) },
         version,
         date: text("published_at").chars().take(10).collect(),
         summary,
         sections,
-        url: text("html_url"),
+        url,
     })
 }
 
@@ -247,13 +255,15 @@ mod tests {
     #[test]
     fn newer_github_release_is_listed_first() {
         let gh = json!([
-            { "tag_name": "v9.0.0", "name": "Nine", "published_at": "2027-01-01T00:00:00Z", "html_url": "u9", "body": "- a" },
-            { "tag_name": format!("v{APP_VERSION}"), "name": "Other title", "html_url": "u", "body": "" },
-            { "tag_name": "v10.0.0", "draft": true }
+            { "tag_name": "v9.0.0", "name": "Nine", "published_at": "2027-01-01T00:00:00Z", "html_url": "javascript:alert(1)", "body": "- a" },
+            { "tag_name": format!("v{APP_VERSION}"), "name": "Other title", "html_url": "https://github.com/Exortal/exo-switch/releases/tag/v2.0.3", "body": "" },
+            { "tag_name": "v10.0.0", "draft": true },
+            { "tag_name": "v11.0.0-rc.1", "prerelease": true }
         ]);
         let list = merge(bundled(), gh.as_array().unwrap().iter().filter_map(from_github).collect());
         assert_eq!((list[0].version.as_str(), list[0].date.as_str()), ("9.0.0", "2027-01-01"));
-        assert_eq!(list[1].url, "u");
+        assert_eq!(list[0].url, "");
+        assert_eq!(list[1].url, "https://github.com/Exortal/exo-switch/releases/tag/v2.0.3");
         assert_ne!(list[1].title, "Other title");
         assert_eq!(list.len(), bundled().len() + 1);
     }

@@ -48,8 +48,8 @@ pub fn client_addr(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
-pub fn healthy(addr: SocketAddr) -> bool {
-    fn check(addr: SocketAddr) -> io::Result<bool> {
+pub fn health_version(addr: SocketAddr) -> Option<String> {
+    fn check(addr: SocketAddr) -> io::Result<Option<String>> {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(220))?;
         s.set_read_timeout(Some(Duration::from_millis(450)))?;
         s.set_write_timeout(Some(Duration::from_millis(220)))?;
@@ -59,12 +59,28 @@ pub fn healthy(addr: SocketAddr) -> bool {
         )?;
         let mut response = String::new();
         s.take(4096).read_to_string(&mut response)?;
-        Ok(response.starts_with("HTTP/1.1 200")
-            && response
-                .split_once("\r\n\r\n")
-                .is_some_and(|(_, body)| body.contains("\"app\":\"exo-switch\"")))
+        if !response.starts_with("HTTP/1.1 200") {
+            return Ok(None);
+        }
+        let Some((_, body)) = response.split_once("\r\n\r\n") else {
+            return Ok(None);
+        };
+        if !body.contains("\"app\":\"exo-switch\"") {
+            return Ok(None);
+        }
+        let ver = body
+            .split("\"version\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("")
+            .to_string();
+        Ok(Some(ver))
     }
-    check(client_addr(addr)).unwrap_or(false)
+    check(client_addr(addr)).unwrap_or(None)
+}
+
+pub fn healthy(addr: SocketAddr) -> bool {
+    health_version(addr).is_some()
 }
 
 #[cfg(test)]

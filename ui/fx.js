@@ -733,6 +733,7 @@ const Ribbon = (() => {
     }
   }
   function choose(i, force) {
+    if (!data.length || !shape) return;
     i = Math.max(0, Math.min(data.length - 1, i));
     if (i === at && !force) return;
     const dir = i >= at ? 1 : -1;
@@ -756,7 +757,7 @@ const Ribbon = (() => {
     update(points, format, onDrill, id) {
       const keep = key === id && data.length === points.length && at !== lastFilled(data);
       data = points; fmt = format; drill = onDrill; key = id;
-      if (!data.length) return;
+      if (!data.length) { at = 0; shape = null; return; }
       shape = trace(data.map((p) => p.value));
       byId('ribbonLine').setAttribute('d', shape.d);
       byId('ribbonLit').setAttribute('d', shape.d);
@@ -771,15 +772,18 @@ const Ribbon = (() => {
     attach() {
       const plot = byId('ribbonPlot');
       const from = (e) => {
+        if (!data.length) return;
         const r = plot.getBoundingClientRect();
+        if (!r.width) return;
         choose(Math.round(((e.clientX - r.left) / r.width) * (data.length - 1)));
       };
       plot.addEventListener('pointermove', from);
-      plot.addEventListener('click', (e) => { from(e); if (drill && data[at].value) drill(data[at].key); });
+      plot.addEventListener('click', (e) => { if (!data.length) return; from(e); if (drill && data[at]?.value) drill(data[at].key); });
       plot.addEventListener('keydown', (e) => {
+        if (!data.length) return;
         const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: data.length - 1 }[e.key];
         if (to !== undefined) { e.preventDefault(); choose(to); }
-        else if (e.key === 'Enter' && drill && data[at].value) drill(data[at].key);
+        else if (e.key === 'Enter' && drill && data[at]?.value) drill(data[at].key);
       });
     },
   };
@@ -800,18 +804,26 @@ const Changelog = {
     try {
       const d = await (await fetch('/_api/changelog' + (refresh ? '?refresh=1' : ''))).json();
       Changelog.data = d;
-      if (!d.releases.some((r) => r.version === Changelog.pick)) {
-        Changelog.pick = (d.releases.find((r) => r.installed) || d.releases[0])?.version || '';
+      const newerRel = d.releases.find((r) => r.newer);
+      if (refresh && newerRel) {
+        Changelog.pick = newerRel.version;
+      } else if (!d.releases.some((r) => r.version === Changelog.pick)) {
+        Changelog.pick = (newerRel || d.releases.find((r) => r.installed) || d.releases[0])?.version || '';
       }
       Changelog.render();
       const why = { offline: 'Could not reach GitHub', rate_limited: 'GitHub is limiting requests, try again later', error: 'GitHub returned an error', not_configured: 'Set an update repository in Wiring & Engine' }[d.status];
       setText(byId('clStatus'), why ? `${why}. Showing notes included with this version.` : '');
       if (refresh) checkForUpdates(true);
+      else if (newerRel && !window._updInfo?.isNewer) checkForUpdates(false);
     } catch {
       setText(byId('clStatus'), 'Could not load release notes.');
     } finally { btn.disabled = false; }
   },
-  day: (iso, year) => (iso ? new Date(`${iso}T12:00:00`).toLocaleDateString('en-US', { month: year ? 'long' : 'short', day: 'numeric', year: year ? 'numeric' : undefined }) : ''),
+  day: (iso, year) => {
+    if (!iso) return '';
+    const ms = Date.parse(`${iso}T12:00:00`);
+    return Number.isNaN(ms) ? '' : new Date(ms).toLocaleDateString('en-US', { month: year ? 'long' : 'short', day: 'numeric', year: year ? 'numeric' : undefined });
+  },
   render() {
     const all = Changelog.data?.releases || [];
     const i = Math.max(0, all.findIndex((r) => r.version === Changelog.pick));
@@ -820,10 +832,11 @@ const Changelog = {
     [...byId('clList').children].forEach((b, k) => { b.setAttribute('aria-selected', k === i); b.tabIndex = k === i ? 0 : -1; });
     const r = all[i];
     if (!r) return;
+    const safeUrl = (typeof r.url === 'string' && /^https:\/\//i.test(r.url)) ? r.url : '';
     const cols = r.sections.map((s) => `<section><h4>${esc(s.title)}</h4><ul>${s.items.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></section>`).join('');
     const changed = setHtml(byId('clCard'), `
       <header><span class="cl-tag">v${esc(r.version)}</span><time>${Changelog.day(r.date, true)}</time>
-        <span class="cl-side">${r.installed ? '<span class="cl-now">Installed</span>' : ''}${r.newer ? '<button class="btn btn-primary btn-sm" onclick="openUpdateModal(true)">Update</button>' : ''}${r.url ? `<a class="btn btn-sm" href="${esc(r.url)}" target="_blank" rel="noopener">View on GitHub</a>` : ''}</span></header>
+        <span class="cl-side">${r.installed ? '<span class="cl-now">Installed</span>' : ''}${r.newer ? '<button class="btn btn-primary btn-sm" onclick="openUpdateModal(true)">Update</button>' : ''}${safeUrl ? `<a class="btn btn-sm" href="${esc(safeUrl)}" target="_blank" rel="noopener">View on GitHub</a>` : ''}</span></header>
       <h2>${esc(r.title)}</h2>${r.summary ? `<p class="cl-sum">${esc(r.summary)}</p>` : ''}
       ${Changelog.timeline(all, r)}<div class="cl-cols">${cols}</div>`);
     if (changed && !calm.matches) byId('clCard').animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: 'ease-out' });
@@ -831,7 +844,7 @@ const Changelog = {
   /* How long each release was the current one. */
   timeline(all, sel) {
     const DAY = 864e5;
-    const rows = all.filter((r) => r.date).slice(0, 5).map((r) => ({ r, from: Date.parse(r.date) }));
+    const rows = all.filter((r) => r.date).slice(0, 5).map((r) => ({ r, from: Date.parse(r.date) })).filter((x) => !Number.isNaN(x.from));
     if (rows.length < 2) return '';
     const now = Math.floor(Date.now() / DAY) * DAY;
     rows.forEach((x, i) => { x.to = i ? Math.max(rows[i - 1].from, x.from + DAY) : Math.max(now, x.from) + DAY; });
@@ -1263,7 +1276,7 @@ const Exa = {
   paint() {
     Exa.badge();
     if (!byId('exaMenu').open) return;
-    const plan = Exa.plan(), keyed = S.providers.filter((p) => p.key_count);
+    const plan = Exa.plan(), keyed = S.providers.filter((p) => p.key_count && !p.session_only);
     byId('ocOn').classList.toggle('on', plan.enabled);
     byId('ocLuna').classList.toggle('on', S.settings.notify_luna !== false);
     byId('ocTop').classList.toggle('on', S.settings.exa_overlay !== false);

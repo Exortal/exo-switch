@@ -15,6 +15,41 @@ use uuid::Uuid;
 const PREFIX: &str = "[[exo-";
 const MAX_LINE: usize = 16 * 1024 * 1024;
 
+/// Per-process CSPRNG salt so identical secrets receive the exact same marker
+/// across turns within a session (preserving upstream prompt caching) while
+/// remaining cryptographically unguessable and never leaking raw hashes.
+fn session_salt() -> &'static [u8; 16] {
+    static SALT: OnceLock<[u8; 16]> = OnceLock::new();
+    SALT.get_or_init(|| *Uuid::new_v4().as_bytes())
+}
+
+fn stable_marker(secret: &str) -> String {
+    let mut input = Vec::with_capacity(16 + secret.len());
+    input.extend_from_slice(session_salt());
+    input.extend_from_slice(secret.as_bytes());
+    let digest = crate::updater::sha256_hex(&input);
+    format!("{PREFIX}{}]]", &digest[..32])
+}
+
+/// Cheap pre-filter before running 9 regex engines on every JSON string.
+#[inline]
+fn may_contain_sensitive(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 6 {
+        return false;
+    }
+    b.contains(&b'@')
+        || text.contains("sk-")
+        || text.contains("gh")
+        || text.contains("github_pat_")
+        || text.contains("AIza")
+        || text.contains("AKIA")
+        || text.contains("xox")
+        || text.contains("eyJ")
+        || text.contains("PRIVATE KEY")
+        || b.windows(6).any(|w| w.eq_ignore_ascii_case(b"bearer"))
+}
+
 #[derive(Default)]
 pub struct Guard {
     enabled: bool,
@@ -78,6 +113,9 @@ impl Guard {
                 self.signed_conflict |= signed && self.hits != before;
             }
             Value::String(text) => {
+                if !may_contain_sensitive(text) {
+                    return;
+                }
                 static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
                 let patterns=PATTERNS.get_or_init(||vec![
                     Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----").unwrap(),
@@ -97,7 +135,7 @@ impl Guard {
                         if let Some(marker) = self.markers.get(secret) {
                             return marker.clone();
                         }
-                        let marker = format!("{PREFIX}{}]]", Uuid::new_v4().simple());
+                        let marker = stable_marker(secret);
                         self.originals.insert(marker.clone(), secret.to_owned());
                         self.markers.insert(secret.to_owned(), marker.clone());
                         marker
@@ -553,7 +591,11 @@ impl Events {
                 return;
             }
         }
-        if self.line.starts_with(b"data: [DONE]") {
+        if self
+            .line
+            .strip_prefix(b"data:")
+            .is_some_and(|rest| rest.trim_ascii().starts_with(b"[DONE]"))
+        {
             let mut before = Vec::new();
             self.flush(&mut before, "");
             Self::write_flushed(before, out);
@@ -719,5 +761,27 @@ mod tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains(secret));
         assert!(!text.contains("[[exo-"));
+    }
+
+    #[test]
+    fn same_secret_produces_stable_marker_across_requests() {
+        let mut turn1 = enabled();
+        let mut turn2 = enabled();
+        let req = Bytes::from_static(br#"{"input":"author@example.test"}"#);
+        let out1 = turn1.protect(req.clone()).unwrap();
+        let out2 = turn2.protect(req).unwrap();
+        assert_eq!(out1, out2);
+        assert_eq!(
+            turn1.markers.get("author@example.test"),
+            turn2.markers.get("author@example.test")
+        );
+        // Fine-grained GitHub PATs (`github_pat_`) must not be skipped by pre-filter.
+        let pat = "github_pat_1234567890abcdefghij1234";
+        let mut pat_guard = enabled();
+        let pat_out = pat_guard
+            .protect(Bytes::from(format!(r#"{{"input":"token {pat}"}}"#)))
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&pat_out).contains(pat));
+        assert_eq!(pat_guard.hits, 1);
     }
 }

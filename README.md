@@ -6,14 +6,15 @@
 
 # Exo Switch
 
-**A native Windows desktop proxy, provider switcher, and live traffic console for AI coding tools.**
+**A native Windows & Linux desktop proxy, provider switcher, and live traffic console for AI coding tools.**
 
-Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, and **DeepSeek Harness**—with real-time token routing, verified failover, model-integrity protection, and a zero-bloat Tauri interface.
+Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**, **Gemini CLI**, **DeepSeek Harness**, and 13 additional harnesses—with real-time token routing, verified failover, model-integrity protection, and a zero-bloat Tauri interface.
 
 <br />
 
-[![Version](https://img.shields.io/badge/version-2.0.1-7B5BFB?style=for-the-badge)](https://github.com/Exortal/exo-switch/releases/latest)
-[![Platform](https://img.shields.io/badge/Windows-x64-15181E?style=for-the-badge&logo=windows11&logoColor=ECEEF2)](#download--install)
+[![Version](https://img.shields.io/badge/version-2.0.3-7B5BFB?style=for-the-badge)](https://github.com/Exortal/exo-switch/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-x64-15181E?style=for-the-badge&logo=windows11&logoColor=ECEEF2)](#download--install)
+[![Linux](https://img.shields.io/badge/Linux-x64-15181E?style=for-the-badge&logo=linux&logoColor=ECEEF2)](#linux-x64)
 [![Rust](https://img.shields.io/badge/Rust-Native%20LTO-15181E?style=for-the-badge&logo=rust&logoColor=ECEEF2)](Cargo.toml)
 [![License](https://img.shields.io/badge/License-MIT-15181E?style=for-the-badge)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/mp72DbHSK)
@@ -110,21 +111,33 @@ Version 2.0 is a ground-up evolution of the desktop experience and proxy engine:
 
 ## Download & Install
 
-### Recommended: Windows Installer (x64)
+### Windows x64 (Installer or Portable)
 
-1. Download **`ExoSwitch-Setup-v2.0.1.exe`** and **`SHA256SUMS.txt`** from the [GitHub Releases](https://github.com/Exortal/exo-switch/releases/latest) page.
+1. Download **`ExoSwitch-Setup-v2.0.3.exe`** and **`SHA256SUMS.txt`** from the [GitHub Releases](https://github.com/Exortal/exo-switch/releases/latest) page.
 2. *(Optional)* Verify the checksum in PowerShell:
    ```powershell
-   Get-FileHash .\ExoSwitch-Setup-v2.0.1.exe -Algorithm SHA256
+   Get-FileHash .\ExoSwitch-Setup-v2.0.3.exe -Algorithm SHA256
    Get-Content .\SHA256SUMS.txt
    ```
-3. Run **`ExoSwitch-Setup-v2.0.1.exe`**. It installs per-user under `%LOCALAPPDATA%\ExoSwitch` (no administrator rights required), creates Start Menu and Desktop shortcuts, and opens Exo Switch immediately.
+3. Run **`ExoSwitch-Setup-v2.0.3.exe`**. It installs per-user under `%LOCALAPPDATA%\ExoSwitch` (no administrator rights required), creates Start Menu and Desktop shortcuts, and opens Exo Switch immediately.
 
-### Portable Archive (No Installer)
+Prefer a portable folder? Download **`exo-switch-v2.0.3-windows-x64.zip`**, extract it, and run **`exo-switch.exe`** while keeping **`exo-switch-ui.exe`** in the same folder.
 
-Prefer a portable folder? Download **`exo-switch-v2.0.1-windows-x64.zip`**, extract it, and run **`exo-switch.exe`** while keeping **`exo-switch-ui.exe`** and **`WebView2Loader.dll`** in the same folder.
+> **Prerequisite:** Windows 10/11 x64 with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
 
-> **Prerequisite:** Windows 10/11 x64 with Microsoft Edge WebView2 Runtime (already pre-installed on Windows 11).
+### Linux x64
+
+1. Download **`exo-switch-v2.0.3-linux-x64.tar.gz`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/Exortal/exo-switch/releases/latest).
+2. Extract and install per-user (`~/.local/lib/exo-switch`, `~/.local/bin/exo-switch`, desktop launcher, icon, StatusNotifierItem tray):
+   ```bash
+   sha256sum -c --ignore-missing SHA256SUMS.txt
+   tar -xzf exo-switch-v2.0.3-linux-x64.tar.gz
+   cd exo-switch-v2.0.3-linux-x64
+   ./install-linux.sh          # add --autostart to enable XDG login autostart
+   ```
+3. **Headless / server / browser-only**: download **`exo-switch-linux-x64`** directly (`chmod +x exo-switch-linux-x64 && ./exo-switch-linux-x64 --headless`) — zero GTK/WebKitGTK dependencies required.
+
+> **Desktop window prerequisite on Linux:** `libwebkit2gtk-4.1` and `gtk3` (e.g. `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0`). Without them, `exo-switch` still runs natively in the system tray and opens the dashboard in your browser.
 
 <br />
 
@@ -155,7 +168,7 @@ Exo Switch is designed to be auditable, local-first, and transparent:
 
 | Path / Variable | Purpose |
 | :--- | :--- |
-| `%LOCALAPPDATA%\ExoSwitch\` | Default install directory (`exo-switch.exe`, `exo-switch-ui.exe`, `WebView2Loader.dll`) |
+| `%LOCALAPPDATA%\ExoSwitch\` | Default install directory (`exo-switch.exe`, `exo-switch-ui.exe`) |
 | `~/ExoProxy/proxy_config.json` | Providers, API keys, routing rules, and engine settings |
 | `~/ExoProxy/turbo_trace.log` | Live proxy request & retry diagnostic trace |
 | `~/ExoProxy/usage_stats.json` | Local token & cost analytics cache |
@@ -169,11 +182,18 @@ Exo Switch is designed to be auditable, local-first, and transparent:
 
 ## Build from Source
 
-**Prerequisites:** Windows 10/11 x64, [Rust (MSVC)](https://rustup.rs), and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only if building the installer).
+**Windows:** Windows 10/11 x64, [Rust (MSVC)](https://rustup.rs), and [Inno Setup 6](https://jrsoftware.org/isinfo.php) (only for the installer):
 
 ```powershell
 # Quick build + install to %LOCALAPPDATA%\ExoSwitch
 .\build.bat
+```
+
+**Linux:** Ubuntu/Debian (`sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev pkg-config`) + [Rust](https://rustup.rs):
+
+```bash
+# Quick build + install to ~/.local/lib/exo-switch
+./build-linux.sh
 ```
 
 Or compile manually with the exact release flags (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true`):
@@ -183,8 +203,8 @@ cargo build --release --locked
 cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
 
 # Outputs:
-#   target\release\exo-switch.exe              (proxy, API, dashboard, tray)
-#   src-tauri\target\release\exo-switch-ui.exe (native Tauri window)
+#   target/release/exo-switch[.exe]              (proxy, API, dashboard, tray)
+#   src-tauri/target/release/exo-switch-ui[.exe] (native Tauri window)
 ```
 
 To validate without real providers, credentials, or chat history:
@@ -199,7 +219,7 @@ node scripts/smoke-dashboard.mjs      # Node 22+ and Chromium; CHROME_BIN can se
 
 ## Troubleshooting
 
-- **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` and `WebView2Loader.dll` sit in the same folder as `exo-switch.exe` (the installer handles this automatically). If missing, Exo falls back to an Edge/Chrome app window.
+- **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` sits in the same folder as `exo-switch.exe` (the installer handles this automatically). If missing, Exo falls back to an Edge/Chrome app window.
 - **Port `8791` already in use** — Exo Switch automatically chooses another local port. Re-run wiring for tools that cached the previous route; the active address is shown in the dashboard and tray tooltip.
 - **Codex still pointing to an old provider** — Open **Wiring & Engine** and re-apply wiring, or click **Restore Backup** to revert `~/.codex/config.toml`.
 - **Need help or want to share a provider preset?** Join the [Exo Switch Discord](https://discord.gg/mp72DbHSK).

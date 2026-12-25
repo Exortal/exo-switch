@@ -134,9 +134,14 @@ const Shredder = {
       fly.style.transition = 'transform .22s var(--out)';
       fly.style.transform = '';
       setTimeout(() => { fly.remove(); row.style.visibility = ''; }, calm.matches ? 0 : 220);
-      // The click that ends a drag must not open the result.
-      addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault(); }, { capture: true, once: true });
-      setTimeout(() => dispatchEvent(new Event('exo-drag-end')), 0);
+      // The click that ends a drag must not open the result, and must not linger
+      // to swallow a later click if the browser emits no click after pointerup.
+      const swallow = (e) => { e.stopPropagation(); e.preventDefault(); };
+      addEventListener('click', swallow, true);
+      setTimeout(() => {
+        removeEventListener('click', swallow, true);
+        dispatchEvent(new Event('exo-drag-end'));
+      }, 0);
     };
     addEventListener('pointerup', drop);
     addEventListener('pointercancel', drop);
@@ -268,8 +273,8 @@ const Dubias = {
     if (!Dubias.built) Dubias.build();
     try { Dubias.data = await (await fetch('/_api/dubias')).json(); } catch { return; }
     const d = Dubias.data;
-    if (!Dubias.provider()?.key_count) {
-      Dubias.pid = (d.in_use?.pid || S.providers.find((p) => p.key_count)?.id) || '';
+    if (!Dubias.provider()?.key_count || Dubias.provider()?.session_only) {
+      Dubias.pid = (d.in_use?.pid || S.providers.find((p) => p.key_count && !p.session_only)?.id) || '';
       Dubias.picked = new Set(d.in_use && d.in_use.pid === Dubias.pid ? [d.in_use.model] : []);
     }
     if (!Dubias.show && d.history.length) Dubias.show = d.history[0];
@@ -399,7 +404,7 @@ const Dubias = {
     byId('dbFresh').disabled = e.state === 'loading' || !!Dubias.data.run;
     byId('dbModes').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === Dubias.mode));
     byId('dbCard').querySelectorAll('[data-mode]').forEach((x) => { x.hidden = x.dataset.mode !== Dubias.mode; });
-    const keyed = S.providers.filter((p) => p.key_count);
+    const keyed = S.providers.filter((p) => p.key_count && !p.session_only);
     setHtml(byId('dbProv'), keyed.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('') || '<option value="">Add a provider with a key first</option>');
     byId('dbProv').value = Dubias.pid;
     setHtml(byId('dbNames'), (e.models || []).map((m) => `<option value="${esc(m.id)}">`).join(''));
@@ -708,7 +713,7 @@ const Dubias = {
   /* ----- prompt test ----- */
   /* The maker's own API, not a relay. The engine checks the same addresses for the report. */
   official: (p) => { try { return ['api.openai.com', 'api.anthropic.com', 'generativelanguage.googleapis.com', 'api.x.ai', 'api.deepseek.com', 'api.moonshot.ai', 'api.moonshot.cn', 'open.bigmodel.cn', 'api.z.ai', 'dashscope.aliyuncs.com', 'dashscope-intl.aliyuncs.com', 'api.mistral.ai', 'api.minimax.io', 'api.minimaxi.com'].includes(new URL(p.base_url).hostname); } catch { return false; } },
-  against: () => (Dubias.rival && S.providers.some((p) => p.id === Dubias.rival.pid && p.key_count) ? Dubias.rival : null),
+  against: () => (Dubias.rival && S.providers.some((p) => p.id === Dubias.rival.pid && p.key_count && !p.session_only) ? Dubias.rival : null),
   menu(kind, q = '') {
     const box = byId('dbMenu');
     if (!box) return;
@@ -717,7 +722,7 @@ const Dubias = {
     if (!kind) return;
     q = q.toLowerCase();
     const cur = kind === 'rival' ? Dubias.against() || {} : { pid: Dubias.pid, model: Dubias.askModel };
-    const list = S.providers.filter((p) => p.key_count && p.probe?.models?.length);
+    const list = S.providers.filter((p) => p.key_count && !p.session_only && p.probe?.models?.length);
     // The makers' own addresses come first when comparing.
     if (kind === 'rival') list.sort((a, b) => Dubias.official(b) - Dubias.official(a));
     box.innerHTML = kind === 'ideas'

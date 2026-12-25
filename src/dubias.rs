@@ -266,6 +266,8 @@ fn read_models() -> Option<(String, Vec<Value>)> {
 
 /// Loads the detector, downloading it first when needed. `fresh` asks for the newest data now.
 async fn load(state: &Arc<AppState>, fresh: bool) -> Result<Arc<Detector>, String> {
+    static LOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _guard = LOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
     {
         let mut h = hub();
         h.engine.state = "loading";
@@ -366,19 +368,44 @@ struct Reply {
     done: bool,
 }
 
-/// The API styles to try, the one that worked last time first.
-fn styles(pid: &str, entry: &ProviderEntry) -> Vec<Api> {
+/// Cache key for the last working API style: scoped per (provider, model) so
+/// testing Claude on a multi-model relay never poisons GPT requests (and vice versa).
+fn known_key(pid: &str, model: &str) -> String {
+    format!("{pid}\0{}", model.trim().to_ascii_lowercase())
+}
+
+/// The API styles to try, the one that worked last time for this (provider, model) first.
+fn styles(pid: &str, entry: &ProviderEntry, model: &str) -> Vec<Api> {
     let p = entry.protocol.to_ascii_lowercase();
     let base = entry.base_url.to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    let is_claude = m.contains("claude")
+        || m.contains("sonnet")
+        || m.contains("opus")
+        || m.contains("haiku");
+    let is_openai = m.contains("gpt")
+        || m.contains("codex")
+        || m.contains("astra")
+        || m.contains("sol")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4");
     let mut all = match p.as_str() {
         "responses" => vec![Api::Responses],
         "chat_completions" => vec![Api::Chat],
         "anthropic" => vec![Api::Messages],
-        _ if base.contains("anthropic.com") || base.contains("routixai") => vec![Api::Messages, Api::Chat, Api::Responses],
-        _ if base.contains("deepseek.com") => vec![Api::Chat, Api::Messages, Api::Responses],
+        _ if base.contains("anthropic.com") || base.contains("routixai") => {
+            vec![Api::Messages, Api::Chat, Api::Responses]
+        }
+        _ if base.contains("deepseek.com") => vec![Api::Chat, Api::Responses],
+        _ if is_claude => vec![Api::Messages, Api::Chat, Api::Responses],
+        // Never fall back to /v1/messages for OpenAI models on Auto: relays often
+        // reject /v1/messages with HTTP 403, hiding the real /v1/responses error.
+        _ if is_openai => vec![Api::Responses, Api::Chat],
         _ => vec![Api::Responses, Api::Chat, Api::Messages],
     };
-    if let Some(a) = known().lock().ok().and_then(|k| k.get(pid).copied()) {
+    let kkey = known_key(pid, model);
+    if let Some(a) = known().lock().ok().and_then(|k| k.get(&kkey).copied()) {
         if let Some(i) = all.iter().position(|x| *x == a) {
             all.swap(0, i);
         }
@@ -414,7 +441,7 @@ async fn ask(
         return Err("This provider has no API key.".into());
     }
     let mut why = String::new();
-    for api in styles(pid, entry) {
+    for api in styles(pid, entry, model) {
         let mut got = ask_as(state, api, entry, &key, model, prompt, max, &extra, stop.clone(), &mut on_text).await;
         // Some relays refuse the extra fields: ask once more without them.
         if extra.details && matches!(&got, Err(Fail::Style(e)) if e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) {
@@ -423,12 +450,18 @@ async fn ask(
         match got {
             Ok(r) => {
                 if let Ok(mut k) = known().lock() {
-                    k.insert(pid.to_string(), api);
+                    k.insert(known_key(pid, model), api);
                 }
                 return Ok(r);
             }
             Err(Fail::Stopped) => return Err("Stopped.".into()),
-            Err(Fail::Final(e)) => return Err(clean(&e, &key)),
+            Err(Fail::Final(e)) => {
+                // Never let a fallback style's 403 hide an earlier primary style error.
+                if !why.is_empty() && e.starts_with("HTTP 403") {
+                    continue;
+                }
+                return Err(clean(&e, &key));
+            }
             Err(Fail::Style(e)) => {
                 if why.is_empty() {
                     why = e;
@@ -503,8 +536,20 @@ async fn ask_as(
         let text = tokio::time::timeout(Duration::from_secs(20), res.text()).await.ok().and_then(Result::ok).unwrap_or_default();
         let said = serde_json::from_str::<Value>(&text).ok().and_then(|v| error_text(&v)).unwrap_or_default();
         let e = format!("HTTP {code}{}{said}", if said.is_empty() { "" } else { ": " });
-        // A key, limit or balance problem is the same in every style.
-        return Err(if matches!(code, 401 | 402 | 403 | 429) { Fail::Final(e) } else { Fail::Style(e) });
+        let said_low = said.to_ascii_lowercase();
+        let style_forbidden = code == 403
+            && (said_low.contains("/messages")
+                || said_low.contains("/responses")
+                || said_low.contains("/chat/completions")
+                || said_low.contains("dispatch")
+                || said_low.contains("endpoint")
+                || said_low.contains("protocol"));
+        // A key, limit or balance problem is the same in every style; endpoint-specific 403s are not.
+        return Err(if matches!(code, 401 | 402 | 429) || (code == 403 && !style_forbidden) {
+            Fail::Final(e)
+        } else {
+            Fail::Style(e)
+        });
     }
     let mut out = Reply::default();
     let mut stream = res.bytes_stream();
@@ -926,13 +971,31 @@ fn done(state: &AppState, r: &Record) {
 /// The provider and model the tools are using now.
 fn in_use(state: &AppState) -> Option<Target> {
     let cfg = state.config_snapshot();
+    let codex = crate::wiring::read_codex_root_value("model", "");
+    if let Some((agg_pid, agg_model)) = crate::aggregation::resolve(&cfg, codex.trim()) {
+        if agg_pid != crate::auth_import::CODEX
+            && cfg
+                .providers
+                .get(agg_pid)
+                .is_some_and(|e| e.keys.iter().any(|k| !k.trim().is_empty()))
+        {
+            return Some(Target {
+                pid: agg_pid.to_string(),
+                model: agg_model.to_string(),
+            });
+        }
+    }
     let (pid, entry, _) = resolve_active_provider(&cfg, None)?;
-    if !entry.keys.iter().any(|k| !k.trim().is_empty()) {
+    if pid == crate::auth_import::CODEX || !entry.keys.iter().any(|k| !k.trim().is_empty()) {
         return None;
     }
     let listed = state.probe_states.lock().ok()?.get(&pid).map(|p| p.models.clone()).unwrap_or_default();
-    let codex = crate::wiring::read_codex_root_value("model", "");
-    let model = [codex, entry.default_model.clone()]
+    let codex_clean = if codex.trim().starts_with("exo/") {
+        String::new()
+    } else {
+        codex
+    };
+    let model = [codex_clean, entry.default_model.clone()]
         .into_iter()
         .map(|m| m.trim().to_string())
         .find(|m| !m.is_empty() && (listed.is_empty() || listed.contains(m)))
@@ -1342,5 +1405,28 @@ mod tests {
         event(Api::Messages, r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"yes"}}"#, &mut r).unwrap();
         assert_eq!((r.thinking.as_str(), r.usage), ("hm yes", Usage { input: 9, output: 40, thinking: 30 }));
         assert!(event(Api::Chat, r#"{"error":{"message":"no"}}"#, &mut Reply::default()).is_err());
+    }
+
+    #[test]
+    fn styles_avoid_messages_for_openai_and_cache_per_model() {
+        let entry: ProviderEntry = serde_json::from_value(json!({
+            "name": "Omni",
+            "base_url": "https://sub.omniai.cc/v1",
+            "protocol": "auto"
+        }))
+        .unwrap();
+        let gpt_styles = styles("omni_test", &entry, "gpt-6.3-astra");
+        assert_eq!(gpt_styles, vec![Api::Responses, Api::Chat]);
+        assert!(!gpt_styles.contains(&Api::Messages));
+
+        let claude_styles = styles("omni_test", &entry, "claude-opus-4-6");
+        assert_eq!(claude_styles[0], Api::Messages);
+
+        if let Ok(mut k) = known().lock() {
+            k.insert(known_key("omni_test", "claude-opus-4-6"), Api::Messages);
+            k.insert(known_key("omni_test", "gpt-6.3-astra"), Api::Chat);
+        }
+        assert_eq!(styles("omni_test", &entry, "gpt-6.3-astra")[0], Api::Chat);
+        assert_eq!(styles("omni_test", &entry, "claude-opus-4-6")[0], Api::Messages);
     }
 }

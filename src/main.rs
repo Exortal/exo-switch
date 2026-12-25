@@ -72,8 +72,6 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
 
 const DASHBOARD_HTML: &str = include_str!("../ui/index.html");
 const DASHBOARD_FX_CSS: &str = include_str!("../ui/fx.css");
@@ -299,15 +297,20 @@ async fn api_update_apply(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyUpdateReq>,
 ) -> Json<Value> {
-    match download_and_stage_update(&state.client, &req).await {
+    let repo = resolved_update_repo(&state.config_snapshot().update_repo);
+    match download_and_stage_update(&state, &repo, &req).await {
         Ok(res) => {
             let restarting = res.restarting;
             let payload = serde_json::to_value(&res)
                 .unwrap_or_else(|_| json!({ "ok": true, "status": "applying" }));
             if restarting {
                 state.flush_usage_stats();
-                tokio::spawn(async {
+                let shutdown = state.shutdown.clone();
+                tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(650)).await;
+                    tray::shutdown_tray();
+                    shutdown.notify_waiters();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                     std::process::exit(0);
                 });
             }
@@ -344,12 +347,26 @@ async fn serve_icon_png() -> impl IntoResponse {
 async fn api_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(text) => Some(Ok(Event::default().data(text))),
-        Err(_) => None,
+    let mut rx = state.events_tx.subscribe();
+    let shutdown = state.shutdown.clone();
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                msg = rx.recv() => match msg {
+                    Ok(text) => {
+                        if tx.send(Ok(Event::default().data(text))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
     });
-    Sse::new(stream).keep_alive(
+    Sse::new(tokio_stream::wrappers::ReceiverStream::new(out_rx)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(20))
             .text("ping"),
@@ -522,6 +539,15 @@ async fn api_settings(
     if req.blocked_models.as_ref().is_some_and(|ids| ids.len() > 128 || ids.iter().any(|id| id.trim().is_empty() || id.len() > 200 || id.chars().any(char::is_control))) {
         return Json(json!({"ok":false,"message":"Enter at most 128 exact model IDs, up to 200 characters each."}));
     }
+    if let Some(ref repo) = req.update_repo {
+        let trimmed = repo.trim();
+        if !trimmed.is_empty() && !is_valid_repo_slug(trimmed) {
+            return Json(json!({
+                "ok": false,
+                "message": "Invalid update repository. Use owner/repo format (e.g. Exortal/exo-switch)."
+            }));
+        }
+    }
     let hide_mascot = req.hide_mascot;
     state.update_config(|cfg| {
         if let Some(v) = req.cooldown_seconds {
@@ -596,10 +622,7 @@ async fn api_settings(
             cfg.model_upgrade_rules = upgrader::sanitize_rules(rules, cfg);
         }
         if let Some(repo) = req.update_repo {
-            let trimmed = repo.trim().to_string();
-            if trimmed.is_empty() || is_valid_repo_slug(&trimmed) {
-                cfg.update_repo = trimmed;
-            }
+            cfg.update_repo = repo.trim().to_string();
         }
         let _ = save_config(cfg);
     });
@@ -925,7 +948,9 @@ async fn api_save_provider(
         env_pair
     });
 
-    set_user_env_var(&env_sync.0, &env_sync.1);
+    if !env_sync.0.trim().is_empty() && !env_sync.1.trim().is_empty() {
+        set_user_env_var(&env_sync.0, &env_sync.1);
+    }
 
     {
         let mut map = state.probe_states.lock().unwrap();
@@ -1903,6 +1928,15 @@ mod port_tests {
 }
 
 pub(crate) fn launch_app_window() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return;
+        }
+    }
+
     // Tauri window (src-tauri/), installed next to this exe. The browser window
     // below is only the fallback for when it is missing.
     if let Some(ui) = overlay::window_exe() {
@@ -1915,7 +1949,16 @@ pub(crate) fn launch_app_window() {
                 .stderr(std::process::Stdio::null())
                 .process_group(0);
         }
-        if cmd.spawn().is_ok() {
+        if let Ok(child) = cmd.spawn() {
+            #[cfg(unix)]
+            {
+                let mut child = child;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            #[cfg(not(unix))]
+            let _ = child;
             return;
         }
     }
@@ -1971,9 +2014,6 @@ pub(crate) fn launch_app_window() {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::process::CommandExt;
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return;
-        }
         let app_arg = format!("--app={}", url);
         let ui_profile = crate::config::data_dir().join("ui-window");
         let _ = std::fs::create_dir_all(&ui_profile);
@@ -1999,17 +2039,25 @@ pub(crate) fn launch_app_window() {
                 .stderr(std::process::Stdio::null())
                 .process_group(0)
                 .spawn();
-            if launched.is_ok() {
+            if let Ok(mut child) = launched {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return;
             }
         }
-        let _ = std::process::Command::new("xdg-open")
+        if let Ok(mut child) = std::process::Command::new("xdg-open")
             .arg(&url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .process_group(0)
-            .spawn();
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -2019,21 +2067,27 @@ async fn shutdown_signal(notify: Arc<tokio::sync::Notify>) {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = tokio::signal::ctrl_c() => {
+                notify.notify_waiters();
+            }
             _ = async {
                 if let Some(ref mut s) = sigterm {
                     let _ = s.recv().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => {}
+            } => {
+                notify.notify_waiters();
+            }
             _ = notify.notified() => {}
         }
     }
     #[cfg(not(unix))]
     {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = tokio::signal::ctrl_c() => {
+                notify.notify_waiters();
+            }
             _ = notify.notified() => {}
         }
     }
@@ -2071,6 +2125,7 @@ async fn main() {
     let active = reserved.local_addr().expect("bound proxy address");
     config::set_active_addr(active);
     config::atomic_write_file(&record, active.port().to_string().as_bytes()).expect("publish proxy port");
+    updater::clear_updating_marker();
     if active != preferred { config::trace_line(&format!("LISTEN          | preferred={preferred} | active={active}")); }
     reserved.set_nonblocking(true).expect("configure proxy listener");
     let listener = tokio::net::TcpListener::from_std(reserved).expect("use reserved proxy listener");
@@ -2201,7 +2256,7 @@ async fn main() {
         .layer(axum::middleware::from_fn(guard::only_local))
         .with_state(state.clone());
 
-    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let shutdown_notify = state.shutdown.clone();
     tray::spawn_tray(state.clone(), shutdown_notify.clone());
 
     if !headless {

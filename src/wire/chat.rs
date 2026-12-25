@@ -28,7 +28,17 @@ pub fn to_responses(body: &[u8]) -> Option<Bytes> {
     for msg in v["messages"].as_array()? {
         let role = msg["role"].as_str()?;
         if role == "tool" {
-            input.push(json!({"type":"function_call_output","call_id":msg["tool_call_id"].as_str()?,"output":msg["content"].as_str()?}));
+            let output = match &msg["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Value::Null => String::new(),
+                _ => return None,
+            };
+            input.push(json!({"type":"function_call_output","call_id":msg["tool_call_id"].as_str()?,"output":output}));
             continue;
         }
         if !matches!(role, "user" | "system" | "developer" | "assistant") {
@@ -78,14 +88,15 @@ pub fn to_responses(body: &[u8]) -> Option<Bytes> {
     }
     if let Some(n) = v
         .get("max_completion_tokens")
-        .or_else(|| v.get("max_tokens"))
+        .filter(|val| !val.is_null())
+        .or_else(|| v.get("max_tokens").filter(|val| !val.is_null()))
     {
         out["max_output_tokens"] = n.clone();
     }
-    if let Some(effort) = v.get("reasoning_effort") {
+    if let Some(effort) = v.get("reasoning_effort").filter(|val| !val.is_null()) {
         out["reasoning"] = json!({"effort":effort});
     }
-    if let Some(format) = v.get("response_format") {
+    if let Some(format) = v.get("response_format").filter(|val| !val.is_null()) {
         let mut format = format.clone();
         if format["type"] == "json_schema" {
             format = format.get("json_schema")?.clone();
@@ -93,7 +104,7 @@ pub fn to_responses(body: &[u8]) -> Option<Bytes> {
         }
         out["text"] = json!({"format":format});
     }
-    if let Some(tools) = v.get("tools") {
+    if let Some(tools) = v.get("tools").filter(|val| !val.is_null()) {
         let mut list = Vec::new();
         for tool in tools.as_array()? {
             if tool["type"] != "function" {
@@ -105,7 +116,7 @@ pub fn to_responses(body: &[u8]) -> Option<Bytes> {
         }
         out["tools"] = json!(list);
     }
-    if let Some(choice) = v.get("tool_choice") {
+    if let Some(choice) = v.get("tool_choice").filter(|val| !val.is_null()) {
         out["tool_choice"] = if choice.is_string() {
             choice.clone()
         } else {
@@ -133,7 +144,10 @@ fn reason(r: &Value, calls: bool) -> &'static str {
 }
 fn usage(r: &Value) -> Value {
     let u = &r["usage"];
-    json!({"prompt_tokens":u["input_tokens"],"completion_tokens":u["output_tokens"],"total_tokens":u["total_tokens"]})
+    let input = u["input_tokens"].as_u64().unwrap_or(0);
+    let output = u["output_tokens"].as_u64().unwrap_or(0);
+    let total = u["total_tokens"].as_u64().unwrap_or(input + output);
+    json!({"prompt_tokens":input,"completion_tokens":output,"total_tokens":total})
 }
 
 pub fn from_response(r: &Value) -> Value {

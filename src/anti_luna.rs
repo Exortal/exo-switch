@@ -83,6 +83,11 @@ pub struct SseScanResult {
     pub carry: String,
 }
 
+fn raw_model_regex() -> &'static Regex {
+    static RAW_MODEL_RE: OnceLock<Regex> = OnceLock::new();
+    RAW_MODEL_RE.get_or_init(|| Regex::new(r#""model"\s*:\s*"([^"]{1,160})""#).unwrap())
+}
+
 pub fn scan_sse_lines(buf: &str, extra: &[String]) -> SseScanResult {
     if !buf.contains('\n') {
         return SseScanResult {
@@ -120,10 +125,7 @@ pub fn scan_sse_lines(buf: &str, extra: &[String]) -> SseScanResult {
         let Ok(obj) = serde_json::from_str::<Value>(payload) else {
             // Fast fallback if an upstream sends a malformed/truncated JSON SSE frame containing a Luna model
             if payload.contains("\"model\"") {
-                static RAW_MODEL_RE: OnceLock<Regex> = OnceLock::new();
-                let re = RAW_MODEL_RE
-                    .get_or_init(|| Regex::new(r#""model"\s*:\s*"([^"]{1,160})""#).unwrap());
-                if let Some(caps) = re.captures(payload) {
+                if let Some(caps) = raw_model_regex().captures(payload) {
                     if let Some(m) = caps.get(1) {
                         let m_str = m.as_str().trim();
                         if blocked(m_str, extra) {

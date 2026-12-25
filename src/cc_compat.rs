@@ -2,7 +2,6 @@ use crate::config::{home_dir, normalize_base_url, save_config, ProviderEntry, Pr
 use crate::features::DailyTokenBucket;
 use crate::proxy::AppState;
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -768,26 +767,68 @@ pub fn import_from_cc_switch_db(
     Ok(summary)
 }
 
-#[derive(Debug, Deserialize)]
 struct CcJsonProvider {
-    #[serde(default)]
     id: String,
-    #[serde(default, alias = "appType")]
     app_type: String,
-    #[serde(default)]
     name: String,
-    #[serde(rename = "settingsConfig", alias = "settings_config", default)]
     settings_config: Value,
-    #[serde(default)]
-    notes: Option<String>,
-    #[serde(rename = "iconColor", alias = "icon_color", default)]
-    icon_color: Option<String>,
-    #[serde(rename = "inFailoverQueue", alias = "in_failover_queue", default)]
+    notes: String,
+    icon_color: String,
     in_failover_queue: bool,
-    #[serde(default)]
     endpoints: Vec<String>,
-    #[serde(default)]
     mirror_urls: Vec<String>,
+}
+
+fn parse_cc_json_provider(item: &Value) -> Option<CcJsonProvider> {
+    let obj = item.as_object()?;
+    let get_str = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string()
+    };
+    let get_bool = |keys: &[&str]| -> bool {
+        keys.iter()
+            .find_map(|k| {
+                let v = obj.get(*k)?;
+                v.as_bool()
+                    .or_else(|| v.as_i64().map(|n| n != 0))
+                    .or_else(|| v.as_u64().map(|n| n != 0))
+            })
+            .unwrap_or(false)
+    };
+    let get_urls = |key: &str| -> Vec<String> {
+        let Some(arr) = obj.get(key).and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| v.get("url").and_then(Value::as_str))
+                    .map(|s| s.to_string())
+            })
+            .collect()
+    };
+    let raw_settings = obj
+        .get("settingsConfig")
+        .or_else(|| obj.get("settings_config"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let settings_config = match raw_settings {
+        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        other => other,
+    };
+    Some(CcJsonProvider {
+        id: get_str(&["id"]),
+        app_type: get_str(&["app_type", "appType"]),
+        name: get_str(&["name"]),
+        settings_config,
+        notes: get_str(&["notes"]),
+        icon_color: get_str(&["iconColor", "icon_color"]),
+        in_failover_queue: get_bool(&["inFailoverQueue", "in_failover_queue"]),
+        endpoints: get_urls("endpoints"),
+        mirror_urls: get_urls("mirror_urls"),
+    })
 }
 
 // CC Switch v2 serializes each app's ProviderManager at the top level;
@@ -852,7 +893,7 @@ fn protocol_from_meta(extracted: &mut ExtractedCcProvider, meta: &Value) {
         match mode {
             "openai_chat" => extracted.protocol = "chat_completions".into(),
             "openai_responses" => extracted.protocol = "responses".into(),
-            "gemini" | "anthropic" => extracted.protocol = mode.into(),
+            "gemini" | "anthropic" | "auto" => extracted.protocol = mode.into(),
             _ => {}
         }
     }
@@ -925,7 +966,7 @@ pub fn import_from_cc_switch_json(
         let mut staged = current.clone();
         let cfg = &mut staged;
         for item in arr {
-            let Ok(p) = serde_json::from_value::<CcJsonProvider>(item.clone()) else {
+            let Some(p) = parse_cc_json_provider(&item) else {
                 summary.skipped_providers += 1;
                 continue;
             };
@@ -952,8 +993,8 @@ pub fn import_from_cc_switch_json(
                 &raw_id,
                 &p.app_type,
                 &p.name,
-                p.notes.as_deref().unwrap_or(""),
-                p.icon_color.as_deref().unwrap_or(""),
+                &p.notes,
+                &p.icon_color,
                 p.in_failover_queue,
                 extracted,
                 mirrors,
@@ -988,33 +1029,56 @@ pub fn export_cc_switch_json(cfg: &ProxyConfig, include_keys: bool) -> Value {
         } else {
             String::new()
         };
-        let is_claude = entry.default_model.to_ascii_lowercase().contains("claude");
-        let app_type = if is_claude { "claude" } else { "codex" };
-        let settings_config = if is_claude {
-            json!({
+        let proto = entry.protocol.trim().to_ascii_lowercase();
+        let is_claude_model = entry.default_model.to_ascii_lowercase().contains("claude");
+        let is_gemini_model = entry.default_model.to_ascii_lowercase().contains("gemini");
+        let (app_type, api_format) = match proto.as_str() {
+            "anthropic" => ("claude", "anthropic"),
+            "gemini" => ("gemini", "gemini"),
+            "chat_completions" => ("codex", "openai_chat"),
+            "responses" => ("codex", "openai_responses"),
+            _ if is_claude_model => ("claude", "auto"),
+            _ if is_gemini_model => ("gemini", "auto"),
+            _ => ("codex", "auto"),
+        };
+        let settings_config = match app_type {
+            "claude" => json!({
                 "env": {
                     "ANTHROPIC_BASE_URL": entry.base_url,
                     "ANTHROPIC_AUTH_TOKEN": api_key,
                     "ANTHROPIC_MODEL": entry.default_model,
                 }
-            })
-        } else {
-            let mut toml_lines = vec![format!(
-                "base_url = \"{}\"",
-                entry.base_url.replace('"', "\\\"")
-            )];
-            if !entry.default_model.trim().is_empty() {
-                toml_lines.push(format!(
-                    "model = \"{}\"",
-                    entry.default_model.replace('"', "\\\"")
-                ));
+            }),
+            "gemini" => json!({
+                "env": {
+                    "GOOGLE_GEMINI_BASE_URL": entry.base_url,
+                    "GEMINI_API_KEY": api_key,
+                    "GEMINI_MODEL": entry.default_model,
+                }
+            }),
+            _ => {
+                let mut toml_lines = vec![format!(
+                    "base_url = \"{}\"",
+                    entry.base_url.replace('\\', "\\\\").replace('"', "\\\"")
+                )];
+                if proto == "chat_completions" {
+                    toml_lines.push("wire_api = \"chat\"".to_string());
+                } else if proto == "responses" {
+                    toml_lines.push("wire_api = \"responses\"".to_string());
+                }
+                if !entry.default_model.trim().is_empty() {
+                    toml_lines.push(format!(
+                        "model = \"{}\"",
+                        entry.default_model.replace('\\', "\\\\").replace('"', "\\\"")
+                    ));
+                }
+                json!({
+                    "auth": {
+                        "OPENAI_API_KEY": api_key,
+                    },
+                    "config": toml_lines.join("\n"),
+                })
             }
-            json!({
-                "auth": {
-                    "OPENAI_API_KEY": api_key,
-                },
-                "config": toml_lines.join("\n"),
-            })
         };
 
         providers_out.push(json!({
@@ -1022,6 +1086,9 @@ pub fn export_cc_switch_json(cfg: &ProxyConfig, include_keys: bool) -> Value {
             "app_type": app_type,
             "name": entry.name,
             "settingsConfig": settings_config,
+            "meta": {
+                "apiFormat": api_format,
+            },
             "notes": entry.sub,
             "iconColor": entry.accent,
             "sortIndex": idx,
@@ -1251,5 +1318,95 @@ mod tests {
             "k-claude-2",
         );
         assert_eq!(cfg.providers["default"].keys, ["k-claude", "k-claude-2"]);
+    }
+
+    #[test]
+    fn forgiving_json_provider_handles_nulls_int_bools_and_stringified_settings() {
+        let row = json!({
+            "id": "p1",
+            "appType": "claude",
+            "name": null,
+            "notes": null,
+            "iconColor": null,
+            "inFailoverQueue": 1,
+            "endpoints": [
+                { "url": "https://mirror1.example/v1" },
+                "https://mirror2.example/v1"
+            ],
+            "mirror_urls": null,
+            "settingsConfig": "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://api.example/v1\",\"ANTHROPIC_AUTH_TOKEN\":\"k-test\",\"ANTHROPIC_MODEL\":\"claude-sonnet-4-6\"}}"
+        });
+        let p = parse_cc_json_provider(&row).expect("should parse forgivingly");
+        assert_eq!(p.id, "p1");
+        assert_eq!(p.app_type, "claude");
+        assert!(p.in_failover_queue);
+        assert_eq!(
+            p.endpoints,
+            vec!["https://mirror1.example/v1", "https://mirror2.example/v1"]
+        );
+        let ex = extract_from_settings_config(&p.app_type, &p.settings_config);
+        assert_eq!(ex.base_url, "https://api.example/v1");
+        assert_eq!(ex.api_key, "k-test");
+        assert_eq!(ex.default_model, "claude-sonnet-4-6");
+        assert_eq!(ex.protocol, "anthropic");
+    }
+
+    #[test]
+    fn export_preserves_all_protocols_on_round_trip() {
+        let mut cfg = ProxyConfig::default();
+        cfg.providers.clear();
+        for (pid, proto, model, url) in [
+            ("p_auto", "auto", "gpt-5.4", "https://auto.example/v1"),
+            ("p_resp", "responses", "gpt-5.4", "https://resp.example/v1"),
+            ("p_chat", "chat_completions", "deepseek-v3", "https://chat.example/v1"),
+            ("p_anth", "anthropic", "claude-sonnet-4-6", "https://anth.example/v1"),
+            ("p_gem", "gemini", "gemini-2.5-pro", "https://gem.example/v1beta"),
+        ] {
+            cfg.providers.insert(
+                pid.to_string(),
+                ProviderEntry {
+                    name: pid.to_string(),
+                    sub: String::new(),
+                    base_url: url.to_string(),
+                    env_key: format!("{}_API_KEY", pid.to_ascii_uppercase()),
+                    accent: "#38bdf8".to_string(),
+                    keys: vec![format!("k-{pid}")],
+                    default_model: model.to_string(),
+                    fallback_model: String::new(),
+                    extra_headers: BTreeMap::new(),
+                    protocol: proto.to_string(),
+                    mirror_urls: Vec::new(),
+                    user_agent: String::new(),
+                    stealth_mode: true,
+                },
+            );
+        }
+        let exported = export_cc_switch_json(&cfg, true);
+        let rows = json_rows(&exported).unwrap();
+        let mut round = ProxyConfig::default();
+        round.providers.clear();
+        let mut summary = CcImportSummary::default();
+        for item in rows {
+            let p = parse_cc_json_provider(&item).unwrap();
+            let mut ex = extract_from_settings_config(&p.app_type, &p.settings_config);
+            protocol_from_meta(&mut ex, &item["meta"]);
+            upsert_provider(
+                &mut round,
+                &mut summary,
+                &p.id,
+                &p.app_type,
+                &p.name,
+                &p.notes,
+                &p.icon_color,
+                p.in_failover_queue,
+                ex,
+                p.mirror_urls,
+            );
+        }
+        assert_eq!(round.providers["p_auto"].protocol, "auto");
+        assert_eq!(round.providers["p_resp"].protocol, "responses");
+        assert_eq!(round.providers["p_chat"].protocol, "chat_completions");
+        assert_eq!(round.providers["p_anth"].protocol, "anthropic");
+        assert_eq!(round.providers["p_gem"].protocol, "gemini");
     }
 }

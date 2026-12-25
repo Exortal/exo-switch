@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Local end-to-end build, hygiene audit, packaging, checksum, and GitHub Release script for Exo Switch.
 .EXAMPLE
@@ -79,8 +79,8 @@ foreach ($art in @($setupName, "exo-switch.exe", $zipName)) {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$art").Hash.ToLower()
     $sums += "$hash  $art"
 }
-$sumsText = $sums -join "`n"
-$sumsText | Set-Content -Path "dist\SHA256SUMS.txt" -NoNewline -Encoding UTF8
+$sumsText = ($sums -join "`n") + "`n"
+[System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\SHA256SUMS.txt"), $sumsText, (New-Object System.Text.UTF8Encoding($false)))
 
 $notes = @"
 # Exo Switch $Tag

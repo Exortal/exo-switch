@@ -1,6 +1,6 @@
 [package]
 name = "exo-switch"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 description = "Unified Codex Provider Switcher & Max-Optimized Local AI Proxy"
 license = "MIT"

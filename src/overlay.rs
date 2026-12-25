@@ -23,7 +23,9 @@ pub fn window_exe() -> Option<PathBuf> {
 /// Not over a full-screen game, video or presentation (and requires a display on Linux).
 pub fn can_show() -> bool {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        && !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    {
         return false;
     }
     window_exe().is_some() && !full_screen_app()
@@ -54,14 +56,19 @@ pub fn dismiss() {
     }
 }
 
-fn running() -> bool {
-    CHILD
-        .lock()
-        .map(|mut c| c.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))))
-        .unwrap_or(false)
-}
-
-fn start(id: i64) -> bool {
+/// Ensures at most one overlay process is active at any time (atomic check + spawn).
+fn ensure_running(id: i64) -> bool {
+    let Ok(mut slot) = CHILD.lock() else {
+        return false;
+    };
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return true,
+            _ => {
+                *slot = None;
+            }
+        }
+    }
     let Some(exe) = window_exe() else {
         return false;
     };
@@ -75,13 +82,12 @@ fn start(id: i64) -> bool {
             .stderr(std::process::Stdio::null())
             .process_group(0);
     }
-    let child = cmd.spawn();
-    match (child, CHILD.lock()) {
-        (Ok(c), Ok(mut slot)) => {
+    match cmd.spawn() {
+        Ok(c) => {
             *slot = Some(c);
             true
         }
-        _ => false,
+        Err(_) => false,
     }
 }
 
@@ -107,11 +113,9 @@ pub fn show(
             if SHOWN.load(Ordering::Relaxed) >= id {
                 return;
             }
-            if !running() {
-                tries += 1;
-                if tries > 2 || !start(id) {
-                    return instead();
-                }
+            tries += 1;
+            if tries > 3 || !ensure_running(id) {
+                return instead();
             }
             std::thread::sleep(Duration::from_secs(2));
         }
