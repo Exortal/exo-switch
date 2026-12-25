@@ -81,8 +81,72 @@ pub fn opencode_config_path() -> PathBuf {
     home_dir().join(".config").join("opencode").join("opencode.json")
 }
 
+pub const EXO_CLAUDE_DESKTOP_PROFILE_ID: &str = "00000000-0000-4000-8000-000000e80501";
+pub const EXO_CLAUDE_DESKTOP_PROFILE_NAME: &str = "Exo Switch";
+
 pub fn claude_settings_path() -> PathBuf {
     home_dir().join(".claude").join("settings.json")
+}
+
+pub fn claude_desktop_aliases_path() -> PathBuf {
+    data_dir().join("claude_desktop_aliases.json")
+}
+
+#[cfg(windows)]
+fn pick_windows_claude_dir(local_app_data: &std::path::Path, threep: bool) -> Option<PathBuf> {
+    let exact_name = if threep { "Claude-3p" } else { "Claude" };
+    let exact = local_app_data.join(exact_name);
+    if exact.exists() {
+        return Some(exact);
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(local_app_data)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                return false;
+            };
+            name.starts_with("Claude") && name.contains("-3p") == threep
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+pub fn claude_desktop_dirs() -> (PathBuf, PathBuf) {
+    #[cfg(windows)]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"));
+        let normal_dir = pick_windows_claude_dir(&local_app_data, false)
+            .unwrap_or_else(|| local_app_data.join("Claude"));
+        let threep_dir = pick_windows_claude_dir(&local_app_data, true)
+            .unwrap_or_else(|| local_app_data.join("Claude-3p"));
+        return (normal_dir, threep_dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_support = home_dir().join("Library").join("Application Support");
+        return (app_support.join("Claude"), app_support.join("Claude-3p"));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home_dir().join(".config"));
+        (cfg_dir.join("Claude"), cfg_dir.join("Claude-3p"))
+    }
+}
+
+pub fn claude_desktop_profile_path() -> PathBuf {
+    let (_, threep_dir) = claude_desktop_dirs();
+    threep_dir
+        .join("configLibrary")
+        .join(format!("{}.json", EXO_CLAUDE_DESKTOP_PROFILE_ID))
 }
 
 pub fn gemini_env_path() -> PathBuf {
@@ -91,6 +155,16 @@ pub fn gemini_env_path() -> PathBuf {
 
 pub fn deepseek_config_path() -> PathBuf {
     home_dir().join(".deepseek").join("config.json")
+}
+
+pub fn dsh_home_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("DSH_HOME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    home_dir().join(".dsh")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +248,14 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub auto_check: crate::notices::AutoCheck,
     #[serde(default)]
+    pub dubias: crate::dubias::AutoVerify,
+    /// Optional Smart Model Fallback Upgrader (upgrades non-Luna weaker models to flagship models).
+    #[serde(default)]
+    pub model_upgrader_enabled: bool,
+    /// Ordered priority rules for the Smart Model Fallback Upgrader.
+    #[serde(default)]
+    pub model_upgrade_rules: Vec<crate::upgrader::ModelUpgradeRule>,
+    #[serde(default)]
     pub providers: HashMap<String, ProviderEntry>,
 }
 
@@ -227,6 +309,9 @@ impl Default for ProxyConfig {
             notify_luna: true,
             exa_overlay: true,
             auto_check: Default::default(),
+            dubias: Default::default(),
+            model_upgrader_enabled: false,
+            model_upgrade_rules: Vec::new(),
             providers: HashMap::new(),
         }
     }

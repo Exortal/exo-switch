@@ -234,6 +234,66 @@ struct RelayRes {
     error: String,
 }
 
+/// The headers Exo sends when it asks a provider something itself.
+pub(crate) fn relay_headers(entry: &ProviderEntry, url: &str, api_key: &str, stream_mode: bool) -> reqwest::header::HeaderMap {
+    let mut hdrs = reqwest::header::HeaderMap::new();
+    hdrs.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(
+            "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64)",
+        ),
+    );
+    hdrs.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static(if stream_mode {
+            "text/event-stream"
+        } else {
+            "application/json"
+        }),
+    );
+    if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+        hdrs.insert(reqwest::header::AUTHORIZATION, av);
+    }
+    hdrs.insert(
+        reqwest::header::HeaderName::from_static("originator"),
+        reqwest::header::HeaderValue::from_static("codex_cli_rs"),
+    );
+    hdrs.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(sv) = reqwest::header::HeaderValue::from_str(&Uuid::new_v4().to_string()) {
+        hdrs.insert(reqwest::header::HeaderName::from_static("session_id"), sv);
+    }
+    apply_provider_headers(&mut hdrs, entry, &entry.base_url);
+    let bl = entry.base_url.to_ascii_lowercase();
+    let ul = url.to_ascii_lowercase();
+    if entry.protocol.eq_ignore_ascii_case("anthropic")
+        || ul.ends_with("/messages")
+        || bl.contains("anthropic.com")
+        || bl.contains("routixai")
+    {
+        if !api_key.is_empty() {
+            if let Ok(xv) = reqwest::header::HeaderValue::from_str(api_key) {
+                hdrs.insert("x-api-key", xv);
+            }
+        }
+        if !hdrs.contains_key("anthropic-version") {
+            hdrs.insert(
+                "anthropic-version",
+                reqwest::header::HeaderValue::from_static("2023-06-01"),
+            );
+        }
+        hdrs.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+        );
+    }
+    hdrs
+}
+
 async fn invoke_relay_request(
     client: &reqwest::Client,
     entry: &ProviderEntry,
@@ -248,62 +308,10 @@ async fn invoke_relay_request(
     let mut attempt = 0;
     loop {
         let t0 = Instant::now();
-        let mut hdrs = reqwest::header::HeaderMap::new();
-        hdrs.insert(
-            reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static(
-                "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64)",
-            ),
-        );
-        hdrs.insert(
-            reqwest::header::ACCEPT,
-            reqwest::header::HeaderValue::from_static(if stream_mode {
-                "text/event-stream"
-            } else {
-                "application/json"
-            }),
-        );
-        if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
-            hdrs.insert(reqwest::header::AUTHORIZATION, av);
-        }
-        hdrs.insert(
-            reqwest::header::HeaderName::from_static("originator"),
-            reqwest::header::HeaderValue::from_static("codex_cli_rs"),
-        );
-        if method == reqwest::Method::POST {
-            hdrs.insert(
-                reqwest::header::CONTENT_TYPE,
-                reqwest::header::HeaderValue::from_static("application/json"),
-            );
-            if let Ok(sv) = reqwest::header::HeaderValue::from_str(&Uuid::new_v4().to_string()) {
-                hdrs.insert(reqwest::header::HeaderName::from_static("session_id"), sv);
-            }
-        }
-        apply_provider_headers(&mut hdrs, entry, &entry.base_url);
-        let bl = entry.base_url.to_ascii_lowercase();
-        let ul = url.to_ascii_lowercase();
-        if entry.protocol.eq_ignore_ascii_case("anthropic")
-            || ul.ends_with("/messages")
-            || bl.contains("anthropic.com")
-            || bl.contains("routixai")
-        {
-            if !api_key.is_empty() {
-                if let Ok(xv) = reqwest::header::HeaderValue::from_str(api_key) {
-                    hdrs.insert("x-api-key", xv);
-                }
-            }
-            if !hdrs.contains_key("anthropic-version") {
-                hdrs.insert(
-                    "anthropic-version",
-                    reqwest::header::HeaderValue::from_static("2023-06-01"),
-                );
-            }
-            hdrs.insert(
-                reqwest::header::USER_AGENT,
-                reqwest::header::HeaderValue::from_static(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                ),
-            );
+        let mut hdrs = relay_headers(entry, url, api_key, stream_mode);
+        if method != reqwest::Method::POST {
+            hdrs.remove(reqwest::header::CONTENT_TYPE);
+            hdrs.remove("session_id");
         }
 
         let mut req = client
@@ -926,6 +934,18 @@ pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
 }
 
 pub async fn test_provider_models(state: Arc<AppState>, pid: String, run_id: u64) {
+    test_provider_models_for_harness(state, pid, run_id, None).await;
+}
+
+/// Tests models for a provider. When `harness_kind` is provided (e.g. "deepseek", "codex"),
+/// only tests models matching that harness family and preserves cached test results for
+/// all other model families on the same provider.
+pub async fn test_provider_models_for_harness(
+    state: Arc<AppState>,
+    pid: String,
+    run_id: u64,
+    harness_kind: Option<&str>,
+) {
     let _permit = state.probe_sem.clone().acquire_owned().await.ok();
 
     if let Ok(mut set) = state.provider_cancel.lock() {
@@ -963,7 +983,9 @@ pub async fn test_provider_models(state: Arc<AppState>, pid: String, run_id: u64
         let st = map.entry(pid.clone()).or_default();
         st.testing = true;
         st.test_aborted.clear();
-        st.model_results.clear();
+        if harness_kind.is_none() {
+            st.model_results.clear();
+        }
         st.models.clone()
     };
     push_probe_state(&state, &pid);
@@ -1020,6 +1042,24 @@ pub async fn test_provider_models(state: Arc<AppState>, pid: String, run_id: u64
             st.latency_ms = m_res.ms;
         }
         push_probe_state(&state, &pid);
+    }
+
+    if let Some(kind) = harness_kind {
+        let fam_only: Vec<String> = models_to_test
+            .iter()
+            .filter(|m| crate::wiring::matches_harness_family(kind, m))
+            .cloned()
+            .collect();
+        if !fam_only.is_empty() {
+            models_to_test = fam_only;
+        }
+        // Only clear cached results for the subset we are about to re-test
+        if let Ok(mut map) = state.probe_states.lock() {
+            let st = map.entry(pid.clone()).or_default();
+            for m in &models_to_test {
+                st.model_results.remove(m);
+            }
+        }
     }
 
     let total = models_to_test.len();

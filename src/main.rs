@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anti_luna;
+mod cc_compat;
 mod changelog;
 mod config;
+mod dubias;
 mod features;
 mod geo;
+mod guard;
+mod harnesses;
 mod live;
 mod notices;
 mod overlay;
@@ -12,6 +16,7 @@ mod probe;
 mod providers;
 mod proxy;
 mod tray;
+mod upgrader;
 mod usage_sync;
 mod updater;
 mod wiring;
@@ -32,7 +37,7 @@ use crate::features::{
     verify_model_identity,
 };
 use crate::probe::{
-    probe_one_model, scan_provider_catalog, test_provider_models, ProviderProbeState,
+    probe_one_model, scan_provider_catalog, test_provider_models, test_provider_models_for_harness, ProviderProbeState,
 };
 use crate::providers::{builtin_order_index, merge_builtin_providers};
 use crate::proxy::AppState;
@@ -67,6 +72,8 @@ const DASHBOARD_FX_JS: &str = include_str!("../ui/fx.js");
 const EXA_HTML: &str = include_str!("../ui/exa.html");
 const EXA_CSS: &str = include_str!("../ui/exa.css");
 const EXA_JS: &str = include_str!("../ui/exa.js");
+const DUBIAS_JS: &str = include_str!("../ui/dubias.js");
+const DUBIAS_CSS: &str = include_str!("../ui/dubias.css");
 const BRAND_ICONS: &str = include_str!("../ui/brands.svg");
 pub(crate) const FAVICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
@@ -136,8 +143,32 @@ async fn serve_exa_css() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/css; charset=utf-8")], EXA_CSS)
 }
 
+/// Exa's pictures, one per mood.
+async fn serve_exa_pic(Path(name): Path<String>) -> Response {
+    let pic: &'static [u8] = match name.as_str() {
+        "calm.webp" => include_bytes!("../ui/exa/calm.webp"),
+        "luna.webp" => include_bytes!("../ui/exa/luna.webp"),
+        "good.webp" => include_bytes!("../ui/exa/good.webp"),
+        "bad.webp" => include_bytes!("../ui/exa/bad.webp"),
+        "news.webp" => include_bytes!("../ui/exa/news.webp"),
+        "busy.webp" => include_bytes!("../ui/exa/busy.webp"),
+        "duo_real.webp" => include_bytes!("../ui/exa/duo_real.webp"),
+        "duo_fake.webp" => include_bytes!("../ui/exa/duo_fake.webp"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CACHE_CONTROL, "max-age=86400"), (header::CONTENT_TYPE, "image/webp")], pic).into_response()
+}
+
 async fn serve_exa_js() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/javascript; charset=utf-8")], EXA_JS)
+}
+
+async fn serve_dubias_css() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/css; charset=utf-8")], DUBIAS_CSS)
+}
+
+async fn serve_dubias_js() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/javascript; charset=utf-8")], DUBIAS_JS)
 }
 
 /// Context window use per tool. Reads session logs, so it runs off the async threads.
@@ -207,6 +238,20 @@ async fn api_notice_open(
     Json(json!({ "ok": true }))
 }
 
+#[derive(Deserialize)]
+struct NoticeSayReq {
+    title: String,
+    body: String,
+    good: bool,
+    #[serde(default)]
+    pid: String,
+}
+
+async fn api_notice_say(Json(req): Json<NoticeSayReq>) -> Json<Value> {
+    notices::say(req.good, &req.title, &req.body, &req.pid);
+    Json(json!({ "ok": true }))
+}
+
 async fn api_check_now(State(state): State<Arc<AppState>>) -> Json<Value> {
     tokio::spawn(notices::check(state, true));
     Json(json!({ "ok": true }))
@@ -266,7 +311,7 @@ async fn serve_favicon() -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "image/x-icon"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
         ],
         FAVICON_ICO,
     )
@@ -276,7 +321,7 @@ async fn serve_icon_png() -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "image/png"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
         ],
         ICON_PNG,
     )
@@ -367,6 +412,9 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "notify_luna": cfg_snap.notify_luna,
             "exa_overlay": cfg_snap.exa_overlay,
             "auto_check": cfg_snap.auto_check,
+            "dubias": cfg_snap.dubias,
+            "model_upgrader_enabled": cfg_snap.model_upgrader_enabled,
+            "model_upgrade_rules": cfg_snap.model_upgrade_rules,
         },
         "codex_config_path": codex_config_path().to_string_lossy(),
         "total_requests": state.total_requests.load(Ordering::Relaxed),
@@ -375,6 +423,8 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
         "failed_requests": state.failed_requests.load(Ordering::Relaxed),
         "total_errors": state.total_errors.load(Ordering::Relaxed),
         "luna_blocks": state.luna_blocks.load(Ordering::Relaxed),
+        "model_upgrades": state.model_upgrades.load(Ordering::Relaxed),
+        "upgrader_hits": upgrader::hits_snapshot(),
         "secrets_redacted": state.secrets_redacted.load(Ordering::Relaxed),
         "total_input_tokens": state.total_input_tokens.load(Ordering::Relaxed),
         "total_output_tokens": state.total_output_tokens.load(Ordering::Relaxed),
@@ -435,6 +485,9 @@ struct SettingsReq {
     notify_luna: Option<bool>,
     exa_overlay: Option<bool>,
     auto_check: Option<notices::AutoCheck>,
+    dubias: Option<dubias::AutoVerify>,
+    model_upgrader_enabled: Option<bool>,
+    model_upgrade_rules: Option<Vec<upgrader::ModelUpgradeRule>>,
 }
 
 async fn api_settings(
@@ -495,8 +548,17 @@ async fn api_settings(
             plan.providers.dedup();
             cfg.auto_check = plan;
         }
+        if let Some(plan) = req.dubias {
+            cfg.dubias = plan.tidy(|p| cfg.providers.contains_key(p));
+        }
         if let Some(v) = req.privacy_filter_enabled {
             cfg.privacy_filter_enabled = v;
+        }
+        if let Some(v) = req.model_upgrader_enabled {
+            cfg.model_upgrader_enabled = v;
+        }
+        if let Some(rules) = req.model_upgrade_rules {
+            cfg.model_upgrade_rules = upgrader::sanitize_rules(rules, cfg);
         }
         if let Some(repo) = req.update_repo {
             let trimmed = repo.trim().to_string();
@@ -507,6 +569,74 @@ async fn api_settings(
         let _ = save_config(cfg);
     });
     Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct UpgraderTestReq {
+    model: String,
+    provider_id: Option<String>,
+}
+
+async fn api_test_upgrader(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpgraderTestReq>,
+) -> Json<Value> {
+    let cfg = state.config_snapshot();
+    let req_model = req.model.trim();
+    if req_model.is_empty() {
+        return Json(json!({ "ok": false, "message": "Enter a model name to test." }));
+    }
+    if is_luna_model(req_model) {
+        return Json(json!({
+            "ok": true,
+            "matched": true,
+            "via": "anti-luna",
+            "from": req_model,
+            "target": "Auto flagship (Anti-Luna Shield always active)",
+            "rule_name": "Anti-Luna Shield",
+            "strategy": "anti-luna"
+        }));
+    }
+    let Some((pid, entry, display_name)) =
+        crate::config::resolve_active_provider(&cfg, req.provider_id.as_deref())
+    else {
+        return Json(json!({
+            "ok": false,
+            "message": "Configure a provider with an API key first to test live resolution."
+        }));
+    };
+    let probe_snap = state
+        .probe_states
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&pid).cloned());
+    if let Some(dec) = upgrader::evaluate_upgrade_with_rules(
+        &cfg.model_upgrade_rules,
+        &pid,
+        entry,
+        probe_snap.as_ref(),
+        req_model,
+    ) {
+        Json(json!({
+            "ok": true,
+            "matched": true,
+            "enabled": cfg.model_upgrader_enabled,
+            "provider": display_name,
+            "from": dec.from,
+            "target": dec.target,
+            "rule_id": dec.rule_id,
+            "rule_name": dec.rule_name,
+            "strategy": dec.strategy
+        }))
+    } else {
+        Json(json!({
+            "ok": true,
+            "matched": false,
+            "enabled": cfg.model_upgrader_enabled,
+            "provider": display_name,
+            "from": req_model
+        }))
+    }
 }
 
 async fn api_onboarding_seen(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1010,6 +1140,68 @@ async fn api_import(
     Json(json!({ "ok": true, "imported": imported_count }))
 }
 
+#[derive(Deserialize, Default)]
+struct CcSwitchImportDbReq {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default = "default_merge_true")]
+    import_usage: bool,
+}
+
+async fn api_cc_switch_status() -> Json<Value> {
+    let mut info = cc_compat::detect_cc_switch_status();
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert("ok".to_string(), Value::Bool(true));
+    }
+    Json(info)
+}
+
+async fn api_cc_switch_import_db(
+    State(state): State<Arc<AppState>>,
+    req: Option<Json<CcSwitchImportDbReq>>,
+) -> Json<Value> {
+    let opts = req.map(|Json(r)| r).unwrap_or_default();
+    let import_usage = opts.import_usage;
+    let custom_path = opts.path;
+    match cc_compat::import_from_cc_switch_db(&state, custom_path.as_deref(), import_usage) {
+        Ok(summary) => Json(summary.to_json("db")),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_cc_switch_import_json(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    match cc_compat::import_from_cc_switch_json(&state, &payload) {
+        Ok(summary) => Json(summary.to_json("json")),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_cc_switch_export(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ExportQuery>,
+) -> axum::response::Response {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    let include_keys = q.include_keys.unwrap_or(0) == 1;
+    let cfg = state.config_snapshot();
+    let data = cc_compat::export_cc_switch_json(&cfg, include_keys);
+    let body = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string());
+    (
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"cc-switch-export.json\"",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn api_env_conflicts() -> Json<Value> {
     Json(json!({ "ok": true, "conflicts": scan_env_conflicts() }))
 }
@@ -1047,10 +1239,148 @@ async fn api_autostart(Json(req): Json<AutoStartReq>) -> Response {
 // ---------------------------------------------------------------------------
 // Activation & Client Wiring APIs
 // ---------------------------------------------------------------------------
+fn provider_models_for_wiring(
+    state: &AppState,
+    cfg: &ProxyConfig,
+    target_pid: Option<&str>,
+) -> Vec<String> {
+    let Some((pid, _, _)) = crate::config::resolve_active_provider(cfg, target_pid) else {
+        return Vec::new();
+    };
+    let Ok(map) = state.probe_states.lock() else {
+        return Vec::new();
+    };
+    let Some(pr) = map.get(&pid) else {
+        return Vec::new();
+    };
+    let mut ok_models = Vec::new();
+    let mut rl_models = Vec::new();
+    let mut fallback_models = Vec::new();
+    for m in &pr.models {
+        if let Some(res) = pr.model_results.get(m) {
+            if res.state == "ok" {
+                ok_models.push(m.clone());
+            } else if res.state == "ratelimit" {
+                rl_models.push(m.clone());
+            } else if !matches!(res.state.as_str(), "fail" | "auth401" | "netfail" | "mismatch") {
+                fallback_models.push(m.clone());
+            }
+        } else {
+            fallback_models.push(m.clone());
+        }
+    }
+    if !ok_models.is_empty() || !rl_models.is_empty() {
+        ok_models.extend(rl_models);
+        return ok_models;
+    }
+    if !fallback_models.is_empty() {
+        return fallback_models;
+    }
+    let mut out = Vec::new();
+    for (m, res) in &pr.model_results {
+        if res.state == "ok" || res.state == "ratelimit" {
+            out.push(m.clone());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn harness_display_label(kind: &str) -> &str {
+    match kind {
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "deepseek" => "DeepSeek",
+        "opencode" => "OpenCode",
+        "gemini" => "Gemini CLI",
+        "cli" => "CLI Env",
+        "grok" => "Grok Build",
+        "openclaw" => "OpenClaw",
+        "hermes" => "Hermes",
+        "pi" => "Pi",
+        "omp" => "Oh My Pi",
+        "mcode" => "MCode",
+        "kimi" => "Kimi Code",
+        "agy" => "Antigravity",
+        "copilot" => "Copilot CLI",
+        "workbuddy" => "WorkBuddy",
+        "codebuddy" => "CodeBuddy",
+        "zcode" => "ZCode",
+        "qoder" => "Qoder",
+        _ => kind,
+    }
+}
+
+async fn ensure_models_tested_for_wiring(
+    state: &Arc<AppState>,
+    cfg: &ProxyConfig,
+    target_pid: Option<&str>,
+    harness_kind: &str,
+    skip_test: bool,
+) -> Result<Vec<String>, String> {
+    let resolved = crate::config::resolve_active_provider(cfg, target_pid);
+    if !skip_test {
+        if let Some((pid, _, _)) = resolved.as_ref() {
+            test_provider_models_for_harness(state.clone(), pid.clone(), 0, Some(harness_kind))
+                .await;
+        }
+    }
+    let available = provider_models_for_wiring(state, cfg, target_pid);
+    if let Some((pid, _, display_name)) = resolved {
+        let (ok_count, rl_count, fail_count, tested_count) = state
+            .probe_states
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&pid).cloned())
+            .map(|pr| {
+                let mut ok = 0usize;
+                let mut rl = 0usize;
+                let mut fail = 0usize;
+                let fam_models: Vec<&String> = pr
+                    .models
+                    .iter()
+                    .filter(|m| crate::wiring::matches_harness_family(harness_kind, m))
+                    .collect();
+                let scope: Vec<&String> = if fam_models.is_empty() {
+                    pr.models.iter().collect()
+                } else {
+                    fam_models
+                };
+                for m in scope {
+                    if let Some(res) = pr.model_results.get(m) {
+                        match res.state.as_str() {
+                            "ok" => ok += 1,
+                            "ratelimit" => rl += 1,
+                            "fail" | "auth401" | "netfail" | "mismatch" => fail += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                (ok, rl, fail, ok + rl + fail)
+            })
+            .unwrap_or((0, 0, 0, 0));
+
+        // Abort activation when ALL matching models failed (never fall back to bundled/all models)
+        if tested_count > 0 && ok_count == 0 && rl_count == 0 && fail_count > 0 {
+            return Err(format!(
+                "All {} {} models on {} failed live testing (0 OK, {} failed). Activation aborted so {} isn't loaded with broken or default models.",
+                fail_count,
+                harness_display_label(harness_kind),
+                display_name,
+                fail_count,
+                harness_display_label(harness_kind),
+            ));
+        }
+    }
+    Ok(available)
+}
+
 #[derive(Deserialize, Default)]
 struct ActivateReq {
     via_proxy: Option<bool>,
     restart_app: Option<bool>,
+    model: Option<String>,
+    skip_test: Option<bool>,
 }
 
 async fn api_activate_provider(
@@ -1059,10 +1389,33 @@ async fn api_activate_provider(
     body: Option<Json<ActivateReq>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
+    let cfg_snap = state.config_snapshot();
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
+        &cfg_snap,
+        Some(&pid),
+        "codex",
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg })))
+                .into_response();
+        }
+    };
     let res = state.update_config(|cfg| {
         let via_proxy = req.via_proxy.unwrap_or(cfg.wire_via_proxy);
         let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-        wire_codex(cfg, Some(&pid), via_proxy, restart_app)
+        wire_codex(
+            cfg,
+            Some(&pid),
+            via_proxy,
+            restart_app,
+            req.model.as_deref(),
+            &available_models,
+        )
     });
     if res.is_ok() {
         if let Ok(mut w) = state.codex_watcher.lock() {
@@ -1082,6 +1435,8 @@ struct WireReq {
     provider_id: Option<String>,
     via_proxy: Option<bool>,
     restart_app: Option<bool>,
+    model: Option<String>,
+    skip_test: Option<bool>,
 }
 
 async fn api_wire_codex(
@@ -1089,10 +1444,22 @@ async fn api_wire_codex(
     body: Option<Json<WireReq>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
+    let cfg_snap = state.config_snapshot();
+    let available_models = match ensure_models_tested_for_wiring(&state, &cfg_snap, req.provider_id.as_deref(), "codex", req.skip_test.unwrap_or(false)).await {
+        Ok(m) => m,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
+    };
     let res = state.update_config(|cfg| {
-        let via_proxy = req.via_proxy.unwrap_or(true);
-        let restart_app = req.restart_app.unwrap_or(false);
-        wire_codex(cfg, req.provider_id.as_deref(), via_proxy, restart_app)
+        let via_proxy = req.via_proxy.unwrap_or(cfg.wire_via_proxy);
+        let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+        wire_codex(
+            cfg,
+            req.provider_id.as_deref(),
+            via_proxy,
+            restart_app,
+            req.model.as_deref(),
+            &available_models,
+        )
     });
     if res.is_ok() {
         if let Ok(mut w) = state.codex_watcher.lock() {
@@ -1128,7 +1495,18 @@ async fn api_wire_opencode(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    match wire_opencode(&cfg, req.provider_id.as_deref()) {
+    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "opencode", req.skip_test.unwrap_or(false)).await {
+        Ok(m) => m,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    match wire_opencode(
+        &cfg,
+        req.provider_id.as_deref(),
+        req.model.as_deref(),
+        restart_app,
+        &available_models,
+    ) {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
@@ -1142,7 +1520,16 @@ async fn api_wire_cli(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    match wire_cli_env(&cfg, req.provider_id.as_deref()) {
+    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "cli", req.skip_test.unwrap_or(false)).await {
+        Ok(m) => m,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
+    };
+    match wire_cli_env(
+        &cfg,
+        req.provider_id.as_deref(),
+        req.model.as_deref(),
+        &available_models,
+    ) {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
@@ -1156,7 +1543,18 @@ async fn api_wire_claude(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    match wire_claude_code(&cfg, req.provider_id.as_deref()) {
+    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "claude", req.skip_test.unwrap_or(false)).await {
+        Ok(m) => m,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    match wire_claude_code(
+        &cfg,
+        req.provider_id.as_deref(),
+        req.model.as_deref(),
+        restart_app,
+        &available_models,
+    ) {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
@@ -1170,7 +1568,18 @@ async fn api_wire_gemini(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    match wire_gemini_cli(&cfg, req.provider_id.as_deref()) {
+    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "gemini", req.skip_test.unwrap_or(false)).await {
+        Ok(m) => m,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    match wire_gemini_cli(
+        &cfg,
+        req.provider_id.as_deref(),
+        req.model.as_deref(),
+        restart_app,
+        &available_models,
+    ) {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
@@ -1184,7 +1593,54 @@ async fn api_wire_deepseek(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    match wire_deepseek_harness(&cfg, req.provider_id.as_deref()) {
+    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "deepseek", req.skip_test.unwrap_or(false)).await {
+        Ok(m) => m,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    match wire_deepseek_harness(
+        &cfg,
+        req.provider_id.as_deref(),
+        req.model.as_deref(),
+        restart_app,
+        &available_models,
+    ) {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(msg) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
+        }
+    }
+}
+
+async fn api_wire_extra_harness(
+    State(state): State<Arc<AppState>>,
+    Path(kind): Path<String>,
+    body: Option<Json<WireReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let cfg = state.config_snapshot();
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
+        &cfg,
+        req.provider_id.as_deref(),
+        &kind,
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg })))
+                .into_response();
+        }
+    };
+    match harnesses::wire_extra_harness(
+        &kind,
+        &cfg,
+        req.provider_id.as_deref(),
+        req.model.as_deref(),
+        &available_models,
+    ) {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
@@ -1437,6 +1893,7 @@ async fn main() {
     let cfg = load_config();
     let state = AppState::new(cfg);
     notices::start(state.clone());
+    dubias::start(state.clone());
 
     // Debounced background usage stats persistence (zero disk I/O on the proxy hot path)
     {
@@ -1478,12 +1935,17 @@ async fn main() {
         .route("/_ui/exa", get(serve_exa))
         .route("/_ui/exa.css", get(serve_exa_css))
         .route("/_ui/exa.js", get(serve_exa_js))
+        .route("/_ui/exa/:name", get(serve_exa_pic))
         .route("/_api/context", get(api_context))
         .route("/_api/load", get(api_load))
         .route("/_api/notices", get(api_notices))
         .route("/_api/notices/check", post(api_check_now))
         .route("/_api/notices/shown", post(api_notice_shown))
         .route("/_api/notices/open", post(api_notice_open))
+        .route("/_api/notices/say", post(api_notice_say))
+        .merge(dubias::routes())
+        .route("/_ui/dubias.js", get(serve_dubias_js))
+        .route("/_ui/dubias.css", get(serve_dubias_css))
         .route("/_api/locations", get(api_locations))
         .route("/_api/changelog", get(api_changelog))
         .route("/favicon.ico", get(serve_favicon))
@@ -1497,6 +1959,7 @@ async fn main() {
         .route("/_api/stats", get(api_state))
         .route("/_api/toggle", post(api_toggle))
         .route("/_api/settings", post(api_settings))
+        .route("/_api/upgrader/test", post(api_test_upgrader))
         .route("/_api/onboarding/seen", post(api_onboarding_seen))
         .route("/_api/providers/restore-presets", post(api_restore_presets))
         .route("/_api/breakers/reset", post(api_breakers_reset))
@@ -1515,6 +1978,10 @@ async fn main() {
         .route("/_api/verify-identity/:pid", post(api_verify_identity))
         .route("/_api/export", get(api_export))
         .route("/_api/import", post(api_import))
+        .route("/_api/cc-switch/status", get(api_cc_switch_status))
+        .route("/_api/cc-switch/import-db", post(api_cc_switch_import_db))
+        .route("/_api/cc-switch/import-json", post(api_cc_switch_import_json))
+        .route("/_api/cc-switch/export", get(api_cc_switch_export))
         .route("/_api/env-conflicts", get(api_env_conflicts))
         .route("/_api/env-conflicts/clear", post(api_clear_env_conflicts))
         .route("/_api/autostart", post(api_autostart))
@@ -1525,6 +1992,7 @@ async fn main() {
         .route("/_api/wire/claude", post(api_wire_claude))
         .route("/_api/wire/gemini", post(api_wire_gemini))
         .route("/_api/wire/deepseek", post(api_wire_deepseek))
+        .route("/_api/wire/harness/:kind", post(api_wire_extra_harness))
         .route("/_api/scan/:pid", post(api_scan_one))
         .route("/_api/scan-all", post(api_scan_all))
         .route("/_api/test-provider/:pid", post(api_test_provider))
@@ -1533,6 +2001,7 @@ async fn main() {
         .route("/p/:provider_id/v1/*subpath", any(route_named_provider))
         .route("/v1/*subpath", any(route_default_provider))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(guard::only_local))
         .with_state(state.clone());
 
     let bind_host = local_host();
@@ -1553,6 +2022,8 @@ async fn main() {
     }
 
     axum::serve(listener, app)
+        // Send every piece of text at once; waiting for more adds about 40 ms.
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown_signal(shutdown_notify))
         .await
         .expect("serve exo-switch");

@@ -4,8 +4,8 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Exo Switch</title>
-<link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
-<link rel="icon" type="image/x-icon" href="/favicon.ico" />
+<link rel="icon" type="image/png" sizes="256x256" href="/icon.png?v=2.0.1" />
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=2.0.1" />
 <style>
   :root {
     --bg: #0D0E11;
@@ -1048,12 +1048,14 @@
 </style>
 <link rel="stylesheet" href="/_ui/exa.css" />
 <link rel="stylesheet" href="/_ui/fx.css" />
+<link rel="stylesheet" href="/_ui/dubias.css" />
 </head>
 <body data-tab="providers">
 <div class="shell">
   <!-- Top Bar -->
   <header class="topbar" data-tauri-drag-region>
     <div class="brand">
+      <img class="brand-logo" src="/icon.png?v=2.0.1" alt="" width="22" height="22" data-tauri-drag-region />
       <span class="brand-name" data-tauri-drag-region>Exo Switch</span>
       <span class="brand-addr" data-tauri-drag-region>127.0.0.1:8791</span>
     </div>
@@ -1068,6 +1070,9 @@
       </button>
       <button class="nav-tab" data-view="tokens" onclick="switchView('tokens')">
         Usage <span class="count-pill" id="navTokCount">0</span>
+      </button>
+      <button class="nav-tab" data-view="dubias" onclick="switchView('dubias')">
+        Dubias
       </button>
       <button class="nav-tab" data-view="wiring" onclick="switchView('wiring')">
         Wiring & Engine
@@ -1159,9 +1164,48 @@
                 <div class="switch on" id="swProxy"></div>
                 <span id="lblProxyMode">Via Proxy</span>
               </div>
-              <div class="toggle-pill" onclick="toggleRestartMode()">
+              <div class="toggle-pill" onclick="toggleRestartMode()" title="Automatically restart Codex and open desktop harnesses after switching">
                 <div class="switch on" id="swRestart"></div>
-                <span>Restart Codex</span>
+                <span>Auto-Restart</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="harness-strip" id="harnessStrip" aria-label="One-click harness activation">
+            <div class="harness-head">
+              <div class="harness-title-wrap">
+                <span class="harness-lbl">Activate &amp; sync models in</span>
+                <span class="harness-sub" id="harnessSubHint">Click any app to test live models, sync working ones, and restart</span>
+              </div>
+              <span class="harness-model" id="harnessModelHint" title="Model ID written to the harness config on click">Model: auto</span>
+            </div>
+            <div class="harness-pills">
+              <button type="button" class="harness-btn" data-harness="codex" onclick="activateInHarness('codex')" title="Test live models and activate in Codex Desktop (custom slot preserves sessions)"><i class="hdot"></i><span class="hname">Codex</span><span class="hstate"></span></button>
+              <button type="button" class="harness-btn" data-harness="claude" onclick="activateInHarness('claude')" title="Test live models and activate in Claude Desktop (3P) &amp; Claude Code"><i class="hdot"></i><span class="hname">Claude</span><span class="hstate"></span></button>
+              <button type="button" class="harness-btn" data-harness="deepseek" onclick="activateInHarness('deepseek')" title="Test live models and activate in DeepSeek Harness"><i class="hdot"></i><span class="hname">DeepSeek</span><span class="hstate"></span></button>
+              <button type="button" class="harness-btn" data-harness="opencode" onclick="activateInHarness('opencode')" title="Test live models and activate in OpenCode"><i class="hdot"></i><span class="hname">OpenCode</span><span class="hstate"></span></button>
+              <button type="button" class="harness-btn" data-harness="gemini" onclick="activateInHarness('gemini')" title="Test live models and activate in Gemini CLI"><i class="hdot"></i><span class="hname">Gemini CLI</span><span class="hstate"></span></button>
+              <button type="button" class="harness-btn" data-harness="cli" onclick="activateInHarness('cli')" title="Test live models and set CLI environment variables"><i class="hdot"></i><span class="hname">CLI Env</span><span class="hstate"></span></button>
+              <button type="button" class="harness-more-btn" id="harnessMoreBtn" onclick="toggleMoreHarnesses()" aria-expanded="false" title="Show 13 additional harnesses"><span id="harnessMoreLabel">+ 13 More</span><span class="hm-chev">&#9662;</span></button>
+            </div>
+            <div class="harness-more-tray" id="harnessMoreTray" hidden>
+              <div class="harness-more-bar">
+                <input type="text" id="harnessFilterInput" class="harness-filter" placeholder="Filter 13 harnesses (Grok, OpenClaw, Hermes, Pi, Kimi, Copilot, Qoder...)" oninput="filterMoreHarnesses(this.value)" autocomplete="off" />
+              </div>
+              <div class="harness-more-grid" id="harnessMoreGrid">
+                <button type="button" class="harness-btn" data-harness="grok" data-extra="1" onclick="activateInHarness('grok')"><i class="hdot"></i><span class="hname">Grok Build</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="openclaw" data-extra="1" onclick="activateInHarness('openclaw')"><i class="hdot"></i><span class="hname">OpenClaw</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="hermes" data-extra="1" onclick="activateInHarness('hermes')"><i class="hdot"></i><span class="hname">Hermes</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="pi" data-extra="1" onclick="activateInHarness('pi')"><i class="hdot"></i><span class="hname">Pi</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="omp" data-extra="1" onclick="activateInHarness('omp')"><i class="hdot"></i><span class="hname">Oh My Pi</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="mcode" data-extra="1" onclick="activateInHarness('mcode')"><i class="hdot"></i><span class="hname">MCode</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="kimi" data-extra="1" onclick="activateInHarness('kimi')"><i class="hdot"></i><span class="hname">Kimi Code</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="agy" data-extra="1" onclick="activateInHarness('agy')"><i class="hdot"></i><span class="hname">Antigravity</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="copilot" data-extra="1" onclick="activateInHarness('copilot')"><i class="hdot"></i><span class="hname">Copilot CLI</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="workbuddy" data-extra="1" onclick="activateInHarness('workbuddy')"><i class="hdot"></i><span class="hname">WorkBuddy</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="codebuddy" data-extra="1" onclick="activateInHarness('codebuddy')"><i class="hdot"></i><span class="hname">CodeBuddy</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="zcode" data-extra="1" onclick="activateInHarness('zcode')"><i class="hdot"></i><span class="hname">ZCode</span><span class="hstate"></span></button>
+                <button type="button" class="harness-btn" data-harness="qoder" data-extra="1" onclick="activateInHarness('qoder')"><i class="hdot"></i><span class="hname">Qoder</span><span class="hstate"></span></button>
               </div>
             </div>
           </div>
@@ -1564,6 +1608,83 @@
           </div>
         </div>
 
+        <!-- Smart Model Fallback Upgrader -->
+        <div class="panel" id="upgraderPanel">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h3>Smart Model Fallback Upgrader</h3>
+              <span class="panel-sub">Optionally upgrade weaker or subagent model calls (Haiku, Mini, Nano, Flash) to flagship models before routing</span>
+            </div>
+            <div class="panel-head-right">
+              <span class="tag t-muted" id="upgraderStatusBadge">Optional · Off</span>
+              <div class="toggle-pill" onclick="toggleBoolSetting('model_upgrader_enabled')">
+                <div class="switch" id="swModelUpgrader"></div>
+                <span id="lblModelUpgrader">Off</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="upg-body">
+            <div class="upg-presets">
+              <span class="upg-presets-lbl">Quick Presets:</span>
+              <button type="button" class="btn btn-sm upg-preset-btn" onclick="addUpgraderPreset('gpt_mini')">+ GPT Mini / Nano</button>
+              <button type="button" class="btn btn-sm upg-preset-btn" onclick="addUpgraderPreset('claude_haiku')">+ Claude Haiku</button>
+              <button type="button" class="btn btn-sm upg-preset-btn" onclick="addUpgraderPreset('gemini_flash')">+ Gemini Flash / Lite</button>
+              <button type="button" class="btn btn-sm upg-preset-btn" onclick="addUpgraderPreset('all_weak')">+ All Weak / Fast Models</button>
+            </div>
+
+            <div class="upg-rules-list" id="upgraderRulesList"></div>
+
+            <div class="upg-editor" id="upgraderEditor">
+              <div class="upg-editor-grid">
+                <div class="field">
+                  <label>Rule Name (optional)</label>
+                  <input id="upgName" type="text" placeholder="e.g. Upgrade Haiku Subagents" />
+                </div>
+                <div class="field">
+                  <label>Match Pattern (globs <code>*</code>, commas, or <code>re:regex</code>)</label>
+                  <input id="upgPattern" type="text" placeholder="claude-*-haiku*, claude-haiku-*" />
+                </div>
+                <div class="field">
+                  <label>Upgrade Target Strategy</label>
+                  <select id="upgTargetMode" class="limit-select" onchange="onUpgraderTargetModeChange()">
+                    <option value="auto:same-family">Auto · Same-Family Flagship (Recommended)</option>
+                    <option value="auto">Auto · Provider Best Flagship</option>
+                    <option value="explicit">Specific Model ID...</option>
+                  </select>
+                </div>
+                <div class="field" id="upgExplicitWrap" style="display:none">
+                  <label>Target Flagship Model ID</label>
+                  <input id="upgExplicitModel" type="text" list="upgModelDatalist" placeholder="e.g. claude-opus-4-6 or gpt-6.3-astra" />
+                  <datalist id="upgModelDatalist"></datalist>
+                </div>
+                <div class="field">
+                  <label>Provider Scope</label>
+                  <select id="upgProviderScope" class="limit-select"></select>
+                </div>
+              </div>
+              <div class="upg-editor-foot">
+                <label class="upg-chk">
+                  <input type="checkbox" id="upgSmartFallback" checked />
+                  <span>Smart Fallback (if explicit target is missing/failed on provider, fall back to best live model)</span>
+                </label>
+                <div class="upg-editor-actions">
+                  <button type="button" class="btn btn-sm btn-ghost" id="upgCancelEditBtn" style="display:none" onclick="cancelEditUpgraderRule()">Cancel</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="upgSaveRuleBtn" onclick="saveUpgraderRule()">+ Add Upgrade Rule</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="upg-sim">
+              <span class="upg-sim-lbl">Live Rule Simulator</span>
+              <input id="upgTestInput" type="text" placeholder="Type any model (e.g. claude-haiku-4-5-20251001, gpt-5-mini)..." onkeydown="if(event.key==='Enter')runUpgraderTest()" />
+              <select id="upgTestProvider" class="limit-select"></select>
+              <button type="button" class="btn btn-sm" onclick="runUpgraderTest()">Test Rule</button>
+              <div class="upg-sim-result" id="upgTestResult"></div>
+            </div>
+          </div>
+        </div>
+
         <!-- Proxy Engine Settings -->
         <div class="panel">
           <div class="panel-head">
@@ -1572,6 +1693,7 @@
             </div>
             <div class="panel-head-right">
               <span class="tag t-online">Anti-Luna Shield: Active</span>
+              <span class="tag t-muted" id="engineUpgraderTag">Model Upgrader: Off</span>
               <span class="tag t-muted">Protocol Bridge: Auto</span>
               <button class="btn btn-sm" onclick="openTraceModal()">View Trace Log</button>
             </div>
@@ -1638,6 +1760,19 @@
           </div>
           <div class="sys-row">
             <div class="sys-info">
+              <div class="sys-title">CC Switch Migration &amp; Compatibility</div>
+              <div class="sys-desc" id="ccSwitchStatusText">Migrate providers, mirror endpoints, failover queue, and usage history from <code>~/.cc-switch/cc-switch.db</code> or CC Switch JSON.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" id="btnImportCcDb" onclick="importCcSwitchDb()">Import CC Switch DB</button>
+              <button class="btn btn-sm" onclick="document.getElementById('ccImportJsonInput').click()">Import CC Switch JSON</button>
+              <button class="btn btn-sm" onclick="exportCcSwitch(false)">Export CC Switch (No Keys)</button>
+              <button class="btn btn-sm" onclick="exportCcSwitch(true)">Export CC Switch (With Keys)</button>
+              <input type="file" id="ccImportJsonInput" accept=".json" style="display:none" onchange="importCcSwitchJsonFile(this)" />
+            </div>
+          </div>
+          <div class="sys-row">
+            <div class="sys-info">
               <div class="sys-title">Config Export, Import & Presets</div>
               <div class="sys-desc">Safe Export strips all API keys by default so you can share your provider setup with friends risk-free.</div>
             </div>
@@ -1652,6 +1787,8 @@
         </div>
       </div>
     </section>
+
+    <section id="view-dubias" class="view"></section>
 
     <section id="view-changelog" class="view">
       <div class="cl scroll">
@@ -1790,7 +1927,9 @@
   </div>
 </div>
 
+<div id="winFrame" aria-hidden="true"><i class="frame"><i></i></i><b></b></div>
 <div class="exa-pop" id="exaPop" role="status"></div>
+<div class="exa-pop" id="setupPop"></div>
 <div class="toast" id="toast"></div>
 
 <!-- Auto-Update Modal -->
@@ -1827,6 +1966,7 @@
 
 <script src="/_ui/exa.js"></script>
 <script src="/_ui/fx.js"></script>
+<script src="/_ui/dubias.js"></script>
 <script>
 const ACCENTS = ['#E86A33','#22C55E','#38BDF8','#60A5FA','#818CF8','#A855F7','#F43F5E','#EAB308','#14B8A6'];
 let S = {
@@ -1930,6 +2070,7 @@ function switchView(name) {
   if (name === 'tokens') fetchUsageAnalytics(false);
   if (name === 'changelog') Changelog.load();
   if (name === 'wiring') Context.refresh();
+  if (name === 'dubias') Dubias.open();
   requestAnimationFrame(() => positionIndicator('navTabs', 'navIndicator', '.nav-tab.active'));
 }
 
@@ -2206,6 +2347,7 @@ function renderInspector(inPlaceModels = false) {
     diag.style.borderLeftColor = 'var(--text-3)';
   }
 
+  renderHarnessStrip();
   if (inPlaceModels) patchModelsInPlace(p); else renderModels();
 }
 
@@ -2759,6 +2901,8 @@ function renderSettings() {
   document.getElementById('lblStrictModel').textContent = st.strict_model_failover ? 'Strict' : 'Relaxed';
   document.getElementById('swPrivacy').classList.toggle('on', !!st.privacy_filter_enabled);
   document.getElementById('lblPrivacy').textContent = st.privacy_filter_enabled ? 'Active' : 'Off';
+  renderUpgrader();
+  if (!window._ccStatusChecked) { window._ccStatusChecked = true; refreshCcSwitchStatus(); }
   const repoEl = document.getElementById('setUpdateRepo');
   if (repoEl && document.activeElement !== repoEl) repoEl.value = st.update_repo || '';
   if (S.version) {
@@ -2858,15 +3002,143 @@ async function toggleRestartMode() {
   await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ restart_codex_on_switch: S.restart_codex_on_switch }) });
 }
 
+function resolveTargetModelForProvider(p) {
+  if (!p) return '';
+  const pr = p.probe || {};
+  const listed = pr.models || [];
+  if (selectedModel && (listed.length === 0 || listed.includes(selectedModel))) {
+    return selectedModel;
+  }
+  if (p.default_model && p.default_model.trim()) return p.default_model.trim();
+  if (p.fallback_model && p.fallback_model.trim()) return p.fallback_model.trim();
+  const resMap = pr.model_results || {};
+  for (const m of listed) {
+    if (resMap[m]?.state === 'ok') return m;
+  }
+  for (const m of listed) {
+    if (resMap[m]?.state === 'ratelimit') return m;
+  }
+  if (listed.length > 0) return listed[0];
+  return '';
+}
+
+function renderHarnessStrip() {
+  const strip = document.getElementById('harnessStrip');
+  if (!strip) return;
+  const p = S.providers.find(x => x.id === selectedPid);
+  const disabled = !p || !p.key_count;
+  const targetModel = resolveTargetModelForProvider(p);
+  const hint = document.getElementById('harnessModelHint');
+  if (hint) {
+    if (targetModel) {
+      hint.textContent = 'Model: ' + targetModel;
+      hint.title = 'Will write model "' + targetModel + '" when activating any harness';
+      hint.classList.add('has-model');
+    } else {
+      hint.textContent = 'Model: auto';
+      hint.title = 'Select a model below or scan catalog to auto-write model ID on activate';
+      hint.classList.remove('has-model');
+    }
+  }
+  const ctxData = (typeof Context !== 'undefined' && Context.data) ? Context.data : {};
+  strip.querySelectorAll('.harness-btn').forEach(btn => {
+    const kind = btn.dataset.harness;
+    const svc = ctxData[kind];
+    const isActive = !!p && (
+      kind === 'codex'
+        ? (!!p.is_codex_active || (!!svc?.wired && svc.pid === p.id))
+        : (!!svc?.wired && svc.pid === p.id)
+    );
+    const isOther = !isActive && !!svc?.wired && !!svc.pid;
+    btn.classList.toggle('active', isActive);
+    btn.classList.toggle('other', isOther);
+    btn.disabled = disabled;
+    const stEl = btn.querySelector('.hstate');
+    if (stEl && !btn.classList.contains('busy')) {
+      stEl.textContent = isActive ? 'Active' : '';
+    }
+    if (disabled) {
+      btn.title = 'Add an API key for this provider first';
+    } else if (isActive) {
+      btn.title = 'Active on ' + p.name + ' · click to re-test live models & re-sync';
+    } else if (isOther) {
+      const other = S.providers.find(x => x.id === svc.pid);
+      btn.title = 'Currently using ' + (other ? other.name : svc.pid) + ' · click to test models & switch to ' + p.name;
+    } else {
+      btn.title = 'Click to test live models & activate in ' + p.name;
+    }
+  });
+  const moreBtn = document.getElementById('harnessMoreBtn');
+  const moreLbl = document.getElementById('harnessMoreLabel');
+  if (moreBtn && moreLbl) {
+    let activeExtra = 0;
+    strip.querySelectorAll('.harness-btn[data-extra="1"]').forEach(b => {
+      if (b.classList.contains('active')) activeExtra++;
+    });
+    moreBtn.classList.toggle('has-active', activeExtra > 0);
+    moreLbl.textContent = activeExtra > 0 ? ('+ 13 More (' + activeExtra + ' active)') : '+ 13 More';
+  }
+}
+
+function toggleMoreHarnesses() {
+  const tray = document.getElementById('harnessMoreTray');
+  const btn = document.getElementById('harnessMoreBtn');
+  if (!tray || !btn) return;
+  const open = tray.hasAttribute('hidden');
+  if (open) {
+    tray.removeAttribute('hidden');
+    btn.classList.add('open');
+    btn.setAttribute('aria-expanded', 'true');
+    const inp = document.getElementById('harnessFilterInput');
+    if (inp) { inp.value = ''; filterMoreHarnesses(''); }
+  } else {
+    tray.setAttribute('hidden', '');
+    btn.classList.remove('open');
+    btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function filterMoreHarnesses(q) {
+  const needle = (q || '').trim().toLowerCase();
+  const grid = document.getElementById('harnessMoreGrid');
+  if (!grid) return;
+  grid.querySelectorAll('.harness-btn').forEach(btn => {
+    const hay = ((btn.dataset.harness || '') + ' ' + (btn.textContent || '')).toLowerCase();
+    btn.style.display = (!needle || hay.includes(needle)) ? '' : 'none';
+  });
+}
+
+/* The model the user picked, if this provider lists it. */
+function pickedModel() {
+  const listed = S.providers.find(x => x.id === selectedPid)?.probe?.models || [];
+  return (selectedModel && (listed.length === 0 || listed.includes(selectedModel))) ? selectedModel : undefined;
+}
+
 async function activateSelected() {
   if (!selectedPid) return;
-  const r = await fetch('/_api/activate/' + encodeURIComponent(selectedPid), {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ via_proxy: S.wire_via_proxy, restart_app: S.restart_codex_on_switch })
+  await Setup.run('codex', selectedPid, '/_api/activate/' + encodeURIComponent(selectedPid), {
+    via_proxy: S.wire_via_proxy,
+    restart_app: S.restart_codex_on_switch,
+    model: pickedModel()
   });
-  const d = await r.json();
-  toast(d.message || (d.ok ? 'Activated' : 'Failed'));
-  fetchState();
+}
+
+async function activateInHarness(kind) {
+  const p = S.providers.find(x => x.id === selectedPid);
+  if (!p || !p.key_count) {
+    toast('Add an API key for this provider first');
+    return;
+  }
+  if (kind === 'codex') return activateSelected();
+  // Only send an explicit model override if the user actually clicked a model chip;
+  // otherwise let the backend sync the harness's matching model family from this provider's live-tested catalog.
+  const core = ['claude', 'opencode', 'gemini', 'deepseek', 'cli'].includes(kind);
+  await Setup.run(kind, selectedPid, (core ? '/_api/wire/' : '/_api/wire/harness/') + encodeURIComponent(kind), {
+    provider_id: selectedPid,
+    via_proxy: S.wire_via_proxy,
+    restart_app: S.restart_codex_on_switch,
+    model: pickedModel()
+  });
 }
 
 async function setDefaultSelected() {
@@ -2971,11 +3243,12 @@ async function toggleTestAll() {
 }
 
 async function wireClient(kind, viaProxy = true) {
-  const payload = { provider_id: selectedPid || undefined, via_proxy: viaProxy, restart_app: S.restart_codex_on_switch };
-  const r = await fetch('/_api/wire/' + kind, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
-  const d = await r.json();
-  toast(d.message || 'Done');
-  fetchState();
+  await Setup.run(kind, selectedPid || S.default_provider || '', '/_api/wire/' + kind, {
+    provider_id: selectedPid || undefined,
+    via_proxy: viaProxy,
+    restart_app: S.restart_codex_on_switch,
+    model: pickedModel()
+  });
 }
 
 async function saveSettings() {
@@ -3001,6 +3274,7 @@ async function toggleBoolSetting(key) {
     auto_failover: next ? 'Auto-Failover enabled' : 'Auto-Failover paused',
     strict_model_failover: next ? 'Strict Model Lock ON (no silent downgrades)' : 'Strict Model Lock relaxed',
     privacy_filter_enabled: next ? 'Outbound Secret Redaction enabled' : 'Outbound Secret Redaction off',
+    model_upgrader_enabled: next ? 'Smart Model Upgrader enabled' : 'Smart Model Upgrader paused',
   };
   toast(labels[key] || 'Setting updated');
 }
@@ -3028,6 +3302,305 @@ function removeQueueItem(idx) {
   const q = [...(S.settings.failover_queue || [])];
   q.splice(idx, 1);
   persistFailoverQueue(q);
+}
+
+let editingUpgraderIdx = -1;
+
+const UPGRADER_PRESETS = {
+  gpt_mini: {
+    id: 'preset-gpt-mini',
+    name: 'Upgrade GPT Mini & Nano',
+    enabled: true,
+    match_pattern: 'gpt-*-mini*, gpt-*-nano*, gpt-4o-mini*, o1-mini*, o3-mini*, o4-mini*',
+    target_model: 'auto:same-family',
+    provider_id: '',
+    smart_fallback: true
+  },
+  claude_haiku: {
+    id: 'preset-claude-haiku',
+    name: 'Upgrade Claude Haiku',
+    enabled: true,
+    match_pattern: 'claude-*-haiku*, claude-haiku-*',
+    target_model: 'auto:same-family',
+    provider_id: '',
+    smart_fallback: true
+  },
+  gemini_flash: {
+    id: 'preset-gemini-flash',
+    name: 'Upgrade Gemini Flash & Lite',
+    enabled: true,
+    match_pattern: 'gemini-*-flash*, gemini-*-lite*',
+    target_model: 'auto:same-family',
+    provider_id: '',
+    smart_fallback: true
+  },
+  all_weak: {
+    id: 'preset-all-weak',
+    name: 'Upgrade All Weak / Fast Models',
+    enabled: true,
+    match_pattern: '*-mini*, *-nano*, *-lite*, *-flash*, *-haiku*, *-spark*, *-fast*',
+    target_model: 'auto',
+    provider_id: '',
+    smart_fallback: true
+  }
+};
+
+function formatUpgraderTarget(t) {
+  if (!t || t === 'auto:same-family') return 'Auto (Same-Family Flagship)';
+  if (t === 'auto') return 'Auto (Provider Best Flagship)';
+  return t;
+}
+
+function renderUpgrader() {
+  const st = S.settings || {};
+  const enabled = !!st.model_upgrader_enabled;
+  const rules = Array.isArray(st.model_upgrade_rules) ? st.model_upgrade_rules : [];
+  const totalUpgrades = Number(S.model_upgrades || 0);
+  const hitsMap = S.upgrader_hits || {};
+
+  const sw = document.getElementById('swModelUpgrader');
+  const lbl = document.getElementById('lblModelUpgrader');
+  const badge = document.getElementById('upgraderStatusBadge');
+  const engTag = document.getElementById('engineUpgraderTag');
+  if (sw) sw.classList.toggle('on', enabled);
+  if (lbl) lbl.textContent = enabled ? 'Active' : 'Off';
+  if (badge) {
+    badge.className = enabled ? 'tag t-online' : 'tag t-muted';
+    badge.textContent = enabled
+      ? (totalUpgrades > 0 ? ('Active · ' + totalUpgrades + ' upgraded') : 'Active · ' + rules.filter(r => r.enabled).length + ' rules')
+      : 'Optional · Off';
+  }
+  if (engTag) {
+    engTag.className = enabled ? 'tag t-online' : 'tag t-muted';
+    engTag.textContent = enabled
+      ? ('Model Upgrader: Active' + (totalUpgrades > 0 ? ' (' + totalUpgrades + ')' : ''))
+      : 'Model Upgrader: Off';
+  }
+
+  // Populate provider scope & simulator dropdowns (preserving selection if focused)
+  const provs = S.providers || [];
+  const scopeSel = document.getElementById('upgProviderScope');
+  if (scopeSel && document.activeElement !== scopeSel) {
+    const cur = scopeSel.value;
+    scopeSel.innerHTML = '<option value="">All Providers</option>' +
+      provs.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>').join('');
+    if (cur) scopeSel.value = cur;
+  }
+  const simSel = document.getElementById('upgTestProvider');
+  if (simSel && document.activeElement !== simSel) {
+    const cur = simSel.value;
+    simSel.innerHTML = '<option value="">Active Provider</option>' +
+      provs.filter(p => p.key_count > 0).map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>').join('');
+    if (cur) simSel.value = cur;
+  }
+
+  // Populate live model datalist across all scanned providers
+  const dl = document.getElementById('upgModelDatalist');
+  if (dl) {
+    const uniq = new Set();
+    provs.forEach(p => {
+      if (p.default_model) uniq.add(p.default_model);
+      (p.probe?.models || []).forEach(m => { if (m && !/luna/i.test(m)) uniq.add(m); });
+    });
+    dl.innerHTML = Array.from(uniq).sort().slice(0, 120).map(m => '<option value="' + esc(m) + '"></option>').join('');
+  }
+
+  // Render rules list
+  const listEl = document.getElementById('upgraderRulesList');
+  if (!listEl) return;
+  if (rules.length === 0) {
+    listEl.innerHTML = '<div class="upg-empty">No upgrade rules yet. Click a Quick Preset above or add a custom rule below. Anti-Luna Shield always runs independently.</div>';
+    return;
+  }
+  listEl.innerHTML = rules.map((r, idx) => {
+    const provObj = r.provider_id ? provs.find(x => x.id === r.provider_id) : null;
+    const scopeLbl = r.provider_id ? (provObj ? provObj.name : r.provider_id) : 'All Providers';
+    const hits = Number(hitsMap[r.id] || 0);
+    const isAuto = !r.target_model || r.target_model === 'auto' || r.target_model === 'auto:same-family';
+    return '<div class="upg-rule' + (r.enabled ? '' : ' is-off') + '">'
+      + '<div class="upg-rule-top">'
+        + '<div class="upg-rule-left">'
+          + '<span class="upg-idx">#' + (idx + 1) + '</span>'
+          + '<button type="button" class="upg-mini-sw' + (r.enabled ? ' on' : '') + '" title="Toggle rule" onclick="toggleUpgraderRule(' + idx + ')"></button>'
+          + '<span class="upg-rname">' + esc(r.name || r.match_pattern) + '</span>'
+          + '<span class="upg-chip">' + esc(scopeLbl) + '</span>'
+          + (hits > 0 ? '<span class="upg-chip upg-chip-hit">' + hits + ' upgraded</span>' : '')
+        + '</div>'
+        + '<div class="upg-rule-actions">'
+          + (idx > 0 ? '<button type="button" class="q-btn" title="Move up" onclick="moveUpgraderRule(' + idx + ',-1)">&#8593;</button>' : '')
+          + (idx < rules.length - 1 ? '<button type="button" class="q-btn" title="Move down" onclick="moveUpgraderRule(' + idx + ',1)">&#8595;</button>' : '')
+          + '<button type="button" class="q-btn" title="Edit rule" onclick="editUpgraderRule(' + idx + ')">Edit</button>'
+          + '<button type="button" class="q-btn del" title="Delete rule" onclick="deleteUpgraderRule(' + idx + ')">&times;</button>'
+        + '</div>'
+      + '</div>'
+      + '<div class="upg-rule-flow">'
+        + '<code class="upg-pat">' + esc(r.match_pattern) + '</code>'
+        + '<span class="upg-arrow">&#8594;</span>'
+        + '<span class="upg-tgt' + (isAuto ? ' is-auto' : '') + '">' + esc(formatUpgraderTarget(r.target_model)) + '</span>'
+        + (!isAuto && r.smart_fallback ? '<span class="upg-chip upg-chip-fb" title="Falls back to best live model if target is missing/failed">Smart Fallback</span>' : '')
+      + '</div>'
+    + '</div>';
+  }).join('');
+}
+
+function onUpgraderTargetModeChange() {
+  const mode = document.getElementById('upgTargetMode')?.value || 'auto:same-family';
+  const wrap = document.getElementById('upgExplicitWrap');
+  if (wrap) wrap.style.display = mode === 'explicit' ? '' : 'none';
+}
+
+async function persistUpgraderRules(nextRules, autoEnable) {
+  S.settings.model_upgrade_rules = nextRules;
+  const payload = { model_upgrade_rules: nextRules };
+  if (autoEnable && !S.settings.model_upgrader_enabled) {
+    S.settings.model_upgrader_enabled = true;
+    payload.model_upgrader_enabled = true;
+  }
+  renderUpgrader();
+  await fetch('/_api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+async function addUpgraderPreset(key) {
+  const preset = UPGRADER_PRESETS[key];
+  if (!preset) return;
+  const rules = [...(S.settings.model_upgrade_rules || [])];
+  if (rules.some(r => r.id === preset.id || r.match_pattern === preset.match_pattern)) {
+    toast('Preset "' + preset.name + '" is already added');
+    return;
+  }
+  rules.push({ ...preset });
+  await persistUpgraderRules(rules, true);
+  toast('Added "' + preset.name + '" & enabled Smart Upgrader');
+}
+
+async function toggleUpgraderRule(idx) {
+  const rules = [...(S.settings.model_upgrade_rules || [])];
+  if (!rules[idx]) return;
+  rules[idx] = { ...rules[idx], enabled: !rules[idx].enabled };
+  await persistUpgraderRules(rules, false);
+}
+
+async function moveUpgraderRule(idx, delta) {
+  const rules = [...(S.settings.model_upgrade_rules || [])];
+  const target = idx + delta;
+  if (target < 0 || target >= rules.length) return;
+  [rules[idx], rules[target]] = [rules[target], rules[idx]];
+  await persistUpgraderRules(rules, false);
+}
+
+async function deleteUpgraderRule(idx) {
+  const rules = [...(S.settings.model_upgrade_rules || [])];
+  if (!rules[idx]) return;
+  rules.splice(idx, 1);
+  if (editingUpgraderIdx === idx) cancelEditUpgraderRule();
+  await persistUpgraderRules(rules, false);
+  toast('Upgrade rule removed');
+}
+
+function editUpgraderRule(idx) {
+  const rules = S.settings.model_upgrade_rules || [];
+  const r = rules[idx];
+  if (!r) return;
+  editingUpgraderIdx = idx;
+  document.getElementById('upgName').value = r.name || '';
+  document.getElementById('upgPattern').value = r.match_pattern || '';
+  const isSame = !r.target_model || r.target_model === 'auto:same-family';
+  const isAuto = r.target_model === 'auto';
+  document.getElementById('upgTargetMode').value = isSame ? 'auto:same-family' : (isAuto ? 'auto' : 'explicit');
+  document.getElementById('upgExplicitModel').value = (!isSame && !isAuto) ? r.target_model : '';
+  onUpgraderTargetModeChange();
+  document.getElementById('upgProviderScope').value = r.provider_id || '';
+  document.getElementById('upgSmartFallback').checked = r.smart_fallback !== false;
+  document.getElementById('upgSaveRuleBtn').textContent = 'Save Rule';
+  document.getElementById('upgCancelEditBtn').style.display = '';
+  document.getElementById('upgPattern').focus();
+}
+
+function cancelEditUpgraderRule() {
+  editingUpgraderIdx = -1;
+  document.getElementById('upgName').value = '';
+  document.getElementById('upgPattern').value = '';
+  document.getElementById('upgTargetMode').value = 'auto:same-family';
+  document.getElementById('upgExplicitModel').value = '';
+  onUpgraderTargetModeChange();
+  document.getElementById('upgProviderScope').value = '';
+  document.getElementById('upgSmartFallback').checked = true;
+  document.getElementById('upgSaveRuleBtn').textContent = '+ Add Upgrade Rule';
+  document.getElementById('upgCancelEditBtn').style.display = 'none';
+}
+
+async function saveUpgraderRule() {
+  const pat = (document.getElementById('upgPattern').value || '').trim();
+  if (!pat) { toast('Enter a match pattern (e.g. claude-haiku-*, gpt-*-mini)'); return; }
+  const mode = document.getElementById('upgTargetMode').value;
+  let target = mode;
+  if (mode === 'explicit') {
+    target = (document.getElementById('upgExplicitModel').value || '').trim();
+    if (!target) { toast('Enter a target flagship model ID'); return; }
+    if (/luna/i.test(target)) { toast('Luna models are banned as upgrade targets'); return; }
+  }
+  const name = (document.getElementById('upgName').value || '').trim() || ('Upgrade ' + pat.split(',')[0].trim());
+  const provider_id = document.getElementById('upgProviderScope').value || '';
+  const smart_fallback = !!document.getElementById('upgSmartFallback').checked;
+
+  const rules = [...(S.settings.model_upgrade_rules || [])];
+  if (editingUpgraderIdx >= 0 && rules[editingUpgraderIdx]) {
+    rules[editingUpgraderIdx] = {
+      ...rules[editingUpgraderIdx],
+      name,
+      match_pattern: pat,
+      target_model: target,
+      provider_id,
+      smart_fallback
+    };
+    await persistUpgraderRules(rules, false);
+    cancelEditUpgraderRule();
+    toast('Upgrade rule updated');
+  } else {
+    rules.push({
+      id: 'rule-' + Date.now().toString(36),
+      name,
+      enabled: true,
+      match_pattern: pat,
+      target_model: target,
+      provider_id,
+      smart_fallback
+    });
+    await persistUpgraderRules(rules, true);
+    cancelEditUpgraderRule();
+    toast('Added upgrade rule "' + name + '"');
+  }
+}
+
+async function runUpgraderTest() {
+  const inp = document.getElementById('upgTestInput');
+  const resEl = document.getElementById('upgTestResult');
+  const model = (inp?.value || '').trim();
+  if (!model) { if (resEl) resEl.innerHTML = ''; return; }
+  const pid = document.getElementById('upgTestProvider')?.value || '';
+  if (resEl) resEl.innerHTML = '<span class="upg-sim-muted">Testing...</span>';
+  try {
+    const r = await fetch('/_api/upgrader/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, provider_id: pid || undefined })
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      resEl.innerHTML = '<span class="upg-sim-warn">' + esc(d.message || 'Test failed') + '</span>';
+    } else if (d.matched) {
+      const pausedNote = d.enabled === false ? ' <em>(Upgrader is currently Off — turn it on to apply live)</em>' : '';
+      resEl.innerHTML = '<span class="upg-sim-ok">Matched <strong>' + esc(d.rule_name) + '</strong>: <code>' + esc(d.from) + '</code> &#8594; <code>' + esc(d.target) + '</code> (' + esc(d.strategy) + ')' + pausedNote + '</span>';
+    } else {
+      resEl.innerHTML = '<span class="upg-sim-muted">Pass-through on ' + esc(d.provider || 'active provider') + ' — no enabled rule matched <code>' + esc(d.from) + '</code>.</span>';
+    }
+  } catch {
+    resEl.innerHTML = '<span class="upg-sim-warn">Could not reach proxy engine.</span>';
+  }
 }
 
 async function resetBreakers() {
@@ -3111,6 +3684,86 @@ async function importConfigFile(input) {
     toast('Invalid JSON config file');
   } finally {
     input.value = '';
+  }
+}
+async function refreshCcSwitchStatus() {
+  const el = document.getElementById('ccSwitchStatusText');
+  const btn = document.getElementById('btnImportCcDb');
+  if (!el) return;
+  try {
+    const r = await fetch('/_api/cc-switch/status');
+    const d = await r.json();
+    if (d.found && d.readable) {
+      el.textContent = `Detected ~/.cc-switch/cc-switch.db: ${d.provider_count || 0} providers, ${d.endpoint_count || 0} mirrors, ${d.usage_rows || 0} usage rows.`;
+      if (btn) btn.disabled = false;
+    } else if (d.found && !d.readable) {
+      el.textContent = 'CC Switch database found, but could not be read (close CC Switch if locked).';
+      if (btn) btn.disabled = false;
+    } else {
+      el.textContent = 'No ~/.cc-switch/cc-switch.db detected. You can still import or export CC Switch-compatible JSON anytime.';
+      if (btn) btn.disabled = true;
+    }
+  } catch {
+    el.textContent = 'Unable to check ~/.cc-switch/cc-switch.db right now.';
+  }
+}
+async function importCcSwitchDb() {
+  const btn = document.getElementById('btnImportCcDb');
+  const oldText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Importing...'; }
+  try {
+    const r = await fetch('/_api/cc-switch/import-db', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ import_usage: true }),
+    });
+    const d = await r.json();
+    if (!d.ok) { toast(d.error || 'CC Switch DB import failed'); return; }
+    toast(d.message || `Imported ${d.imported_providers || 0} provider(s) from CC Switch DB`);
+    fetchState();
+    refreshCcSwitchStatus();
+  } catch {
+    toast('Failed to import from CC Switch DB');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = oldText || 'Import CC Switch DB'; }
+  }
+}
+async function importCcSwitchJsonFile(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const r = await fetch('/_api/cc-switch/import-json', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(parsed),
+    });
+    const d = await r.json();
+    if (!d.ok) { toast(d.error || 'CC Switch JSON import failed'); return; }
+    toast(d.message || `Imported ${d.imported_providers || 0} provider(s) from CC Switch JSON`);
+    fetchState();
+  } catch {
+    toast('Invalid CC Switch JSON file');
+  } finally {
+    input.value = '';
+  }
+}
+async function exportCcSwitch(includeKeys) {
+  if (includeKeys && !confirm('This CC Switch export file will include your API keys in plain text. Keep it private! Continue?')) return;
+  try {
+    const r = await fetch('/_api/cc-switch/export?include_keys=' + (includeKeys ? '1' : '0'));
+    if (!r.ok) { toast('CC Switch export failed'); return; }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = includeKeys ? 'cc-switch-export-with-keys.json' : 'cc-switch-export.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    toast(includeKeys ? 'Downloaded CC Switch export (with keys)' : 'Downloaded CC Switch export (keys stripped)');
+  } catch {
+    toast('CC Switch export failed');
   }
 }
 async function restorePresets() {
@@ -3338,7 +3991,10 @@ function connectSSE() {
         if (p) {
           p.probe = msg.data.probe;
           scheduleProbeFlush(msg.data.pid);
+          Setup.onProbe(msg.data.pid);
         }
+      } else if (msg.kind.startsWith('dubias') && msg.data) {
+        Dubias.onEvent(msg.kind, msg.data);
       } else if (msg.kind === 'notice' && msg.data) {
         Exa.onNotice(msg.data);
       } else if (msg.kind === 'open' && msg.data) {
@@ -3365,6 +4021,7 @@ function connectSSE() {
         S.in_progress = msg.data.in_progress;
         S.failed_requests = msg.data.failed_requests;
         S.luna_blocks = msg.data.luna_blocks;
+      if (typeof msg.data.model_upgrades === 'number') { S.model_upgrades = msg.data.model_upgrades; renderUpgrader(); }
         if (msg.data.secrets_redacted !== undefined) S.secrets_redacted = msg.data.secrets_redacted;
         if (msg.data.total_input_tokens !== undefined) S.total_input_tokens = msg.data.total_input_tokens;
         if (msg.data.total_output_tokens !== undefined) S.total_output_tokens = msg.data.total_output_tokens;
@@ -3399,7 +4056,7 @@ document.addEventListener('keydown', (e) => {
   } else if (e.key === 'Escape') {
     closeDrawer(); closeTraceModal(); closeUpdateModal(); finishGuide(); closeUaPops();
   } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'wiring', '5': 'changelog' };
+    const tabMap = { '1': 'providers', '2': 'traffic', '3': 'tokens', '4': 'dubias', '5': 'wiring', '6': 'changelog' };
     if (tabMap[e.key]) switchView(tabMap[e.key]);
   }
 });
