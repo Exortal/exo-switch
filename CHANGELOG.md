@@ -1,5 +1,41 @@
 # Changelog
 
+## v2.0.2 | 2026-12-25 | Stealth Anti-Detect Proxy & Runaway Reasoning Guard
+
+Hardens upstream proxy traffic so strict relays see clean, native client requests out of the box, and stops runaway upstream reasoning loops before they freeze Codex.
+
+### New
+- **Stealth Protection (ON by default for all providers)**: Native HTTP/2 (`h2`) negotiation, `gzip`/`brotli` compression, JSON key-order preservation (`preserve_order`), real client `User-Agent` passthrough & caching, single-auth header parity (`Authorization` vs `x-api-key`), pinned primary key (no multi-key polling), capped retries, and zero silent cross-protocol conversion on `400` errors
+- **Runaway Reasoning Loop Guard**: Detects stuck Responses SSE streams emitting 96+ consecutive empty, identical-length encrypted reasoning items within 30s and aborts cleanly with an SSE error frame—no partial-response retries, protecting Codex session history from multi-megabyte bloat
+
+### Fixed
+- Preserved real `claude-cli/...` User-Agent instead of overwriting it with Chrome UA on Anthropic requests
+- Preserved outbound `Content-Encoding` header for compressed client requests while stripping proxy-identifying headers (`x-forwarded-*`, `via`, `forwarded`)
+- Cleaned up probe, balance, speedtest, and verify-identity headers (removed `originator`/`session_id` leaks on Anthropic probes and added cached real User-Agent everywhere)
+- Prevented stale cached probe failures from blocking `Wire Via Proxy` in Stealth Mode
+
+## v2.0.1 | 2026-12-25 | Dubias Model Check & Faster Proxy
+
+Check whether a provider really gives you the model it claims, plus a much faster proxy.
+
+### New
+- **Dubias page**: tests a model's fingerprint, by hand or automatically, with a history and a report picture you can copy
+- **Prompt test** with drawings side by side, and buttons that open the live pelican results on mozhenzhen.com
+- **Exa pop-up** that shows each model being checked before a tool is wired
+- **Hide my provider in pictures** option for shared reports
+- **New mascots** and a glow around the window while Exo is working
+
+### Improved
+- **No forced wait between requests**, and many requests can run at the same time
+- **More provider errors are retried**, including 408 and 520 to 530
+- **Faster sign of life** when a provider is slow to answer
+
+### Fixed
+- **Codex tools now run on chat-only providers**
+- **Answers that get cut off** are reported as failed instead of finished
+- **CC Switch import**
+- **Requests coming from other websites are refused**. Using your own domain name? Add it to `EXO_ALLOWED_HOSTS`
+
 ## v2.0.0 | 2026-12-24 | Native Tauri Desktop, Live Traffic Map & Full-App Installer
 
 A ground-up evolution of Exo Switch: native desktop window, live token routing & world map, concurrent multi-stream proxy, Exa Anti-Luna overlay, new v2.0 brand identity, and a one-click Windows installer with full-app silent updates.

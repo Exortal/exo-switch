@@ -101,6 +101,12 @@ fn push(mood: &'static str, title: String, body: String, pid: &str, group: Strin
     state.emit_event("notice", data);
 }
 
+/// The window finished something while the user was elsewhere.
+pub fn say(good: bool, title: &str, body: &str, pid: &str) {
+    let cut = |s: &str, max: usize| s.chars().take(max).collect::<String>();
+    push(if good { "good" } else { "bad" }, cut(title, 90), cut(body, 300), pid, String::new());
+}
+
 pub fn snapshot() -> Value {
     let notices: Vec<Notice> = list().lock().map(|l| l.iter().cloned().collect()).unwrap_or_default();
     json!({ "ok": true, "notices": notices, "checking": CHECKING.load(Ordering::Relaxed) })

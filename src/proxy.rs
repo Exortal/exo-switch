@@ -25,7 +25,45 @@ static CLAUDE_ALIAS_MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::ne
 static CLAUDE_DOT_RE: OnceLock<Regex> = OnceLock::new();
 
 fn claude_alias_map() -> &'static Mutex<HashMap<String, String>> {
-    CLAUDE_ALIAS_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    CLAUDE_ALIAS_MAP.get_or_init(|| {
+        let mut initial = HashMap::new();
+        let path = crate::config::claude_desktop_aliases_path();
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(raw.trim_start_matches('\u{feff}')) {
+                initial = map;
+            }
+        }
+        Mutex::new(initial)
+    })
+}
+
+pub fn register_claude_model_aliases(aliases: &[(String, String)]) {
+    if let Ok(mut map) = claude_alias_map().lock() {
+        map.clear();
+        for (alias, upstream) in aliases {
+            let a = alias.trim();
+            let u = upstream.trim();
+            if !a.is_empty() && !u.is_empty() && a != u {
+                map.insert(a.to_string(), u.to_string());
+            }
+        }
+        if let Ok(body) = serde_json::to_string_pretty(&*map) {
+            let path = crate::config::claude_desktop_aliases_path();
+            let _ = crate::config::atomic_write_file(&path, format!("{}\n", body).as_bytes());
+        }
+    }
+}
+
+fn strip_one_m_suffix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.len() >= 4
+        && trimmed.is_char_boundary(trimmed.len() - 4)
+        && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]")
+    {
+        trimmed[..trimmed.len() - 4].trim_end()
+    } else {
+        trimmed
+    }
 }
 
 fn normalize_claude_model_id(raw_id: &str) -> String {
@@ -70,20 +108,72 @@ fn normalize_claude_models_json(raw: &Bytes) -> Bytes {
 }
 
 fn resolve_claude_model_alias(model: &str, body: Bytes) -> (String, Bytes) {
+    let base = strip_one_m_suffix(model);
     let mapped = claude_alias_map()
         .lock()
         .ok()
-        .and_then(|m| m.get(model).cloned());
+        .and_then(|m| m.get(model).or_else(|| m.get(base)).cloned());
     if let Some(upstream_id) = mapped {
         if upstream_id != model {
             let rewritten = rewrite_request_model(&body, &upstream_id);
             return (upstream_id, rewritten);
         }
     }
+    if base != model && !base.is_empty() {
+        let rewritten = rewrite_request_model(&body, base);
+        return (base.to_string(), rewritten);
+    }
     (model.to_string(), body)
 }
 
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_CODEX_UA: &str = "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64)";
+const DEFAULT_CLAUDE_UA: &str = "claude-cli/2.1.0 (external, cli)";
+
+fn observed_ua_store() -> &'static Mutex<(Option<String>, Option<String>, Option<String>)> {
+    static STORE: OnceLock<Mutex<(Option<String>, Option<String>, Option<String>)>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new((None, None, None)))
+}
+
+pub(crate) fn record_observed_ua(ua: &str) {
+    let trimmed = ua.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if let Ok(mut g) = observed_ua_store().lock() {
+        if low.contains("codex") {
+            g.0 = Some(trimmed.to_string());
+        } else if low.contains("claude") {
+            g.1 = Some(trimmed.to_string());
+        }
+        g.2 = Some(trimmed.to_string());
+    }
+}
+
+pub(crate) fn last_codex_ua() -> String {
+    observed_ua_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.0.clone())
+        .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
+}
+
+pub(crate) fn last_claude_ua() -> String {
+    observed_ua_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.1.clone())
+        .unwrap_or_else(|| DEFAULT_CLAUDE_UA.to_string())
+}
+
+pub(crate) fn last_any_ua() -> String {
+    observed_ua_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.2.clone().or_else(|| g.0.clone()).or_else(|| g.1.clone()))
+        .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
+}
 
 fn apply_anthropic_compat_headers(
     headers: &mut reqwest::header::HeaderMap,
@@ -94,14 +184,19 @@ fn apply_anthropic_compat_headers(
 ) {
     let bl = base_url.to_ascii_lowercase();
     let ml = model.to_ascii_lowercase();
-    let is_anth = eff_sub.eq_ignore_ascii_case("messages")
+    let is_anth = eff_sub.to_ascii_lowercase().starts_with("messages")
         || bl.contains("anthropic.com")
         || bl.contains("routixai")
         || ml.starts_with("claude");
     if !is_anth {
         return;
     }
-    if !api_key.is_empty() {
+    // Preserve single-auth parity: only inject x-api-key if Authorization was not sent
+    // (or when hitting official anthropic.com / routixai which expect x-api-key).
+    let needs_x_api_key = !headers.contains_key(reqwest::header::AUTHORIZATION)
+        || bl.contains("anthropic.com")
+        || bl.contains("routixai");
+    if needs_x_api_key && !api_key.is_empty() {
         if let Ok(hv) = reqwest::header::HeaderValue::from_str(api_key) {
             headers.insert("x-api-key", hv);
         }
@@ -112,10 +207,17 @@ fn apply_anthropic_compat_headers(
             reqwest::header::HeaderValue::from_static("2023-06-01"),
         );
     }
-    headers.insert(
-        reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static(CHROME_UA),
-    );
+    // Never overwrite a real client User-Agent (e.g. claude-cli/...) with Chrome UA.
+    if bl.contains("routixai") {
+        headers.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static(CHROME_UA),
+        );
+    } else if !headers.contains_key(reqwest::header::USER_AGENT) {
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&last_claude_ua()) {
+            headers.insert(reqwest::header::USER_AGENT, hv);
+        }
+    }
 }
 
 fn should_bridge_responses_error(status_u16: u16, err_lower: &str) -> bool {
@@ -148,7 +250,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
-const HOP_BY_HOP_HEADERS: &[&str] = &[
+const REQ_STRIP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+    "accept-encoding",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "via",
+];
+
+const RESP_STRIP_HEADERS: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -286,6 +407,7 @@ pub struct AppState {
     pub failed_requests: AtomicU64,
     pub total_errors: AtomicU64,
     pub luna_blocks: AtomicU64,
+    pub model_upgrades: AtomicU64,
     pub secrets_redacted: AtomicU64,
     pub total_input_tokens: AtomicU64,
     pub total_output_tokens: AtomicU64,
@@ -298,7 +420,6 @@ pub struct AppState {
 impl AppState {
     pub fn new(cfg: ProxyConfig) -> Arc<Self> {
         let client = reqwest::Client::builder()
-            .http1_only()
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(4)
@@ -352,6 +473,7 @@ impl AppState {
             failed_requests: AtomicU64::new(persisted.failed_requests),
             total_errors: AtomicU64::new(0),
             luna_blocks: AtomicU64::new(persisted.luna_blocks),
+            model_upgrades: AtomicU64::new(0),
             secrets_redacted: AtomicU64::new(persisted.secrets_redacted),
             total_input_tokens: AtomicU64::new(persisted.total_input_tokens),
             total_output_tokens: AtomicU64::new(persisted.total_output_tokens),
@@ -444,6 +566,9 @@ impl AppState {
         best.map(|(s, _, _)| s)
     }
 
+    /// Waits only while a provider has asked for a pause (see `pacer_backoff`).
+    /// Requests held back by it then go out one after another, a moment apart;
+    /// without a pause nothing waits, so parallel agents are not slowed down.
     pub async fn pacer_wait(&self, pid: &str) {
         let pacer = {
             let mut map = self.pacers.lock().unwrap();
@@ -451,15 +576,16 @@ impl AppState {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0.0)))
                 .clone()
         };
-        let mut next_ts = pacer.lock().await;
-        let now = now_secs();
-        if *next_ts > now {
-            let wait = (*next_ts - now).min(60.0);
-            tokio::time::sleep(safe_secs(wait)).await;
-            *next_ts = now_secs() + 1.5;
-        } else {
-            *next_ts = now_secs() + 0.15;
-        }
+        let wait = {
+            let mut until = pacer.lock().await;
+            let wait = *until - now_secs();
+            if wait <= 0.0 {
+                return;
+            }
+            *until += 0.1;
+            wait
+        };
+        tokio::time::sleep(safe_secs(wait.min(60.0))).await;
     }
 
     /// Pushes the per-provider pacer forward after a 429 so concurrent requests
@@ -624,6 +750,7 @@ impl AppState {
         self.total_actual_calls.store(0, Ordering::Relaxed);
         self.failed_requests.store(0, Ordering::Relaxed);
         self.luna_blocks.store(0, Ordering::Relaxed);
+        self.model_upgrades.store(0, Ordering::Relaxed);
         self.secrets_redacted.store(0, Ordering::Relaxed);
         self.total_input_tokens.store(0, Ordering::Relaxed);
         self.total_output_tokens.store(0, Ordering::Relaxed);
@@ -649,6 +776,7 @@ impl AppState {
                 "in_progress": self.in_progress.load(Ordering::Relaxed),
                 "failed_requests": 0,
                 "luna_blocks": 0,
+                "model_upgrades": 0,
                 "secrets_redacted": 0,
                 "total_input_tokens": 0,
                 "total_output_tokens": 0,
@@ -668,6 +796,7 @@ impl AppState {
                 "in_progress": self.in_progress.load(Ordering::Relaxed),
                 "failed_requests": self.failed_requests.load(Ordering::Relaxed),
                 "luna_blocks": self.luna_blocks.load(Ordering::Relaxed),
+                "model_upgrades": self.model_upgrades.load(Ordering::Relaxed),
                 "secrets_redacted": self.secrets_redacted.load(Ordering::Relaxed),
                 "total_input_tokens": self.total_input_tokens.load(Ordering::Relaxed),
                 "total_output_tokens": self.total_output_tokens.load(Ordering::Relaxed),
@@ -1448,29 +1577,97 @@ fn parse_429_delay_secs(
         }
     }
     let base = match rate_hits {
-        0 | 1 => 1.5,
-        2 => 3.0,
-        3 => 5.0,
-        4 => 7.0,
-        _ => 10.0,
+        0 | 1 => 0.6,
+        2 => 1.3,
+        3 => 3.0,
+        4 => 5.0,
+        _ => 8.0,
     };
-    let jitter = now_secs().fract().abs() * 0.8;
-    base + jitter
+    base * (0.8 + now_secs().fract().abs() * 0.4)
+}
+
+/// Answers that usually go away by themselves: timeouts, gateway errors,
+/// Cloudflare's 520-527 and 530, and "overloaded" (529).
+fn is_passing_error(status: u16) -> bool {
+    matches!(status, 408 | 425 | 500 | 502 | 503 | 504 | 520..=530)
+}
+
+/// Half a second, then double, five seconds at most. A little random, so
+/// parallel agents do not all come back at the same moment.
+fn retry_delay(attempt: usize) -> Duration {
+    let base = (0.5 * 2f64.powi(attempt.min(6) as i32)).min(5.0);
+    safe_secs(base * (0.75 + now_secs().fract().abs() * 0.5))
+}
+
+/// Cuts a stream into lines as bytes, so a character that is split between two
+/// chunks stays whole.
+#[derive(Default)]
+struct Lines(Vec<u8>);
+
+impl Lines {
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.0.extend_from_slice(chunk);
+        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
+        let rest = self.0.split_off(end + 1);
+        let whole = std::mem::replace(&mut self.0, rest);
+        String::from_utf8_lossy(&whole).lines().map(String::from).collect()
+    }
+    fn rest(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.0)).into_owned()
+    }
+}
+
+fn remember_format(pid: &str, model: &str, sub: &str, mode: BridgeMode) {
+    if mode != BridgeMode::None && sub.eq_ignore_ascii_case("responses") {
+        if let Ok(mut s) = spoken().lock() {
+            s.insert(format!("{pid} {model}"), mode);
+        }
+    }
+}
+fn forget_format(pid: &str, model: &str, status: u16) {
+    if matches!(status, 400 | 404 | 405 | 415 | 422 | 501) {
+        if let Ok(mut s) = spoken().lock() {
+            s.remove(&format!("{pid} {model}"));
+        }
+    }
+}
+
+/// Which format a provider turned out to speak for a model, so that the wrong
+/// one is not tried first on every request.
+fn spoken() -> &'static Mutex<HashMap<String, BridgeMode>> {
+    static S: OnceLock<Mutex<HashMap<String, BridgeMode>>> = OnceLock::new();
+    S.get_or_init(Default::default)
 }
 
 fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::with_capacity(req_headers.len() + 4);
     let mut has_ua = false;
+    let mut client_had_auth = false;
+    let mut client_had_x_api_key = false;
+    let local_tok = crate::config::local_proxy_token();
     for (k, v) in req_headers.iter() {
         let kl = k.as_str().to_lowercase();
-        if HOP_BY_HOP_HEADERS.contains(&kl.as_str()) || kl == "authorization" {
+        if kl == "authorization" {
+            client_had_auth = true;
             continue;
         }
-        if kl == "x-api-key" && v.to_str().map(|s| s.trim() == crate::config::local_proxy_token() || s.trim() == "exo-local-key").unwrap_or(false) {
+        if kl == "x-api-key" {
+            client_had_x_api_key = true;
+            if v.to_str()
+                .map(|s| s.trim() == local_tok || s.trim() == "exo-local-key")
+                .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        if REQ_STRIP_HEADERS.contains(&kl.as_str()) {
             continue;
         }
         if kl == "user-agent" {
             has_ua = true;
+            if let Ok(ua_s) = v.to_str() {
+                record_observed_ua(ua_s);
+            }
         }
         if let (Ok(hn), Ok(hv)) = (
             reqwest::header::HeaderName::from_bytes(k.as_str().as_bytes()),
@@ -1479,14 +1676,21 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
             out.append(hn, hv);
         }
     }
-    if let Ok(auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
-        out.insert(reqwest::header::AUTHORIZATION, auth);
+    if client_had_x_api_key && !client_had_auth {
+        if !api_key.is_empty() {
+            if let Ok(hv) = reqwest::header::HeaderValue::from_str(api_key) {
+                out.insert("x-api-key", hv);
+            }
+        }
+    } else if !api_key.is_empty() {
+        if let Ok(auth) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+            out.insert(reqwest::header::AUTHORIZATION, auth);
+        }
     }
     if !has_ua {
-        out.insert(
-            reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static("codex_cli_rs/0.26.0"),
-        );
+        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&last_codex_ua()) {
+            out.insert(reqwest::header::USER_AGENT, hv);
+        }
     }
     out
 }
@@ -1495,7 +1699,7 @@ fn copy_response_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(src.len());
     for (k, v) in src.iter() {
         let kl = k.as_str().to_lowercase();
-        if HOP_BY_HOP_HEADERS.contains(&kl.as_str()) {
+        if RESP_STRIP_HEADERS.contains(&kl.as_str()) {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -1506,6 +1710,149 @@ fn copy_response_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
         }
     }
     out
+}
+
+#[derive(Debug)]
+struct ReasoningLoopTrigger {
+    count: usize,
+    dominant_len: usize,
+    dominant_count: usize,
+}
+
+#[derive(Default)]
+struct ReasoningLoopGuard {
+    carry: String,
+    window: VecDeque<(Instant, usize)>,
+}
+
+impl ReasoningLoopGuard {
+    const WINDOW_SECS: u64 = 30;
+    const MIN_CONSECUTIVE: usize = 96;
+    const MIN_SAME_LEN: usize = 84;
+
+    fn reset(&mut self) {
+        self.window.clear();
+    }
+
+    fn feed(&mut self, chunk: &str, now: Instant) -> Option<ReasoningLoopTrigger> {
+        self.carry.push_str(chunk);
+        while let Some(pos) = self.carry.find('\n') {
+            let line = self.carry[..pos].trim_end_matches('\r').to_string();
+            self.carry.drain(..=pos);
+            if let Some(trig) = self.process_line(&line, now) {
+                return Some(trig);
+            }
+        }
+        if self.carry.len() > 512 * 1024 {
+            self.carry.clear();
+        }
+        None
+    }
+
+    fn process_line(&mut self, line: &str, now: Instant) -> Option<ReasoningLoopTrigger> {
+        let data = line.strip_prefix("data:")?.trim();
+        if data.is_empty() || data == "[DONE]" || !data.starts_with('{') {
+            return None;
+        }
+        let interesting = data.contains("output_item.done")
+            || data.contains("output_text")
+            || data.contains("reasoning_summary")
+            || data.contains("function_call")
+            || data.contains("custom_tool_call");
+        if !interesting {
+            return None;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return None;
+        };
+        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done" => {
+                self.reset();
+                return None;
+            }
+            "response.output_item.done" => {
+                let Some(item) = val.get("item") else {
+                    return None;
+                };
+                let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if item_type != "reasoning" {
+                    self.reset();
+                    return None;
+                }
+                let has_summary = item
+                    .get("summary")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|s| {
+                            s.get("text")
+                                .and_then(|t| t.as_str())
+                                .map(|t| !t.trim().is_empty())
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                let has_content = item
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| !arr.is_empty())
+                    .unwrap_or(false);
+                if has_summary || has_content {
+                    self.reset();
+                    return None;
+                }
+                let enc_len = item
+                    .get("encrypted_content")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                if enc_len == 0 {
+                    return None;
+                }
+
+                let cutoff = Duration::from_secs(Self::WINDOW_SECS);
+                while let Some(&(ts, _)) = self.window.front() {
+                    if now.saturating_duration_since(ts) > cutoff {
+                        self.window.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                self.window.push_back((now, enc_len));
+
+                if self.window.len() >= Self::MIN_CONSECUTIVE {
+                    let mut counts: HashMap<usize, usize> = HashMap::new();
+                    let mut best_len = 0usize;
+                    let mut best_cnt = 0usize;
+                    for &(_, l) in &self.window {
+                        let c = counts.entry(l).or_insert(0);
+                        *c += 1;
+                        if *c > best_cnt {
+                            best_cnt = *c;
+                            best_len = l;
+                        }
+                    }
+                    if best_cnt >= Self::MIN_SAME_LEN {
+                        return Some(ReasoningLoopTrigger {
+                            count: self.window.len(),
+                            dominant_len: best_len,
+                            dominant_count: best_cnt,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
 }
 
 fn feed_sse_token_buffer(buf: &mut String, chunk_txt: &str, acc: &mut TokenUsage) {
@@ -1531,7 +1878,146 @@ fn flush_sse_token_buffer(buf: &mut String, acc: &mut TokenUsage) {
     buf.clear();
 }
 
+/// How long a tool waits before it hears something, and how often after that.
+const FIRST_SIGN: Duration = Duration::from_secs(3);
+const NEXT_SIGN: Duration = Duration::from_secs(5);
+
+fn wants_stream(body: &[u8]) -> bool {
+    // Inside a JSON string the quotes would be escaped, so this only finds the real field.
+    let mut rest = body;
+    while let Some(i) = rest.windows(8).position(|w| w == b"\"stream\"") {
+        rest = &rest[i + 8..];
+        let mut after = rest.iter().filter(|b| !b.is_ascii_whitespace());
+        if after.next() == Some(&b':') && after.next() == Some(&b't') {
+            return true;
+        }
+    }
+    false
+}
+
+/// An error, in the way a stream of this format reports one.
+fn stream_error(sub: &str, status: u16, body: &[u8]) -> String {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let err = v.get("error").unwrap_or(&v);
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .or(err.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let t: String = String::from_utf8_lossy(body).chars().take(300).collect();
+            if t.trim().is_empty() || t.trim_start().starts_with('<') { "The provider sent no details.".into() } else { t }
+        });
+    let message = format!("HTTP {status}: {message}");
+    let code = err.get("code").and_then(Value::as_str).unwrap_or(match status {
+        429 => "rate_limit_exceeded",
+        503 | 529 => "server_is_overloaded",
+        400..=499 => "invalid_request_error",
+        _ => "server_error",
+    });
+    if sub.starts_with("messages") {
+        let ev = json!({ "type": "error", "error": { "type": if status == 429 { "rate_limit_error" } else { "api_error" }, "message": message } });
+        format!("event: error\ndata: {ev}\n\n")
+    } else if sub.starts_with("responses") {
+        let ev = json!({ "type": "response.failed", "response": { "id": format!("resp_{}", uuid::Uuid::new_v4().simple()), "object": "response", "status": "failed", "error": { "code": code, "message": message }, "output": [] } });
+        format!("event: response.failed\ndata: {ev}\n\n")
+    } else {
+        format!("data: {}\n\ndata: [DONE]\n\n", json!({ "error": { "message": message, "type": code, "code": code } }))
+    }
+}
+
+/// Answers a tool. When a provider stays silent for a few seconds, the stream is
+/// opened anyway and kept alive with comment lines, so the tool does not give up
+/// while Exo waits or retries.
 pub async fn proxy_forward(
+    state: Arc<AppState>,
+    explicit_pid: Option<String>,
+    subpath: String,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response {
+    let sub = subpath.trim_start_matches('/').to_ascii_lowercase();
+    if method != Method::POST || !is_inference_path(&sub) || !wants_stream(&body_bytes) {
+        return forward(state, explicit_pid, subpath, method, uri, headers, body_bytes).await;
+    }
+    let mut work = Box::pin(forward(state, explicit_pid, subpath, method, uri, headers, body_bytes));
+    if let Ok(res) = tokio::time::timeout(FIRST_SIGN, &mut work).await {
+        let streams = res.status() == StatusCode::OK
+            && res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.contains("event-stream"));
+        if !streams {
+            return res;
+        }
+        let (parts, body) = res.into_parts();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        tokio::spawn(async move { keep_alive(body, &tx).await });
+        return Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)));
+    }
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        let sign = || Ok(Bytes::from_static(b": exo is waiting for the provider\n\n"));
+        if tx.send(sign()).await.is_err() {
+            return;
+        }
+        let res = loop {
+            tokio::select! {
+                r = &mut work => break r,
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(NEXT_SIGN) => {
+                    if tx.send(sign()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        let status = res.status().as_u16();
+        if status == 200 {
+            keep_alive(res.into_body(), &tx).await;
+        } else {
+            let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap_or_default();
+            let _ = tx.send(Ok(Bytes::from(stream_error(&sub, status, &body)))).await;
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"))
+        .header(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Passes a stream on unchanged, with a comment line whenever it goes quiet
+/// between two events.
+async fn keep_alive(body: Body, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>) {
+    let mut stream = body.into_data_stream();
+    let mut between = true;
+    loop {
+        match tokio::time::timeout(NEXT_SIGN, stream.next()).await {
+            Ok(None) => return,
+            Ok(Some(Ok(chunk))) => {
+                if !chunk.is_empty() {
+                    between = chunk.ends_with(b"\n\n") || chunk.ends_with(b"\r\n\r\n");
+                }
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Some(Err(e))) => {
+                let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                return;
+            }
+            Err(_) if between => {
+                if tx.send(Ok(Bytes::from_static(b": still working\n\n"))).await.is_err() {
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+async fn forward(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
     subpath: String,
@@ -1630,6 +2116,34 @@ pub async fn proxy_forward(
             "LUNA_UPGRADED   | pid={:<11} | dir=outbound       | {} -> {}",
             primary_pid, req_model_any, upgrade_target
         ));
+    } else if cfg_snap.model_upgrader_enabled
+        && !req_model_any.is_empty()
+        && (track_inference || clean_sub.ends_with("count_tokens"))
+    {
+        let probe_snap = state
+            .probe_states
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&primary_pid).cloned());
+        if let Some(dec) = crate::upgrader::evaluate_upgrade(
+            &cfg_snap,
+            &primary_pid,
+            &primary_entry,
+            probe_snap.as_ref(),
+            &req_model_any,
+        ) {
+            body_bytes = rewrite_request_model(&body_bytes, &dec.target);
+            if track_inference {
+                selected_model = dec.target.clone();
+            }
+            state.model_upgrades.fetch_add(1, Ordering::Relaxed);
+            crate::upgrader::record_hit(&dec.rule_id);
+            state.emit_usage_snapshot();
+            trace_line(&format!(
+                "MODEL_UPGRADED  | pid={:<11} | rule={:<16} | {} -> {} ({})",
+                primary_pid, dec.rule_name, dec.from, dec.target, dec.strategy
+            ));
+        }
     }
 
     // Optional Outbound Secret Redaction Filter (with O(n) raw-byte fast path)
@@ -1679,11 +2193,20 @@ pub async fn proxy_forward(
     } else {
         2
     };
-    let shaped_raw = turbo_shape_body(
-        body_bytes,
-        cfg_snap.turn_limit_max,
-        cfg_snap.turn_limit_keep_recent,
-    );
+    let primary_stealth = cfg_snap
+        .providers
+        .get(&primary_pid)
+        .map(|p| p.stealth_mode)
+        .unwrap_or(false);
+    let shaped_raw = if primary_stealth {
+        body_bytes
+    } else {
+        turbo_shape_body(
+            body_bytes,
+            cfg_snap.turn_limit_max,
+            cfg_snap.turn_limit_keep_recent,
+        )
+    };
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::POST);
 
@@ -1718,6 +2241,11 @@ pub async fn proxy_forward(
         let (mut sent_model, mut req_body) = if track_inference {
             let (m0, b0) = resolve_claude_model_alias(&selected_model, shaped_raw.clone());
             maybe_append_free_suffix(&base_url, entry, &m0, b0)
+        } else if is_post
+            && clean_sub.to_ascii_lowercase().starts_with("messages/")
+            && !req_model_any.is_empty()
+        {
+            resolve_claude_model_alias(&req_model_any, shaped_raw.clone())
         } else {
             (selected_model.clone(), shaped_raw.clone())
         };
@@ -1734,8 +2262,12 @@ pub async fn proxy_forward(
                 || base_l.contains("deepseek.com")
             {
                 BridgeMode::Chat
-            } else {
+            } else if entry.protocol.eq_ignore_ascii_case("responses") {
                 BridgeMode::None
+            } else if entry.stealth_mode {
+                BridgeMode::None
+            } else {
+                spoken().lock().ok().and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied()).unwrap_or(BridgeMode::None)
             }
         } else {
             BridgeMode::None
@@ -1763,6 +2295,8 @@ pub async fn proxy_forward(
 
         let max_retries = if is_failover {
             0
+        } else if entry.stealth_mode {
+            1
         } else if candidates.len() > 1 && cand_idx + 1 < candidates.len() {
             base_max_retries.min(8)
         } else {
@@ -1775,6 +2309,8 @@ pub async fn proxy_forward(
         let mut provider_failed = false;
         let max_429_hits: u32 = if is_failover {
             0
+        } else if entry.stealth_mode {
+            1
         } else {
             (max_retries.max(30)) as u32
         };
@@ -1782,7 +2318,12 @@ pub async fn proxy_forward(
         let mut rate_429_hits: u32 = 0;
 
         while attempt <= max_retries {
-            let Some(slot) = state.pick_best_slot(cand_pid, &entry.keys, &bad_keys) else {
+            let active_keys: &[String] = if entry.stealth_mode && !entry.keys.is_empty() {
+                &entry.keys[..1]
+            } else {
+                &entry.keys
+            };
+            let Some(slot) = state.pick_best_slot(cand_pid, active_keys, &bad_keys) else {
                 provider_failed = true;
                 break;
             };
@@ -1864,6 +2405,7 @@ pub async fn proxy_forward(
                                 .to_string();
                             let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
 
+                            forget_format(cand_pid, &sent_model, status_u16);
                             last_status = StatusCode::from_u16(status_u16)
                                 .unwrap_or(StatusCode::BAD_GATEWAY);
                             last_body = err_bytes.clone();
@@ -1873,7 +2415,8 @@ pub async fn proxy_forward(
                             let err_lower = String::from_utf8_lossy(&err_bytes).to_lowercase();
 
                             // Auto-bridge /responses -> /chat/completions or /messages (Claude/DeepSeek)
-                            if clean_sub.eq_ignore_ascii_case("responses")
+                            if !entry.stealth_mode
+                                && clean_sub.eq_ignore_ascii_case("responses")
                                 && !entry.protocol.eq_ignore_ascii_case("responses")
                                 && should_bridge_responses_error(status_u16, &err_lower)
                             {
@@ -1971,7 +2514,7 @@ pub async fn proxy_forward(
                                 // Some providers allow one request per key at a time. With
                                 // another answer still running, wait for it instead of giving up.
                                 let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
-                                if !key_busy {
+                                if !key_busy || entry.stealth_mode {
                                     rate_429_hits = rate_429_hits.saturating_add(1);
                                 }
                                 let delay = parse_429_delay_secs(
@@ -1981,8 +2524,7 @@ pub async fn proxy_forward(
                                     &err_lower,
                                     rate_429_hits.max(1),
                                 );
-                                let active_keys = entry
-                                    .keys
+                                let active_keys_count = active_keys
                                     .iter()
                                     .map(|k| k.trim())
                                     .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
@@ -1993,7 +2535,7 @@ pub async fn proxy_forward(
                                 {
                                     break;
                                 }
-                                if active_keys > 1 {
+                                if active_keys_count > 1 {
                                     let key_cd = delay.clamp(5.0, cooldown_sec.max(15.0).min(60.0));
                                     if let Ok(mut m) = slot.meta.lock() {
                                         m.cooldown_until = now_secs() + key_cd;
@@ -2015,11 +2557,10 @@ pub async fn proxy_forward(
                                 }
                                 continue;
                             }
-                            if matches!(status_u16, 500 | 502 | 503 | 504 | 520 | 522 | 524) {
+                            if is_passing_error(status_u16) {
                                 provider_failed = true;
                                 if attempt < max_retries {
-                                    let d = (0.8 * (attempt as f64 + 1.0)).min(6.0);
-                                    tokio::time::sleep(safe_secs(d)).await;
+                                    tokio::time::sleep(retry_delay(attempt)).await;
                                 }
                                 attempt += 1;
                                 continue;
@@ -2039,6 +2580,7 @@ pub async fn proxy_forward(
                         }
 
                         // 200 OK streaming
+                        remember_format(cand_pid, &sent_model, clean_sub, bridge_mode);
                         let seat = StreamSeat::take(&slot);
                         state.circuit_breaker.record_success(cand_pid);
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
@@ -2077,14 +2619,12 @@ pub async fn proxy_forward(
                             tokio::spawn(async move {
                                 let _seat = seat;
                                 let mut conv = AnthropicToResponsesSse::new(&sent_m_bg);
-                                let mut carry = String::new();
+                                let mut lines = Lines::default();
+                                let mut cut = false;
                                 'abridge: while let Some(chunk_res) = stream.next().await {
                                     match chunk_res {
                                         Ok(chunk) => {
-                                            carry.push_str(&String::from_utf8_lossy(&chunk));
-                                            while let Some(pos) = carry.find('\n') {
-                                                let line = carry[..pos].to_string();
-                                                carry.drain(..=pos);
+                                            for line in lines.push(&chunk) {
                                                 let out_bytes = conv.push_line(&line);
                                                 if is_luna_model(&conv.model) {
                                                     state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
@@ -2120,16 +2660,20 @@ pub async fn proxy_forward(
                                                 }
                                             }
                                         }
-                                        Err(_) => break 'abridge,
+                                        Err(_) => {
+                                            cut = true;
+                                            break 'abridge;
+                                        }
                                     }
                                 }
-                                if !carry.trim().is_empty() {
-                                    let rem = conv.push_line(&carry);
+                                let last = lines.rest();
+                                if !last.trim().is_empty() {
+                                    let rem = conv.push_line(&last);
                                     if !rem.is_empty() {
                                         let _ = tx.send(Ok(Bytes::from(rem))).await;
                                     }
                                 }
-                                let tail = conv.finish();
+                                let tail = if cut { conv.fail("The provider's connection was cut during the answer.") } else { conv.finish() };
                                 if !tail.is_empty() {
                                     let _ = tx.send(Ok(Bytes::from(tail))).await;
                                 }
@@ -2170,14 +2714,12 @@ pub async fn proxy_forward(
                             tokio::spawn(async move {
                                 let _seat = seat;
                                 let mut conv = ChatToResponsesSse::new(&sent_m_bg);
-                                let mut carry = String::new();
+                                let mut lines = Lines::default();
+                                let mut cut = false;
                                 'bridge: while let Some(chunk_res) = stream.next().await {
                                     match chunk_res {
                                         Ok(chunk) => {
-                                            carry.push_str(&String::from_utf8_lossy(&chunk));
-                                            while let Some(pos) = carry.find('\n') {
-                                                let line = carry[..pos].to_string();
-                                                carry.drain(..=pos);
+                                            for line in lines.push(&chunk) {
                                                 let out_bytes = conv.push_line(&line);
                                                 if is_luna_model(&conv.model) {
                                                     state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
@@ -2210,16 +2752,20 @@ pub async fn proxy_forward(
                                                 }
                                             }
                                         }
-                                        Err(_) => break 'bridge,
+                                        Err(_) => {
+                                            cut = true;
+                                            break 'bridge;
+                                        }
                                     }
                                 }
-                                if !carry.trim().is_empty() {
-                                    let rem = conv.push_line(&carry);
+                                let last = lines.rest();
+                                if !last.trim().is_empty() {
+                                    let rem = conv.push_line(&last);
                                     if !rem.is_empty() {
                                         let _ = tx.send(Ok(Bytes::from(rem))).await;
                                     }
                                 }
-                                let tail = conv.finish();
+                                let tail = if cut { conv.fail("The provider's connection was cut during the answer.") } else { conv.finish() };
                                 if !tail.is_empty() {
                                     let _ = tx.send(Ok(Bytes::from(tail))).await;
                                 }
@@ -2320,7 +2866,7 @@ pub async fn proxy_forward(
                                 "EMPTY_SSE_RETRY | pid={:<11} | bytes={} | retrying upstream",
                                 cand_pid, total_peek
                             ));
-                            tokio::time::sleep(safe_secs((1.0 + attempt as f64).min(5.0))).await;
+                            tokio::time::sleep(retry_delay(attempt)).await;
                             attempt += 1;
                             continue;
                         }
@@ -2336,8 +2882,11 @@ pub async fn proxy_forward(
                             let mut final_model = detected_model;
                             let mut final_status: u16 = 200;
                             let mut tok_acc = stream_tok;
+                            let mut reasoning_guard = ReasoningLoopGuard::default();
 
                             for b in buffered {
+                                let b_txt = String::from_utf8_lossy(&b);
+                                let _ = reasoning_guard.feed(&b_txt, Instant::now());
                                 if tx.send(Ok(b)).await.is_err() {
                                     flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
                                     state_bg.finish_request_usage(
@@ -2387,6 +2936,30 @@ pub async fn proxy_forward(
                                                 "error": {
                                                     "message": format!("Blocked banned Luna model '{}'", bad),
                                                     "type": "luna_blocked"
+                                                }
+                                            });
+                                            let _ = tx
+                                                .send(Ok(Bytes::from(format!(
+                                                    "event: error\ndata: {}\n\n",
+                                                    ev
+                                                ))))
+                                                .await;
+                                            break;
+                                        }
+                                        if let Some(trig) = reasoning_guard.feed(&txt, Instant::now()) {
+                                            final_status = 502;
+                                            trace_line(&format!(
+                                                "REASONING_LOOP  | pid={:<11} | count={} | same_len={} ({}x) | aborting stuck stream",
+                                                pid_bg, trig.count, trig.dominant_len, trig.dominant_count
+                                            ));
+                                            let ev = json!({
+                                                "type": "error",
+                                                "error": {
+                                                    "message": format!(
+                                                        "Stopped runaway upstream reasoning loop ({} consecutive empty reasoning items, {} with {}B encrypted_content in 30s). Retry manually.",
+                                                        trig.count, trig.dominant_count, trig.dominant_len
+                                                    ),
+                                                    "type": "reasoning_loop_detected"
                                                 }
                                             });
                                             let _ = tx
@@ -2452,7 +3025,7 @@ pub async fn proxy_forward(
                         );
                         last_ct = "application/json".to_string();
                         if attempt < max_retries {
-                            tokio::time::sleep(safe_secs((attempt as f64 + 1.0).min(5.0))).await;
+                            tokio::time::sleep(retry_delay(attempt)).await;
                         }
                         attempt += 1;
                         continue;
@@ -2613,7 +3186,22 @@ pub async fn proxy_forward(
                             });
                     }
 
-                    let resp_bytes = upstream_resp.bytes().await.unwrap_or_default();
+                    let resp_bytes = match upstream_resp.bytes().await {
+                        Ok(b) => b,
+                        Err(_) => {
+                            // Cut off halfway: an empty "OK" would look like a finished answer.
+                            provider_failed = true;
+                            state.total_errors.fetch_add(1, Ordering::Relaxed);
+                            last_status = StatusCode::BAD_GATEWAY;
+                            last_body = Bytes::from_static(br#"{"error":{"message":"The provider's connection was cut during the answer","type":"proxy_error"}}"#);
+                            last_ct = "application/json".to_string();
+                            if attempt < max_retries {
+                                tokio::time::sleep(retry_delay(attempt)).await;
+                            }
+                            attempt += 1;
+                            continue;
+                        }
+                    };
 
                     if status_u16 == 200 {
                         state.circuit_breaker.record_success(cand_pid);
@@ -2714,7 +3302,8 @@ pub async fn proxy_forward(
 
                     let err_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
 
-                    if track_inference
+                    if !entry.stealth_mode
+                        && track_inference
                         && clean_sub.eq_ignore_ascii_case("responses")
                         && !entry.protocol.eq_ignore_ascii_case("responses")
                         && should_bridge_responses_error(status_u16, &err_lower)
@@ -2844,11 +3433,10 @@ pub async fn proxy_forward(
                         }
                         continue;
                     }
-                    if matches!(status_u16, 500 | 502 | 503 | 504 | 520 | 522 | 524) {
+                    if is_passing_error(status_u16) {
                         provider_failed = true;
                         if attempt < max_retries {
-                            tokio::time::sleep(safe_secs((0.8 * (attempt as f64 + 1.0)).min(5.0)))
-                                .await;
+                            tokio::time::sleep(retry_delay(attempt)).await;
                         }
                         attempt += 1;
                         continue;
@@ -2876,7 +3464,7 @@ pub async fn proxy_forward(
                     );
                     last_ct = "application/json".to_string();
                     if attempt < max_retries {
-                        tokio::time::sleep(safe_secs((attempt as f64 + 1.0).min(5.0))).await;
+                        tokio::time::sleep(retry_delay(attempt)).await;
                     }
                     attempt += 1;
                 }
@@ -2920,4 +3508,59 @@ pub async fn proxy_forward(
         last_body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod reasoning_loop_guard_tests {
+    use super::*;
+
+    fn empty_reasoning_event(id: usize, enc_len: usize) -> String {
+        let blob = "A".repeat(enc_len);
+        let payload = json!({
+            "type": "response.output_item.done",
+            "item": {
+                "id": format!("rs_{}", id),
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": blob,
+            }
+        });
+        format!("event: response.output_item.done\ndata: {}\n\n", payload)
+    }
+
+    #[test]
+    fn catches_runaway_empty_reasoning_loop() {
+        let mut g = ReasoningLoopGuard::default();
+        let t0 = Instant::now();
+        let mut triggered = None;
+        for i in 0..100 {
+            let ev = empty_reasoning_event(i, 4108);
+            if let Some(trig) = g.feed(&ev, t0 + Duration::from_millis((i as u64) * 25)) {
+                triggered = Some((i, trig));
+                break;
+            }
+        }
+        let (idx, trig) = triggered.expect("should trigger on 96th identical empty reasoning item");
+        assert_eq!(idx, 95);
+        assert_eq!(trig.count, 96);
+        assert_eq!(trig.dominant_len, 4108);
+        assert_eq!(trig.dominant_count, 96);
+    }
+
+    #[test]
+    fn resets_on_visible_output_or_summary() {
+        let mut g = ReasoningLoopGuard::default();
+        let t0 = Instant::now();
+        for i in 0..80 {
+            assert!(g.feed(&empty_reasoning_event(i, 4108), t0).is_none());
+        }
+        let text_ev = format!(
+            "event: response.output_text.delta\ndata: {}\n\n",
+            json!({"type": "response.output_text.delta", "delta": "Hello"})
+        );
+        assert!(g.feed(&text_ev, t0).is_none());
+        for i in 80..150 {
+            assert!(g.feed(&empty_reasoning_event(i, 4108), t0).is_none());
+        }
+    }
 }

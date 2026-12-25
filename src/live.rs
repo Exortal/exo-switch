@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::config::{
-    claude_settings_path, codex_config_path, deepseek_config_path, gemini_env_path,
-    get_user_env_var, home_dir, local_port, opencode_config_path,
+    claude_desktop_profile_path, claude_settings_path, codex_config_path, deepseek_config_path,
+    dsh_home_dir, gemini_env_path, get_user_env_var, home_dir, local_port, opencode_config_path,
 };
 use crate::proxy::{is_inference_path, proxy_forward, ActivityRecord, AppState};
 use crate::wiring::is_codex_request;
@@ -66,7 +66,7 @@ fn classify_client(headers: &HeaderMap) -> &'static str {
         .unwrap_or("")
         .to_ascii_lowercase();
     let has = |s: &str| ua.contains(s);
-    if has("claude-cli") || has("claude-code") {
+    if has("claude") || has("anthropic") || headers.contains_key("anthropic-version") {
         "claude"
     } else if has("opencode") {
         "opencode"
@@ -74,6 +74,8 @@ fn classify_client(headers: &HeaderMap) -> &'static str {
         "gemini"
     } else if has("deepseek") {
         "deepseek"
+    } else if let Some(extra) = crate::harnesses::classify_extra_client(&ua) {
+        extra
     } else {
         "cli"
     }
@@ -529,12 +531,13 @@ pub fn context_snapshot(state: &AppState) -> Value {
         .map(|u| (u.model.clone(), u.limit));
     let from_proxy = |id: &str| proxy_usage(id, &activity, known.as_ref());
 
-    let services = [
+    let mut services = vec![
         ("codex", "Codex", codex_route(), codex.or_else(|| from_proxy("codex"))),
         (
             "claude",
-            "Claude Code",
-            file_route(&claude_settings_path()),
+            "Claude",
+            file_route(&claude_desktop_profile_path())
+                .or_else(|| file_route(&claude_settings_path())),
             claude_usage().or_else(|| from_proxy("claude")),
         ),
         ("opencode", "OpenCode", file_route(&opencode_config_path()), from_proxy("opencode")),
@@ -544,9 +547,19 @@ pub fn context_snapshot(state: &AppState) -> Value {
             file_route(&gemini_env_path()),
             gemini_usage().or_else(|| from_proxy("gemini")),
         ),
-        ("deepseek", "DeepSeek", file_route(&deepseek_config_path()), from_proxy("deepseek")),
+        (
+            "deepseek",
+            "DeepSeek",
+            file_route(&dsh_home_dir().join("profiles").join("desktop").join("cordis.patch.yml"))
+                .or_else(|| file_route(&dsh_home_dir().join("profiles").join("web").join("cordis.patch.yml")))
+                .or_else(|| file_route(&deepseek_config_path())),
+            from_proxy("deepseek"),
+        ),
         ("cli", "CLI", route_in(&get_user_env_var("OPENAI_BASE_URL")), from_proxy("cli")),
     ];
+    for (id, name, route) in crate::harnesses::extra_harness_routes() {
+        services.push((id, name, route, from_proxy(id)));
+    }
 
     let mixes = mixes().lock().ok();
     let out: Vec<Value> = services
