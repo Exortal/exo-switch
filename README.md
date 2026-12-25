@@ -30,7 +30,19 @@ Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**,
 
 Third-party relays and coding harnesses are great until a `429` storm kills a 20-minute refactor, an upstream silently downgrades your model, or a bloated Electron wrapper eats half a gigabyte of RAM in the background.
 
-**Exo Switch** sits locally on `127.0.0.1:8791` as a fast native Rust proxy and Windows System Tray app, paired with a separate Tauri window that uses **zero RAM** the moment you close it. One click wires your CLI and desktop coding tools, and everything stays on your machine.
+**Exo Switch** sits locally on a loopback address (normally `127.0.0.1:8791`) as a fast native Rust proxy and Windows System Tray app, paired with a separate Tauri window that uses **zero RAM** the moment you close it. If the preferred port is occupied, the backend reserves an available loopback port, records it under `~/ExoProxy/`, and the desktop window follows it instead of killing or silently failing against the other process. One click wires your CLI and desktop coding tools, and everything stays on your machine.
+
+## Codex history, workspace files, and credentials
+
+Codex wiring uses one stable `custom` model provider id. The dashboard action **Align Codex history** performs the same provider-bucket repair as [codex-threadripper](https://github.com/Wangnov/codex-threadripper) for existing `state_5.sqlite` stores and rollout session metadata. Each store is copied to `ExoProxy/threadripper-backups/` before it is changed.
+
+The **Import auth.json** action reads supported OpenAI or Codex `auth.json` files from the local profile, keeps access-token/account pairs in an in-memory session-only rotation, and never opens a browser. It does not import refresh tokens, persist bearer tokens, return them through JSON, or write them to the trace log. The session providers are restricted to their official OpenAI endpoints and require the local proxy. The workspace API edits `AGENTS.md`, `AGENTS.override.md`, MCP tables, and named `SKILL.md` files with validation, stale-write detection, atomic writes, and backups; it never executes or uploads them.
+
+The optional **Decacher** setting adds a fresh `prompt_cache_key` to each Responses inference request. It is intended for quota and billing tests where prompt-cache reuse is undesirable. The **Runaway reasoning guard** is an opt-in circuit breaker for native Responses streams that stop producing visible output: it emits `response.failed` after 96 opaque reasoning items in 30 seconds and never retries a partially delivered response. The proxy accepts native Gemini `generateContent` and `streamGenerateContent` paths, adds the Google API-key header, and can translate Responses requests to a Gemini provider selected with the Gemini protocol mode. It also accepts Anthropic `/v1/messages` traffic and keeps the existing Responses bridges. The existing model filter in the dashboard remains available. CC Switch-style Aggregation is available through `GET /_api/aggregation/catalog` and `POST /_api/aggregation/catalog`; selected model IDs use the `exo/<provider>/<model>` namespace and are routed to the exact provider without silent failover.
+
+**Privacy Guard** is deliberately reversible and per-request: it masks common API keys, bearer/JWT tokens, private keys, cloud tokens, and email addresses before a request enters retries or a third-party relay, then restores placeholders in ordinary text output and SSE deltas. Tool/function executable arguments remain masked by design, and this is not a complete DLP guarantee—review the patterns and provider logs before treating it as a compliance boundary. The generalized model blocker accepts additional exact IDs, filters model catalogs, and can enforce silently by turning off blocked-model notifications while keeping the anti-fallback response.
+
+The appearance menu can **hide Exa everywhere** (including the overlay), change primary/secondary/tertiary colors, corner radius, backdrop blur, and expressive motion. These visual preferences are local to the browser/Tauri profile; routing settings stay in the proxy config. Every provider route supports OpenAI Responses/Chat Completions, Anthropic Messages, and Gemini `generateContent`/`streamGenerateContent` where the selected provider is native, with bidirectional bridges for providers that speak another format. If the preferred listener port is occupied, Exo keeps the existing process untouched, binds an available local port, and publishes the active port under `~/ExoProxy/` for the desktop window.
 
 <br />
 
@@ -118,7 +130,7 @@ Exo Switch checks GitHub Releases directly from the topbar or **Wiring & Engine 
 
 Exo Switch is designed to be auditable, local-first, and transparent:
 
-- **Loopback-Only by Default** — Binds strictly to `127.0.0.1:8791` (overrideable via `EXO_SWITCH_HOST` / `EXO_SWITCH_PORT`).
+- **Loopback-Only by Default** — Binds strictly to loopback (normally `127.0.0.1:8791`, overrideable via `EXO_SWITCH_HOST` / `EXO_SWITCH_PORT`). If that port is already occupied, Exo Switch allocates and advertises another local port.
 - **Zero Telemetry, Local Keys** — Your API keys stay on your machine in `~/ExoProxy/proxy_config.json`, remain masked in the UI with hold-to-reveal, and are never sent anywhere except the upstream provider you select.
 - **Placeholder Local Token** — Wired tools send a local placeholder bearer token (`EXO_PROXY_KEY`) that Exo strips before forwarding your real key upstream.
 - **One-Click Config Restore** — Before wiring `~/.codex/config.toml`, Exo creates a one-time backup at `~/ExoProxy/codex_config.backup.toml` that you can restore anytime.
@@ -168,7 +180,7 @@ cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir
 ## Troubleshooting
 
 - **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` and `WebView2Loader.dll` sit in the same folder as `exo-switch.exe` (the installer handles this automatically). If missing, Exo falls back to an Edge/Chrome app window.
-- **Port `8791` already in use** — Check the Windows System Tray for an already-running Exo Switch instance, or set `EXO_SWITCH_PORT` to another port.
+- **Port `8791` already in use** — Exo Switch automatically chooses another local port. Re-run wiring for tools that cached the previous route; the active address is shown in the dashboard and tray tooltip.
 - **Codex still pointing to an old provider** — Open **Wiring & Engine** and re-apply wiring, or click **Restore Backup** to revert `~/.codex/config.toml`.
 - **Need help or want to share a provider preset?** Join the [Exo Switch Discord](https://discord.gg/mp72DbHSK).
 

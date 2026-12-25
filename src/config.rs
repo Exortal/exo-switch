@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
 
 pub const HOST: &str = "127.0.0.1";
-pub const PORT: u16 = 8791;
+static ACTIVE_ADDR: OnceLock<std::net::SocketAddr> = OnceLock::new();
 const MAX_TRACE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB auto-rotation cap
 
 pub fn local_host() -> String {
@@ -20,11 +20,15 @@ pub fn local_host() -> String {
 }
 
 pub fn local_port() -> u16 {
-    std::env::var("EXO_SWITCH_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(PORT)
+    active_addr().port()
+}
+
+pub fn set_active_addr(addr: std::net::SocketAddr) {
+    let _ = ACTIVE_ADDR.set(addr);
+}
+
+fn active_addr() -> std::net::SocketAddr {
+    crate::endpoint::client_addr(*ACTIVE_ADDR.get_or_init(crate::endpoint::preferred))
 }
 
 pub fn local_proxy_token() -> String {
@@ -42,11 +46,16 @@ pub fn resolved_update_repo(cfg_repo: &str) -> String {
             return trimmed.to_string();
         }
     }
-    let t = cfg_repo.trim(); if !t.is_empty() { t.to_string() } else { "Exortal/exo-switch".to_string() }
+    let t = cfg_repo.trim();
+    if !t.is_empty() {
+        t.to_string()
+    } else {
+        "Exortal/exo-switch".to_string()
+    }
 }
 
 pub fn base_local_url() -> String {
-    format!("http://{}:{}", local_host(), local_port())
+    format!("http://{}", active_addr())
 }
 
 pub fn home_dir() -> PathBuf {
@@ -78,7 +87,10 @@ pub fn codex_backup_path() -> PathBuf {
 }
 
 pub fn opencode_config_path() -> PathBuf {
-    home_dir().join(".config").join("opencode").join("opencode.json")
+    home_dir()
+        .join(".config")
+        .join("opencode")
+        .join("opencode.json")
 }
 
 pub const EXO_CLAUDE_DESKTOP_PROFILE_ID: &str = "00000000-0000-4000-8000-000000e80501";
@@ -185,7 +197,7 @@ pub struct ProviderEntry {
     pub fallback_model: String,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
-    /// "auto" (default), "responses", or "chat_completions"
+    /// "auto" (default), "responses", "chat_completions", "anthropic", or "gemini"
     #[serde(default = "default_protocol")]
     pub protocol: String,
     /// Optional mirror base URLs for multi-mirror speedtest
@@ -203,6 +215,9 @@ fn default_protocol() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
+    /// Operator-selected qualified model IDs, in publication order.
+    #[serde(default)]
+    pub aggregated_models: Vec<String>,
     #[serde(default)]
     pub initialized: bool,
     #[serde(default)]
@@ -236,10 +251,21 @@ pub struct ProxyConfig {
     /// Optional outbound secret/API-key redaction before sending prompts to third-party relays.
     #[serde(default)]
     pub privacy_filter_enabled: bool,
+    /// Stop runaway native Responses streams when enabled.
+    #[serde(default)]
+    pub reasoning_guard_enabled: bool,
+    /// Rotate prompt cache affinity on Responses requests (best effort).
+    #[serde(default)]
+    pub decacher_enabled: bool,
     /// Optional GitHub repository slug ("owner/repo") for in-app release update checks.
     #[serde(default)]
     pub update_repo: String,
-    /// Tell the user when a Luna model is blocked.
+    /// Extra, case-insensitive exact model IDs; the built-in Luna rule remains active.
+    #[serde(default)]
+    pub blocked_models: Vec<String>,
+    #[serde(default)]
+    pub hide_mascot: bool,
+    /// Deliver notifications for blocked models (independent of enforcement).
     #[serde(default = "default_true")]
     pub notify_luna: bool,
     /// Show notices on top of other windows.
@@ -257,6 +283,8 @@ pub struct ProxyConfig {
     pub model_upgrade_rules: Vec<crate::upgrader::ModelUpgradeRule>,
     #[serde(default)]
     pub providers: HashMap<String, ProviderEntry>,
+    #[serde(skip)]
+    pub sessions: crate::auth_import::Sessions,
 }
 
 fn default_true() -> bool {
@@ -290,6 +318,8 @@ fn default_circuit_cooldown() -> u64 {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
+            aggregated_models: Vec::new(),
+            sessions: Default::default(),
             initialized: false,
             onboarding_seen: false,
             default_provider: "omniai".to_string(),
@@ -305,7 +335,11 @@ impl Default for ProxyConfig {
             circuit_failure_threshold: default_circuit_threshold(),
             circuit_cooldown_seconds: default_circuit_cooldown(),
             privacy_filter_enabled: false,
+            reasoning_guard_enabled: false,
+            decacher_enabled: false,
             update_repo: String::new(),
+            blocked_models: Vec::new(),
+            hide_mascot: false,
             notify_luna: true,
             exa_overlay: true,
             auto_check: Default::default(),
@@ -388,8 +422,11 @@ pub fn normalize_base_url(url: &str) -> String {
     if !low.starts_with("http://") && !low.starts_with("https://") {
         u = format!("https://{}", u);
     }
-    if !u.to_lowercase().ends_with("/v1") {
-        u.push_str("/v1");
+    if u != crate::auth_import::CODEX_BASE && !u.to_lowercase().ends_with("/v1") {
+        let authority = u.split_once("://").map(|(_, rest)| rest).unwrap_or(&u);
+        if !authority.contains('/') {
+            u.push_str("/v1");
+        }
     }
     u
 }
@@ -515,8 +552,8 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
 
 pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
     let path = config_path();
-    let body = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("serialize config failed: {}", e))?;
+    let body =
+        serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize config failed: {}", e))?;
     atomic_write_file(&path, format!("{}\n", body).as_bytes())
 }
 
@@ -630,7 +667,11 @@ pub fn resolve_active_provider<'a>(
     }
     if let Some(ep) = explicit_pid {
         if let Some(e) = cfg.providers.get(ep) {
-            return Some((ep.to_string(), e, resolve_provider_display_name(ep, Some(e))));
+            return Some((
+                ep.to_string(),
+                e,
+                resolve_provider_display_name(ep, Some(e)),
+            ));
         }
         for (k, e) in &cfg.providers {
             if k.eq_ignore_ascii_case(ep) {
@@ -649,7 +690,9 @@ pub fn resolve_active_provider<'a>(
         }
     }
     for (k, e) in &cfg.providers {
-        if !e.keys.is_empty() && !e.base_url.trim().is_empty() {
+        if (!e.keys.is_empty() || cfg.sessions.slots(k, e).is_some())
+            && !e.base_url.trim().is_empty()
+        {
             return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
         }
     }
@@ -657,4 +700,33 @@ pub fn resolve_active_provider<'a>(
         .iter()
         .next()
         .map(|(k, e)| (k.clone(), e, resolve_provider_display_name(k, Some(e))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_host_only_urls_get_the_default_v1_suffix() {
+        assert_eq!(
+            normalize_base_url("api.example.test"),
+            "https://api.example.test/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.example.test/v1"),
+            "https://api.example.test/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://google.example/v1beta"),
+            "https://google.example/v1beta"
+        );
+        assert_eq!(
+            normalize_base_url("https://relay.example/plan/v3"),
+            "https://relay.example/plan/v3"
+        );
+        assert_eq!(
+            normalize_base_url(crate::auth_import::CODEX_BASE),
+            crate::auth_import::CODEX_BASE
+        );
+    }
 }

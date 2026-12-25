@@ -866,7 +866,7 @@ const Changelog = {
 /* ---------- Appearance: saved per window profile ---------- */
 const HOST = window.__TAURI__?.window ? window.__TAURI__ : null;
 const Look = {
-  state: { glass: 0, material: 'acrylic', accent: '#fafafa', glow: '#8b5cf6', motion: true, rail: false },
+  state: { glass: 0, material: 'acrylic', accent: '#fafafa', glow: '#8b5cf6', secondary: '#b6bed4', radius: 18, blur: true, motion: true, rail: false },
   load() {
     try { Object.assign(Look.state, JSON.parse(localStorage.getItem('exo.look') || '{}')); } catch { /* use defaults */ }
     if (Look.state.material === 'blur') Look.state.material = 'clear';
@@ -884,16 +884,32 @@ const Look = {
     root.classList.toggle('still', !motion);
     // Never thinner than about half, or text gets lost on a bright wallpaper.
     root.style.setProperty('--solid', `${100 - glass * 0.8}%`);
-    root.style.setProperty('--hi', accent);
-    root.style.setProperty('--glow', glow);
+    const color = (value, fallback) => /^#[\da-f]{6}$/i.test(value) ? value : fallback;
+    const primary = color(accent, '#fafafa'), secondary = color(Look.state.secondary, '#b6bed4'), tertiary = color(glow, '#8b5cf6');
+    const radius = Math.min(32, Math.max(0, Number(Look.state.radius) || 0));
+    const luminance = primary.slice(1).match(/../g).map((n) => parseInt(n, 16) / 255)
+      .map((n) => n <= 0.04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4).reduce((a, n, i) => a + n * [.2126, .7152, .0722][i], 0);
+    root.style.setProperty('--hi', primary);
+    root.style.setProperty('--on-primary', luminance > .179 ? '#000' : '#fff');
+    root.style.setProperty('--secondary', secondary);
+    root.style.setProperty('--corner', radius + 'px');
+    root.classList.toggle('no-blur', !Look.state.blur);
+    root.style.setProperty('--glow', tertiary);
     document.body.classList.toggle('rail', rail);
     if (!!on !== Look.wasOn) { Look.wasOn = !!on; ServerMap.draw(); }
-    const want = on ? material : 'none';
+    const want = on && Look.state.blur ? material : 'none';
     if (HOST && Look.sent !== want) {
       Look.sent = want;
       HOST.core.invoke('set_glass', { material: want }).catch(() => toast('Windows could not apply that background'));
     }
     if (!byId('lookPop')) return;
+    byId('lookPrimary').value = primary;
+    byId('lookSecondary').value = secondary;
+    byId('lookTertiary').value = tertiary;
+    byId('lookRadius').value = radius;
+    setText(byId('lookRadiusVal'), radius + ' px');
+    byId('lookBlur').checked = Look.state.blur;
+    byId('lookMotion').parentElement.setAttribute('aria-pressed', String(motion));
     byId('lookGlass').value = glass;
     setText(byId('lookGlassVal'), glass ? `${glass}%` : 'Off');
     byId('lookGlass').disabled = !HOST;
@@ -906,6 +922,11 @@ const Look = {
     byId('btnRail')?.setAttribute('aria-expanded', !rail);
   },
   attach() {
+    for (const [id, key] of [['lookPrimary','accent'], ['lookSecondary','secondary'], ['lookTertiary','glow']]) {
+      byId(id).addEventListener('input', e => Look.set(key, e.target.value));
+    }
+    byId('lookRadius').addEventListener('input', e => Look.set('radius', Number(e.target.value)));
+    byId('lookBlur').addEventListener('change', e => Look.set('blur', e.target.checked));
     byId('lookGlass').addEventListener('input', (e) => Look.set('glass', Number(e.target.value)));
     byId('lookMaterial').addEventListener('click', (e) => { const v = e.target.closest('button')?.dataset.v; if (v) Look.set('material', v); });
     byId('lookAccent').addEventListener('click', (e) => { const v = e.target.closest('button')?.dataset.v; if (v) Look.set('accent', v); });
@@ -1195,7 +1216,7 @@ const Exa = {
     setText(byId('exaCount'), n > 9 ? '9+' : String(n));
     byId('exaBtn').title = n ? `${n} new notice${n === 1 ? '' : 's'}` : 'Notices and auto check';
     const mood = Exa.data.checking || Setup.job ? 'busy' : 'calm';
-    if (Exa.mood !== mood) { Exa.mood = mood; byId('exaFace').innerHTML = exaArt(mood, 28, true); }
+    if (Exa.mood !== mood) { Exa.mood = mood; byId('exaFace').innerHTML = mascotHidden() ? icon('chevron', 18) : exaArt(mood, 28, true); }
   },
   async load() {
     try { Exa.data = await (await fetch('/_api/notices')).json(); } catch { return; }
@@ -1247,7 +1268,7 @@ const Exa = {
     setText(byId('ocNow'), Exa.data.checking ? 'Checking' : 'Check now');
     byId('exaPanel').classList.toggle('busy', !!Exa.data.checking);
     setHtml(byId('exaList'), Exa.data.notices.map((n) => `<button type="button" class="on-row" ${n.pid ? `data-pid="${esc(n.pid)}"` : ''}>${exaArt(n.mood, 38, true)}<span><b>${esc(n.title)}${n.count > 1 ? ` <i>${n.count} times</i>` : ''}</b><span>${esc(n.body)}</span><small>${Context.ago(n.id / 1000)}</small></span></button>`).join('')
-      || '<p>Nothing yet. Blocked Luna requests and check results show up here.</p>');
+      || '<p>Nothing yet. Blocked model requests and check results show up here.</p>');
   },
   goTo(pid) {
     if (!pid || !S.providers.some((p) => p.id === pid)) return;

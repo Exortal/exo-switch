@@ -752,7 +752,7 @@ const Dubias = {
   image: (src) => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = src; }),
   /* A shared picture can leave out whose relay it was. The maker's own API is never a secret. */
   /* A model check with a clear answer is celebrated, or not, by two. */
-  duo: (r) => (r.kind !== 'ask' && (r.verdict === 'real' || r.verdict === 'fake') ? `/_ui/exa/duo_${r.verdict}.webp` : ''),
+  duo: (r) => (!mascotHidden() && r.kind !== 'ask' && (r.verdict === 'real' || r.verdict === 'fake') ? `/_ui/exa/duo_${r.verdict}.webp` : ''),
   secret: () => Dubias.hide === true,
   who: (r) => (Dubias.secret() && !r.official ? 'Private provider' : r.provider),
   async paintPicture(r) {
@@ -787,7 +787,7 @@ const Dubias = {
       g.addColorStop(0, 'rgba(139,92,246,.75)'); g.addColorStop(1, 'rgba(139,92,246,0)');
       c.fillStyle = g; c.fillRect(x, H - h, 4, h);
     }
-    const [logo, exa] = await Promise.all([Dubias.image('/icon.png?v=2.0.1').catch(() => null), Dubias.image(Dubias.duo(r) || exaSrc(w.face))]);
+    const [logo, exa] = await Promise.all([Dubias.image('/icon.png?v=2.0.1').catch(() => null), mascotHidden() ? null : Dubias.image(Dubias.duo(r) || exaSrc(w.face))]);
     if (logo) { c.save(); c.beginPath(); c.roundRect(56, 44, 40, 40, 10); c.clip(); c.drawImage(logo, 56, 44, 40, 40); c.restore(); }
     text('Exo Switch', 110, 71, 22, '#fafafa', { weight: 600 });
     text(`${ask ? 'Prompt test' : 'Dubias model test'}, ${Dubias.day(r.id)}`, W - 56, 70, 17, '#a3a3a3', { align: 'right' });
@@ -814,7 +814,7 @@ const Dubias = {
         else Dubias.facts(s).filter(([k]) => k !== 'First word').slice(0, 5).reduce((at, [k, v]) => { text(k, at, 714, 15, '#a3a3a3'); const a = c.measureText(k).width; return at + Math.max(a, text(v, at, 739, 19, '#fafafa', { weight: 600 })) + 26; }, x);
         x += 556;
       }
-      c.drawImage(exa, 44, 752, 131, 140);
+      if (exa) c.drawImage(exa, 44, 752, 131, 140);
       if (r.good != null) { text(r.good ? 'Good' : 'Bad', 192, 822, 34, w.color, { weight: 700 }); text(r.good ? `${Dubias.who(r)} holds up, judged by eye` : `${Dubias.who(r)} falls short, judged by eye`, 192, 852, 18, '#d4d4d4', { max: 600 }); }
       else text('Same prompt, same moment', 192, 834, 20, '#d4d4d4');
     } else if (ask) {
@@ -823,7 +823,7 @@ const Dubias = {
       text(r.model, 736, 190, 34, '#fafafa', { weight: 600, max: 408, min: 20 });
       const y = wrap(r.prompt, 736, 230, 19, '#d4d4d4', 408, 5, 28);
       Dubias.facts(r).filter(([n]) => n !== 'First word').slice(0, 4).forEach(([n, v], i) => { const x = 736 + (i % 2) * 204, at = Math.max(y + 14, 300) + Math.floor(i / 2) * 50; text(n, x, at, 15, '#a3a3a3'); text(v, x, at + 23, 19, '#fafafa', { weight: 600, max: 196 }); });
-      c.drawImage(exa, 766, 424, 243, 260);
+      if (exa) c.drawImage(exa, 766, 424, 243, 260);
       if (r.good != null) text(r.good ? 'Good' : 'Bad', 1026, 520, 34, w.color, { weight: 700 });
     } else {
       // Dial
@@ -864,8 +864,8 @@ const Dubias = {
       for (let n = 1; n <= 355; n++) { const i = n - 1, x = 740 + (i % 36) * 10.6, y = y0 + 50 + Math.floor(i / 36) * 13.2; c.globalAlpha = 0.1 + 0.9 * Math.sqrt(seen[n] / peak); box(x, y, 8.4, 10.6, 2.5, seen[n] ? '#a78bfa' : '#737373'); c.globalAlpha = 1; }
       text(`${total} numbers it wrote, 1 to 355`, 740, y0 + 204, 15, '#a3a3a3');
       // In front of the cards: the pair sits on their upper edge and runs off the side.
-      if (Dubias.duo(r)) { const h = r.verdict === 'real' ? 240 : 270, wide = h * exa.width / exa.height; c.drawImage(exa, W - wide, 422 - h, wide, h); }
-      else c.drawImage(exa, 890, 98, 278, 297);
+      if (exa && Dubias.duo(r)) { const h = r.verdict === 'real' ? 240 : 270, wide = h * exa.width / exa.height; c.drawImage(exa, W - wide, 422 - h, wide, h); }
+      else if (exa) c.drawImage(exa, 890, 98, 278, 297);
     }
     text(duo ? '' : ask ? 'Made with Exo Switch' : 'Fingerprints by Dubias, lm.ikale.io. Fit among known models, not proof.', 56, H - 34, 15, '#e5e5e5');
     text('github.com/Exortal/exo-switch', W - 56, H - 34, 15, '#e5e5e5', { align: 'right' });

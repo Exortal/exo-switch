@@ -124,7 +124,7 @@ fn parse_sorted_models(body: &str) -> Vec<String> {
                     .or_else(|| it.get("id").and_then(|v| v.as_str()))
                     .or_else(|| it.get("name").and_then(|v| v.as_str()));
                 if let Some(m) = mid {
-                    let clean = m.trim();
+                    let clean = m.trim().strip_prefix("models/").unwrap_or(m.trim());
                     if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
                         raw_list.push(clean.to_string());
                     }
@@ -195,9 +195,11 @@ fn model_rank(m: &str) -> u8 {
     {
         return 2;
     }
-    if ["gpt-4", "claude", "gemini", "deepseek", "qwen", "kimi", "glm"]
-        .iter()
-        .any(|k| l.contains(k))
+    if [
+        "gpt-4", "claude", "gemini", "deepseek", "qwen", "kimi", "glm",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
     {
         return 3;
     }
@@ -235,7 +237,12 @@ struct RelayRes {
 }
 
 /// The headers Exo sends when it asks a provider something itself.
-pub(crate) fn relay_headers(entry: &ProviderEntry, url: &str, api_key: &str, stream_mode: bool) -> reqwest::header::HeaderMap {
+pub(crate) fn relay_headers(
+    entry: &ProviderEntry,
+    url: &str,
+    api_key: &str,
+    stream_mode: bool,
+) -> reqwest::header::HeaderMap {
     let mut hdrs = reqwest::header::HeaderMap::new();
     hdrs.insert(
         reqwest::header::USER_AGENT,
@@ -266,6 +273,13 @@ pub(crate) fn relay_headers(entry: &ProviderEntry, url: &str, api_key: &str, str
         hdrs.insert(reqwest::header::HeaderName::from_static("session_id"), sv);
     }
     apply_provider_headers(&mut hdrs, entry, &entry.base_url);
+    if crate::wire::native_path("models", entry) {
+        hdrs.remove(reqwest::header::AUTHORIZATION);
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(api_key) {
+            hdrs.insert("x-goog-api-key", value);
+        }
+        return hdrs;
+    }
     let bl = entry.base_url.to_ascii_lowercase();
     let ul = url.to_ascii_lowercase();
     if entry.protocol.eq_ignore_ascii_case("anthropic")
@@ -417,7 +431,24 @@ pub async fn test_single_model_raw(
     })
     .to_string();
 
-    let r = if prefer_anthropic {
+    let r = if crate::wire::native_path("models", entry) {
+        invoke_relay_request(
+            client,
+            entry,
+            &crate::wire::gemini::generate_url(base_clean, &m, false),
+            reqwest::Method::POST,
+            api_key,
+            Some(
+                json!({"contents":[{"parts":[{"text":"Reply with OK."}]}],
+            "generationConfig":{"maxOutputTokens":16}})
+                .to_string(),
+            ),
+            15,
+            false,
+            1,
+        )
+        .await
+    } else if prefer_anthropic {
         invoke_relay_request(
             client,
             entry,
@@ -667,8 +698,13 @@ fn push_probe_state(state: &AppState, pid: &str) {
 pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     let _permit = state.probe_sem.clone().acquire_owned().await.ok();
 
-    let entry = state.config_snapshot().providers.get(&pid).cloned();
-    let Some(entry) = entry else { return };
+    let cfg = state.config_snapshot();
+    let Some(entry) = cfg.providers.get(&pid).cloned() else {
+        return;
+    };
+    if cfg.sessions.slots(&pid, &entry).is_some() {
+        return;
+    }
 
     let now_str = || Local::now().format("%H:%M:%S").to_string();
 
@@ -828,7 +864,10 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
             (
                 "offline",
                 "HTML 200".to_string(),
-                format!("GET /models returned HTML instead of JSON.{}", fallback_note),
+                format!(
+                    "GET /models returned HTML instead of JSON.{}",
+                    fallback_note
+                ),
             )
         } else {
             (
@@ -952,11 +991,15 @@ pub async fn test_provider_models_for_harness(
         set.remove(&pid);
     }
 
-    let entry = state.config_snapshot().providers.get(&pid).cloned();
-    let Some(entry) = entry else {
+    let cfg = state.config_snapshot();
+    let Some(entry) = cfg.providers.get(&pid).cloned() else {
         finish_batch_member(&state, run_id);
         return;
     };
+    if cfg.sessions.slots(&pid, &entry).is_some() {
+        finish_batch_member(&state, run_id);
+        return;
+    }
 
     let api_key = entry
         .keys
@@ -1018,7 +1061,10 @@ pub async fn test_provider_models_for_harness(
                 mark_provider_done(
                     &state,
                     &pid,
-                    &format!("Auth 401: {}", extract_error_snippet(&m_res.body, &m_res.error)),
+                    &format!(
+                        "Auth 401: {}",
+                        extract_error_snippet(&m_res.body, &m_res.error)
+                    ),
                 );
                 finish_batch_member(&state, run_id);
                 return;

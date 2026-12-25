@@ -94,8 +94,32 @@ pub async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if method != Method::POST || !is_inference_path(subpath.trim_start_matches('/')) {
+    if method != Method::POST
+        || (!is_inference_path(subpath.trim_start_matches('/'))
+            && !subpath.ends_with("count_tokens"))
+    {
         return proxy_forward(state, explicit_pid, subpath, method, uri, headers, body).await;
+    }
+
+    // Mask before metering, retries or protocol conversion; restore only on
+    // the downstream leg. Never silently forward unparseable guarded input.
+    let mut guard = crate::privacy::Guard::from_config(&state.config_snapshot());
+    let body = match guard.protect(body) {
+        Ok(body) => body,
+        Err(message) => {
+            use axum::response::IntoResponse;
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error":{"type":"privacy_guard","message":message}})),
+            )
+                .into_response();
+        }
+    };
+    if guard.hits > 0 {
+        state
+            .secrets_redacted
+            .fetch_add(guard.hits as u64, Ordering::Relaxed);
+        state.usage_dirty.store(true, Ordering::Relaxed);
     }
 
     let current = Arc::new(Current {
@@ -107,7 +131,15 @@ pub async fn forward(
     let resp = CURRENT
         .scope(
             current.clone(),
-            proxy_forward(state.clone(), explicit_pid, subpath, method, uri, headers, body),
+            proxy_forward(
+                state.clone(),
+                explicit_pid,
+                subpath,
+                method,
+                uri,
+                headers,
+                body,
+            ),
         )
         .await;
 
@@ -118,7 +150,7 @@ pub async fn forward(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("text/event-stream"));
     if rec == 0 || !streaming {
-        return resp;
+        return guard.respond(resp).await;
     }
 
     let (parts, inner) = resp.into_parts();
@@ -129,7 +161,9 @@ pub async fn forward(
         }
         chunk
     });
-    Response::from_parts(parts, Body::from_stream(stream))
+    guard
+        .respond(Response::from_parts(parts, Body::from_stream(stream)))
+        .await
 }
 
 /// Splits the prompt into parts off the request path, then reports its size.
@@ -230,7 +264,13 @@ impl Meter {
     fn emit(&self, phase: &str) {
         let secs = self.first.map_or(0.0, |t| t.elapsed().as_secs_f64());
         let rate = if secs > 0.4 { self.tokens / secs } else { 0.0 };
-        emit_flow(&self.state, self.id, phase, self.tokens.round() as u64, rate);
+        emit_flow(
+            &self.state,
+            self.id,
+            phase,
+            self.tokens.round() as u64,
+            rate,
+        );
     }
 }
 
@@ -318,8 +358,17 @@ fn json_tokens(v: &Value) -> f64 {
             .filter(|(k, _)| {
                 !matches!(
                     k.as_str(),
-                    "encrypted_content" | "signature" | "data" | "image_url" | "id" | "call_id"
-                        | "tool_use_id" | "tool_call_id" | "type" | "role" | "cache_control"
+                    "encrypted_content"
+                        | "signature"
+                        | "data"
+                        | "image_url"
+                        | "id"
+                        | "call_id"
+                        | "tool_use_id"
+                        | "tool_call_id"
+                        | "type"
+                        | "role"
+                        | "cache_control"
                 )
             })
             .map(|(k, v)| text_tokens(k) + json_tokens(v))
@@ -391,7 +440,14 @@ fn remember_mix(client: &'static str, rec: u64, mix: Mix) {
         mix.sum() < prev.mix.sum() * 0.3 && prev.at.elapsed() < Duration::from_secs(600)
     });
     if !side_request {
-        all.insert(client, StoredMix { rec, mix, at: Instant::now() });
+        all.insert(
+            client,
+            StoredMix {
+                rec,
+                mix,
+                at: Instant::now(),
+            },
+        );
     }
 }
 
@@ -488,7 +544,11 @@ pub fn load_snapshot(state: &AppState) -> Value {
         .into_iter()
         .map(|(id, (active, per_minute))| json!({ "id": id, "active": active, "requests": per_minute }))
         .collect();
-    let percent = if log.peak == 0 { 0.0 } else { tokens as f64 / log.peak as f64 * 100.0 };
+    let percent = if log.peak == 0 {
+        0.0
+    } else {
+        tokens as f64 / log.peak as f64 * 100.0
+    };
     json!({
         "ok": true,
         "active": open.len(),
@@ -532,7 +592,12 @@ pub fn context_snapshot(state: &AppState) -> Value {
     let from_proxy = |id: &str| proxy_usage(id, &activity, known.as_ref());
 
     let mut services = vec![
-        ("codex", "Codex", codex_route(), codex.or_else(|| from_proxy("codex"))),
+        (
+            "codex",
+            "Codex",
+            codex_route(),
+            codex.or_else(|| from_proxy("codex")),
+        ),
         (
             "claude",
             "Claude",
@@ -540,7 +605,12 @@ pub fn context_snapshot(state: &AppState) -> Value {
                 .or_else(|| file_route(&claude_settings_path())),
             claude_usage().or_else(|| from_proxy("claude")),
         ),
-        ("opencode", "OpenCode", file_route(&opencode_config_path()), from_proxy("opencode")),
+        (
+            "opencode",
+            "OpenCode",
+            file_route(&opencode_config_path()),
+            from_proxy("opencode"),
+        ),
         (
             "gemini",
             "Gemini CLI",
@@ -550,12 +620,29 @@ pub fn context_snapshot(state: &AppState) -> Value {
         (
             "deepseek",
             "DeepSeek",
-            file_route(&dsh_home_dir().join("profiles").join("desktop").join("cordis.patch.yml"))
-                .or_else(|| file_route(&dsh_home_dir().join("profiles").join("web").join("cordis.patch.yml")))
-                .or_else(|| file_route(&deepseek_config_path())),
+            file_route(
+                &dsh_home_dir()
+                    .join("profiles")
+                    .join("desktop")
+                    .join("cordis.patch.yml"),
+            )
+            .or_else(|| {
+                file_route(
+                    &dsh_home_dir()
+                        .join("profiles")
+                        .join("web")
+                        .join("cordis.patch.yml"),
+                )
+            })
+            .or_else(|| file_route(&deepseek_config_path())),
             from_proxy("deepseek"),
         ),
-        ("cli", "CLI", route_in(&get_user_env_var("OPENAI_BASE_URL")), from_proxy("cli")),
+        (
+            "cli",
+            "CLI",
+            route_in(&get_user_env_var("OPENAI_BASE_URL")),
+            from_proxy("cli"),
+        ),
     ];
     for (id, name, route) in crate::harnesses::extra_harness_routes() {
         services.push((id, name, route, from_proxy(id)));
@@ -590,7 +677,10 @@ fn usage_json(u: Usage, mix: Option<&StoredMix>) -> Value {
                 ("Tool definitions", m.mix.tool_defs),
                 ("Instructions", m.mix.instructions),
             ];
-            (parts.map(|(l, t)| (l, (t * k).round() as u64)).to_vec(), true)
+            (
+                parts.map(|(l, t)| (l, (t * k).round() as u64)).to_vec(),
+                true,
+            )
         }
         None => (u.items, false),
     };
@@ -615,8 +705,14 @@ fn window_for(model: &str) -> u64 {
     }
     if has("claude") || has("opus") || has("sonnet") || has("haiku") {
         // Everything up to the 4.5 generation, and older, has the 200k window.
-        let old = has("claude-3") || has("claude-2") || has("-4-5") || has("-4.5")
-            || has("-4-1") || has("-4.1") || has("-4-0") || has("-4-2025");
+        let old = has("claude-3")
+            || has("claude-2")
+            || has("-4-5")
+            || has("-4.5")
+            || has("-4-1")
+            || has("-4.1")
+            || has("-4-0")
+            || has("-4-2025");
         return if old { 200_000 } else { 1_000_000 };
     }
     if has("fable") || has("mythos") {
@@ -632,7 +728,11 @@ fn window_for(model: &str) -> u64 {
         return 272_000;
     }
     if has("deepseek") {
-        return if has("-v3") || has("-r1") { 128_000 } else { 1_000_000 };
+        return if has("-v3") || has("-r1") {
+            128_000
+        } else {
+            1_000_000
+        };
     }
     128_000
 }
@@ -779,13 +879,23 @@ fn parse_claude(lines: &[&str], mtime: u64) -> Option<Usage> {
         }
         let project = folder_name(v.get("cwd").and_then(Value::as_str).unwrap_or(""));
         if compacted {
-            let Some(post) = v.pointer("/compactMetadata/postTokens").and_then(Value::as_u64)
+            let Some(post) = v
+                .pointer("/compactMetadata/postTokens")
+                .and_then(Value::as_u64)
             else {
                 continue;
             };
-            return Some(claude_result(post, String::new(), project, mtime, vec![("Summary", post)]));
+            return Some(claude_result(
+                post,
+                String::new(),
+                project,
+                mtime,
+                vec![("Summary", post)],
+            ));
         }
-        let Some(msg) = v.get("message") else { continue };
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
         let model = msg.get("model").and_then(Value::as_str).unwrap_or("");
         let Some(u) = msg.get("usage").filter(|_| model != "<synthetic>") else {
             continue;
@@ -796,7 +906,13 @@ fn parse_claude(lines: &[&str], mtime: u64) -> Option<Usage> {
             continue;
         }
         let items = vec![("Cached input", cached), ("New input", fresh)];
-        return Some(claude_result(cached + fresh, model.into(), project, mtime, items));
+        return Some(claude_result(
+            cached + fresh,
+            model.into(),
+            project,
+            mtime,
+            items,
+        ));
     }
     None
 }
@@ -808,10 +924,18 @@ fn claude_result(
     mtime: u64,
     items: Vec<(&'static str, u64)>,
 ) -> Usage {
-    let limit = if model.is_empty() { 1_000_000 } else { window_for(&model) };
+    let limit = if model.is_empty() {
+        1_000_000
+    } else {
+        window_for(&model)
+    };
     Usage {
         used,
-        limit: if used > limit { limit.max(1_000_000) } else { limit },
+        limit: if used > limit {
+            limit.max(1_000_000)
+        } else {
+            limit
+        },
         limit_estimated: true,
         model,
         project,
@@ -847,7 +971,11 @@ fn parse_gemini(text: &str, mtime: u64) -> Option<Usage> {
             }
         })
     };
-    match whole.as_ref().and_then(|v| v.get("messages")).and_then(Value::as_array) {
+    match whole
+        .as_ref()
+        .and_then(|v| v.get("messages"))
+        .and_then(Value::as_array)
+    {
         Some(msgs) => msgs.iter().rev().find_map(from_msg),
         None => text
             .lines()
@@ -866,7 +994,9 @@ fn mtime_of(meta: &fs::Metadata) -> u64 {
 }
 
 fn walk(dir: &Path, depth: usize, keep: &dyn Fn(&Path) -> bool, best: &mut Vec<(u64, PathBuf)>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let Ok(meta) = e.metadata() else { continue };
         let p = e.path();
@@ -952,13 +1082,17 @@ fn has_ext(p: &Path, ext: &str) -> bool {
 }
 
 fn codex_usage() -> Option<Usage> {
-    let files = newest_files(home_dir().join(".codex").join("sessions"), &|p| has_ext(p, "jsonl"));
+    let files = newest_files(home_dir().join(".codex").join("sessions"), &|p| {
+        has_ext(p, "jsonl")
+    });
     // Helper agents write their own files; the window shown is the main chat's.
     let main: Vec<_> = files
         .into_iter()
         .filter(|(_, p)| {
             let mut head = vec![0u8; 4096];
-            let read = File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+            let read = File::open(p)
+                .and_then(|mut f| f.read(&mut head))
+                .unwrap_or(0);
             !String::from_utf8_lossy(&head[..read]).contains("\"subagent\"")
         })
         .collect();
@@ -1011,7 +1145,12 @@ fn codex_route() -> Option<String> {
     let text = fs::read_to_string(codex_config_path()).ok()?;
     let cfg: toml::Value = toml::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let active = cfg.get("model_provider")?.as_str()?;
-    route_in(cfg.get("model_providers")?.get(active)?.get("base_url")?.as_str()?)
+    route_in(
+        cfg.get("model_providers")?
+            .get(active)?
+            .get("base_url")?
+            .as_str()?,
+    )
 }
 
 #[cfg(test)]
@@ -1027,7 +1166,10 @@ mod tests {
         ];
         let u = parse_codex(&lines, 1).unwrap();
         assert_eq!((u.used, u.limit), (102_000, 258_400));
-        assert_eq!((u.model.as_str(), u.project.as_str()), ("gpt-6.3-astra", "shop"));
+        assert_eq!(
+            (u.model.as_str(), u.project.as_str()),
+            ("gpt-6.3-astra", "shop")
+        );
         assert_eq!(u.items.iter().map(|i| i.1).sum::<u64>(), u.used);
         assert_eq!(codex_percent_left(29_100, 258_400), 93);
         assert_eq!(codex_percent_left(5_000, 258_400), 100);
@@ -1042,7 +1184,10 @@ mod tests {
             r#"{"message":{"model":"<synthetic>","usage":{"input_tokens":0}}}"#,
         ];
         let u = parse_claude(&lines, 1).unwrap();
-        assert_eq!((u.used, u.limit, u.project.as_str()), (51_000, 1_000_000, "app"));
+        assert_eq!(
+            (u.used, u.limit, u.project.as_str()),
+            (51_000, 1_000_000, "app")
+        );
         assert_eq!(window_for("claude-haiku-4-5-20251001"), 200_000);
         assert_eq!(window_for("claude-sonnet-4-6"), 1_000_000);
     }
@@ -1050,18 +1195,32 @@ mod tests {
     #[test]
     fn delta_text_is_counted_in_every_protocol() {
         let count = |s: &str| sse_delta_tokens(s.as_bytes());
-        assert_eq!(count(r#"data: {"type":"response.output_text.delta","delta":"abcdefgh"}"#), 2.0);
-        assert_eq!(count(r#"data: {"choices":[{"delta":{"content":"abcd"}}]}"#), 1.0);
-        assert_eq!(count(r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcd"}}"#), 1.0);
+        assert_eq!(
+            count(r#"data: {"type":"response.output_text.delta","delta":"abcdefgh"}"#),
+            2.0
+        );
+        assert_eq!(
+            count(r#"data: {"choices":[{"delta":{"content":"abcd"}}]}"#),
+            1.0
+        );
+        assert_eq!(
+            count(
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcd"}}"#
+            ),
+            1.0
+        );
         assert_eq!(count("data: [DONE]"), 0.0);
         assert_eq!(count("event: ping"), 0.0);
     }
 
     #[test]
     fn prompt_is_split_by_kind() {
-        let mix = prompt_mix(br#"{"instructions":"aaaaaaaa","tools":[{"name":"bbbb"}],"input":[
+        let mix = prompt_mix(
+            br#"{"instructions":"aaaaaaaa","tools":[{"name":"bbbb"}],"input":[
             {"role":"user","content":[{"type":"input_text","text":"cccccccc"}]},
-            {"type":"function_call_output","call_id":"x","output":"dddddddddddd"}]}"#).unwrap();
+            {"type":"function_call_output","call_id":"x","output":"dddddddddddd"}]}"#,
+        )
+        .unwrap();
         assert!(mix.instructions == 2.0 && mix.tool_defs > 0.0);
         assert!(mix.conversation > 0.0 && mix.tool_calls > mix.conversation);
         assert!(prompt_mix(b"not json").is_none());
