@@ -15,7 +15,10 @@ use std::time::UNIX_EPOCH;
 
 pub const CODEX_MODEL_PROVIDER_ID: &str = "custom";
 
-pub fn resolve_target_model(entry: &ProviderEntry, requested_model: Option<&str>) -> Option<String> {
+pub fn resolve_target_model(
+    entry: &ProviderEntry,
+    requested_model: Option<&str>,
+) -> Option<String> {
     if let Some(m) = requested_model {
         let trimmed = m.trim();
         if !trimmed.is_empty() {
@@ -266,7 +269,10 @@ fn write_codex_model_catalog(
     }
 
     let catalog_path = codex_dir.join("exo_model_catalog.json");
-    let Some(tpl) = (!models.is_empty()).then(load_codex_bundled_template).flatten() else {
+    let Some(tpl) = (!models.is_empty())
+        .then(load_codex_bundled_template)
+        .flatten()
+    else {
         // Never write a guessed fallback schema; remove any stale catalog file so Codex always boots cleanly.
         if catalog_path.exists() {
             let _ = fs::remove_file(&catalog_path);
@@ -346,6 +352,9 @@ pub fn wire_codex(
         return Err("Add a provider with an API key first.".to_string());
     };
     let entry = entry_ref.clone();
+    if !via_proxy && cfg.sessions.slots(&pid, &entry).is_some() {
+        return Err("Session credentials require the Exo Switch proxy.".into());
+    }
 
     // Always use a fixed "custom" provider ID (matches cc-switch convention) so switching
     // upstream providers never invalidates existing Codex chat sessions with
@@ -417,7 +426,15 @@ pub fn wire_codex(
     head = set_toml_root_key(&head, "model_provider", &format!("\"{}\"", codex_pid));
     head = set_toml_root_key(&head, "model_auto_compact_token_limit", "230000");
 
-    let harness_models = filter_harness_models("codex", &entry, available_models, requested_model);
+    let mut harness_models =
+        filter_harness_models("codex", &entry, available_models, requested_model);
+    if via_proxy {
+        for id in crate::aggregation::selected(cfg) {
+            if !harness_models.contains(id) {
+                harness_models.push(id.clone());
+            }
+        }
+    }
     let target_model = harness_models
         .first()
         .cloned()
@@ -474,7 +491,7 @@ pub fn wire_codex(
     let safe_name = display_name.replace('"', "\\\"");
 
     let mut extra_hdr_line = String::new();
-    if !entry.extra_headers.is_empty() {
+    if !via_proxy && !entry.extra_headers.is_empty() {
         let pairs: Vec<String> = entry
             .extra_headers
             .iter()
@@ -526,13 +543,18 @@ pub fn wire_codex(
     }
 
     let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, clean.as_bytes()).map_err(|e| format!("write temp config.toml failed: {}", e))?;
+    fs::write(&tmp, clean.as_bytes())
+        .map_err(|e| format!("write temp config.toml failed: {}", e))?;
     fs::rename(&tmp, &path).map_err(|e| format!("replace config.toml failed: {}", e))?;
 
     cfg.default_provider = pid.clone();
     let _ = save_config(cfg);
 
-    let mode_label = if via_proxy { "Exo Proxy" } else { "Direct Relay" };
+    let mode_label = if via_proxy {
+        "Exo Proxy"
+    } else {
+        "Direct Relay"
+    };
     trace_line(&format!(
         "WIRE_CODEX      | pid={:<11} | mode={:<12} | model={} | url={}",
         pid,
@@ -555,7 +577,11 @@ pub fn wire_codex(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restart_app { " · restarting Codex" } else { "" };
+    let restart_note = if restart_app {
+        " · restarting Codex"
+    } else {
+        ""
+    };
     Ok(format!(
         "Activated {} in Codex via {}{}{}.",
         display_name, mode_label, model_note, restart_note
@@ -572,7 +598,8 @@ pub fn wire_opencode(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    let harness_models = filter_harness_models("opencode", entry, available_models, requested_model);
+    let harness_models =
+        filter_harness_models("opencode", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
         .cloned()
@@ -657,7 +684,11 @@ pub fn wire_opencode(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted { " · restarting if open" } else { "" };
+    let restart_note = if restarted {
+        " · restarting if open"
+    } else {
+        ""
+    };
     Ok(format!(
         "Wired OpenCode to {}{}{}.",
         display_name, model_note, restart_note
@@ -1165,7 +1196,10 @@ pub fn match_provider_id(
     let usable = |pid_k: &str| -> bool {
         cfg.providers
             .get(pid_k)
-            .map(|e| !e.base_url.trim().is_empty() && !e.keys.is_empty())
+            .map(|e| {
+                !e.base_url.trim().is_empty()
+                    && (!e.keys.is_empty() || cfg.sessions.slots(pid_k, e).is_some())
+            })
             .unwrap_or(false)
     };
 
@@ -1179,34 +1213,34 @@ pub fn match_provider_id(
         .unwrap_or(false);
 
     if !is_fixed_slot {
-    if let Some(cand) = raw_pid.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if cfg.providers.contains_key(cand) && usable(cand) {
-            return Some(cand.to_string());
+        if let Some(cand) = raw_pid.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if cfg.providers.contains_key(cand) && usable(cand) {
+                return Some(cand.to_string());
+            }
+            let low = cand.to_lowercase();
+            let slug: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            for (k, e) in &cfg.providers {
+                if !usable(k) {
+                    continue;
+                }
+                let name_low = e.name.trim().to_lowercase();
+                if k.to_lowercase() == low || name_low == low {
+                    return Some(k.clone());
+                }
+                let k_slug: String = k
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                let n_slug: String = name_low
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if !slug.is_empty() && (k_slug == slug || n_slug == slug) {
+                    return Some(k.clone());
+                }
+            }
         }
-        let low = cand.to_lowercase();
-        let slug: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        for (k, e) in &cfg.providers {
-            if !usable(k) {
-                continue;
-            }
-            let name_low = e.name.trim().to_lowercase();
-            if k.to_lowercase() == low || name_low == low {
-                return Some(k.clone());
-            }
-            let k_slug: String = k
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect();
-            let n_slug: String = name_low
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect();
-            if !slug.is_empty() && (k_slug == slug || n_slug == slug) {
-                return Some(k.clone());
-            }
-        }
-    }
     }
 
     let u = raw_url.trim();
@@ -1360,7 +1394,11 @@ pub fn wire_claude_code(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted { " · restarting if open" } else { "" };
+    let restart_note = if restarted {
+        " · restarting if open"
+    } else {
+        ""
+    };
     Ok(format!(
         "Wired Claude Desktop & Code to {}{}{}.",
         display_name, model_note, restart_note
@@ -1544,7 +1582,10 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
     profile.insert("inferenceGatewayAuthScheme".to_string(), json!("bearer"));
     profile.insert("inferenceGatewayBaseUrl".to_string(), json!(local_url));
     profile.insert("inferenceProvider".to_string(), json!("gateway"));
-    profile.insert("inferenceModels".to_string(), Value::Array(inference_models));
+    profile.insert(
+        "inferenceModels".to_string(),
+        Value::Array(inference_models),
+    );
     write_json_object_atomic(&profile_path, &profile)?;
 
     // 4. Register Exo Switch profile in configLibrary/_meta.json and set appliedId
@@ -1570,7 +1611,10 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
         }));
     }
     meta.insert("entries".to_string(), Value::Array(entries));
-    meta.insert("appliedId".to_string(), json!(EXO_CLAUDE_DESKTOP_PROFILE_ID));
+    meta.insert(
+        "appliedId".to_string(),
+        json!(EXO_CLAUDE_DESKTOP_PROFILE_ID),
+    );
     write_json_object_atomic(&meta_path, &meta)?;
 
     Ok(model_count)
@@ -1645,7 +1689,11 @@ fn yaml_quote(s: &str) -> String {
     format!("\"{}\"", escaped)
 }
 
-fn update_dsh_credentials_yaml(dsh_home: &Path, key_name: &str, key_value: &str) -> Result<(), String> {
+fn update_dsh_credentials_yaml(
+    dsh_home: &Path,
+    key_name: &str,
+    key_value: &str,
+) -> Result<(), String> {
     fs::create_dir_all(dsh_home).map_err(|e| format!("create .dsh dir failed: {}", e))?;
     let creds_path = dsh_home.join(".credentials.yaml");
     let existing = fs::read_to_string(&creds_path).unwrap_or_default();
@@ -1761,7 +1809,8 @@ pub fn wire_deepseek_harness(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    let harness_models = filter_harness_models("deepseek", entry, available_models, requested_model);
+    let harness_models =
+        filter_harness_models("deepseek", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
         .cloned()
@@ -1852,7 +1901,11 @@ pub fn wire_deepseek_harness(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted { " · restarting if open" } else { "" };
+    let restart_note = if restarted {
+        " · restarting if open"
+    } else {
+        ""
+    };
     Ok(format!(
         "Wired DeepSeek Harness to {}{}{}.",
         display_name, model_note, restart_note

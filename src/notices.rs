@@ -28,7 +28,11 @@ pub struct AutoCheck {
 
 impl Default for AutoCheck {
     fn default() -> Self {
-        Self { enabled: false, minutes: 30, providers: Vec::new() }
+        Self {
+            enabled: false,
+            minutes: 30,
+            providers: Vec::new(),
+        }
     }
 }
 
@@ -57,7 +61,10 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 /// the count of a recent one in the same group.
 fn store(all: &mut VecDeque<Notice>, mut n: Notice) -> (Notice, bool) {
     if !n.group.is_empty() {
-        if let Some(old) = all.iter_mut().find(|o| o.group == n.group && n.id - o.id < GROUP_SECS * 1000) {
+        if let Some(old) = all
+            .iter_mut()
+            .find(|o| o.group == n.group && n.id - o.id < GROUP_SECS * 1000)
+        {
             old.count += 1;
             return (old.clone(), false);
         }
@@ -85,13 +92,14 @@ fn push(mood: &'static str, title: String, body: String, pid: &str, group: Strin
     let Ok((n, new)) = list().lock().map(|mut l| store(&mut l, n)) else {
         return;
     };
-    let overlay = state.config_snapshot().exa_overlay && crate::overlay::can_show();
+    let cfg = state.config_snapshot();
+    let overlay = cfg.exa_overlay && !cfg.hide_mascot && crate::overlay::can_show();
     let tray = {
         let (title, body) = (n.title.clone(), n.body.clone());
         move || crate::tray::notify(&title, &body)
     };
     if new && overlay {
-        crate::overlay::show(n.id, tray);
+        crate::overlay::show(n.id, state.clone(), tray);
     } else if new && state.events_tx.receiver_count() == 0 {
         tray();
     }
@@ -104,11 +112,20 @@ fn push(mood: &'static str, title: String, body: String, pid: &str, group: Strin
 /// The window finished something while the user was elsewhere.
 pub fn say(good: bool, title: &str, body: &str, pid: &str) {
     let cut = |s: &str, max: usize| s.chars().take(max).collect::<String>();
-    push(if good { "good" } else { "bad" }, cut(title, 90), cut(body, 300), pid, String::new());
+    push(
+        if good { "good" } else { "bad" },
+        cut(title, 90),
+        cut(body, 300),
+        pid,
+        String::new(),
+    );
 }
 
 pub fn snapshot() -> Value {
-    let notices: Vec<Notice> = list().lock().map(|l| l.iter().cloned().collect()).unwrap_or_default();
+    let notices: Vec<Notice> = list()
+        .lock()
+        .map(|l| l.iter().cloned().collect())
+        .unwrap_or_default();
     json!({ "ok": true, "notices": notices, "checking": CHECKING.load(Ordering::Relaxed) })
 }
 
@@ -122,8 +139,15 @@ fn provider_name(state: &AppState, pid: &str) -> String {
 
 #[derive(Debug, PartialEq)]
 enum Luna<'a> {
-    Rerouted { pid: &'a str, from: &'a str, to: &'a str },
-    Blocked { pid: &'a str, model: &'a str },
+    Rerouted {
+        pid: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
+    Blocked {
+        pid: &'a str,
+        model: &'a str,
+    },
 }
 
 fn parse_luna(line: &str) -> Option<Luna<'_>> {
@@ -133,8 +157,13 @@ fn parse_luna(line: &str) -> Option<Luna<'_>> {
     let _direction = cols.next()?;
     let last = cols.next()?;
     match kind {
-        "LUNA_UPGRADED" => last.split_once(" -> ").map(|(from, to)| Luna::Rerouted { pid, from, to }),
-        "LUNA_BLOCKED" => last.strip_prefix("model=").map(|model| Luna::Blocked { pid, model }),
+        "LUNA_UPGRADED" => {
+            last.split_once(" -> ")
+                .map(|(from, to)| Luna::Rerouted { pid, from, to })
+        }
+        "LUNA_BLOCKED" => last
+            .strip_prefix("model=")
+            .map(|model| Luna::Blocked { pid, model }),
         _ => None,
     }
 }
@@ -158,7 +187,7 @@ pub fn from_trace(line: &str) {
             };
             push(
                 "luna",
-                "Luna blocked".into(),
+                "Model fallback blocked".into(),
                 format!("{who} tried to use {from}. Exo blocked it and used {to}."),
                 pid,
                 format!("up:{pid}:{from}:{to}"),
@@ -166,7 +195,7 @@ pub fn from_trace(line: &str) {
         }
         Some(Luna::Blocked { pid, model }) => push(
             "luna",
-            "Luna blocked".into(),
+            "Model fallback blocked".into(),
             format!(
                 "{} tried to answer with {model} instead of the model you asked for. Exo stopped it.",
                 provider_name(state, pid)
@@ -224,7 +253,9 @@ pub async fn check(state: Arc<AppState>, asked: bool) {
     let (mut fine, mut total) = (0, 0);
     for pid in state.config_snapshot().auto_check.providers.clone() {
         let cfg = state.config_snapshot();
-        let Some(entry) = cfg.providers.get(&pid) else { continue };
+        let Some(entry) = cfg.providers.get(&pid) else {
+            continue;
+        };
         if !entry.keys.iter().any(|k| !k.trim().is_empty()) {
             continue;
         }
@@ -252,12 +283,21 @@ pub async fn check(state: Arc<AppState>, asked: bool) {
 
 async fn check_one(state: &Arc<AppState>, pid: &str, default_model: &str) -> bool {
     let probe = |state: &AppState| {
-        state.probe_states.lock().ok().and_then(|m| m.get(pid).cloned()).unwrap_or_default()
+        state
+            .probe_states
+            .lock()
+            .ok()
+            .and_then(|m| m.get(pid).cloned())
+            .unwrap_or_default()
     };
-    let before = seen().lock().ok().and_then(|s| s.get(pid).cloned()).unwrap_or_else(|| Seen {
-        models: probe(state).models.into_iter().collect(),
-        up: None,
-    });
+    let before = seen()
+        .lock()
+        .ok()
+        .and_then(|s| s.get(pid).cloned())
+        .unwrap_or_else(|| Seen {
+            models: probe(state).models.into_iter().collect(),
+            up: None,
+        });
 
     // A failed scan can keep the old list, so start from an empty one.
     if let Ok(mut m) = state.probe_states.lock() {
@@ -288,8 +328,18 @@ async fn check_one(state: &Arc<AppState>, pid: &str, default_model: &str) -> boo
         push(mood, title, body, pid, String::new());
     }
     if let Ok(mut s) = seen().lock() {
-        let models = if models.is_empty() { before.models } else { models };
-        s.insert(pid.to_string(), Seen { models, up: Some(up) });
+        let models = if models.is_empty() {
+            before.models
+        } else {
+            models
+        };
+        s.insert(
+            pid.to_string(),
+            Seen {
+                models,
+                up: Some(up),
+            },
+        );
     }
     up
 }
@@ -308,7 +358,11 @@ fn changes(
             out.push(("bad", format!("{name} has a problem"), why));
         }
         None if before.up == Some(false) => {
-            out.push(("good", format!("{name} is back"), "It is answering again.".into()));
+            out.push((
+                "good",
+                format!("{name} is back"),
+                "It is answering again.".into(),
+            ));
         }
         _ => {}
     }
@@ -343,17 +397,45 @@ mod tests {
 
     #[test]
     fn luna_lines_match_what_the_proxy_writes() {
-        let up = format!("LUNA_UPGRADED   | pid={:<11} | dir=outbound       | {} -> {}", "omni", "gpt-6-luna", "gpt-6.3-astra");
-        assert_eq!(parse_luna(&up), Some(Luna::Rerouted { pid: "omni", from: "gpt-6-luna", to: "gpt-6.3-astra" }));
-        let no = format!("LUNA_BLOCKED    | pid={:<11} | dir={:<14} | model={}", "omni", "stream_late", "gpt-6-luna");
-        assert_eq!(parse_luna(&no), Some(Luna::Blocked { pid: "omni", model: "gpt-6-luna" }));
-        assert_eq!(parse_luna("FAILOVER_ROUTE  | from=a -> to=b | model=c"), None);
+        let up = format!(
+            "LUNA_UPGRADED   | pid={:<11} | dir=outbound       | {} -> {}",
+            "omni", "gpt-6-luna", "gpt-6.3-astra"
+        );
+        assert_eq!(
+            parse_luna(&up),
+            Some(Luna::Rerouted {
+                pid: "omni",
+                from: "gpt-6-luna",
+                to: "gpt-6.3-astra"
+            })
+        );
+        let no = format!(
+            "LUNA_BLOCKED    | pid={:<11} | dir={:<14} | model={}",
+            "omni", "stream_late", "gpt-6-luna"
+        );
+        assert_eq!(
+            parse_luna(&no),
+            Some(Luna::Blocked {
+                pid: "omni",
+                model: "gpt-6-luna"
+            })
+        );
+        assert_eq!(
+            parse_luna("FAILOVER_ROUTE  | from=a -> to=b | model=c"),
+            None
+        );
     }
 
     #[test]
     fn repeats_are_counted_not_repeated() {
         let n = |id, group: &str| Notice {
-            id, mood: "luna", title: "t".into(), body: "b".into(), pid: "p".into(), count: 1, group: group.into(),
+            id,
+            mood: "luna",
+            title: "t".into(),
+            body: "b".into(),
+            pid: "p".into(),
+            count: 1,
+            group: group.into(),
         };
         let mut all = VecDeque::new();
         assert!(store(&mut all, n(1_000, "a")).1);
@@ -370,15 +452,28 @@ mod tests {
 
     #[test]
     fn checks_speak_only_on_change() {
-        let set = |s: &str| s.split_whitespace().map(str::to_string).collect::<HashSet<_>>();
+        let set = |s: &str| {
+            s.split_whitespace()
+                .map(str::to_string)
+                .collect::<HashSet<_>>()
+        };
         let seen = |m: &str, up| Seen { models: set(m), up };
         let titles = |b: &Seen, m: &str, t: Option<&str>| {
-            changes("Omni", b, &set(m), t.map(Into::into)).into_iter().map(|c| c.1).collect::<Vec<_>>()
+            changes("Omni", b, &set(m), t.map(Into::into))
+                .into_iter()
+                .map(|c| c.1)
+                .collect::<Vec<_>>()
         };
         assert!(titles(&seen("", None), "a b", None).is_empty());
         assert!(titles(&seen("a b", Some(true)), "a b", None).is_empty());
-        assert_eq!(titles(&seen("a b", Some(true)), "a c d", None), ["2 new models at Omni", "1 model gone from Omni"]);
-        assert_eq!(titles(&seen("a", Some(true)), "", Some("timeout")), ["Omni has a problem"]);
+        assert_eq!(
+            titles(&seen("a b", Some(true)), "a c d", None),
+            ["2 new models at Omni", "1 model gone from Omni"]
+        );
+        assert_eq!(
+            titles(&seen("a", Some(true)), "", Some("timeout")),
+            ["Omni has a problem"]
+        );
         assert!(titles(&seen("a", Some(false)), "", Some("timeout")).is_empty());
         assert_eq!(titles(&seen("a", Some(false)), "a", None), ["Omni is back"]);
     }

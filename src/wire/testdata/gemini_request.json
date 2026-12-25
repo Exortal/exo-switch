@@ -1,0 +1,30 @@
+{
+  "systemInstruction": { "parts": [{ "text": "You are terse." }] },
+  "contents": [
+    { "role": "user", "parts": [{ "text": "Book a table." }] },
+    { "role": "model", "parts": [
+      { "thought": true, "thoughtSignature": "sig", "text": "Let me think." },
+      { "text": "Sure." },
+      { "functionCall": { "name": "book_table", "args": { "people": 4 } } }
+    ] },
+    { "role": "user", "parts": [
+      { "functionResponse": { "name": "book_table", "response": { "ok": true } } },
+      { "text": "Thanks!" }
+    ] }
+  ],
+  "tools": [{
+    "googleSearch": {},
+    "functionDeclarations": [{
+      "name": "book_table",
+      "description": "Books a table",
+      "parameters": { "type": "OBJECT", "properties": { "people": { "type": "NUMBER" } } }
+    }]
+  }],
+  "toolConfig": { "functionCallingConfig": { "mode": "AUTO" } },
+  "generationConfig": {
+    "temperature": 0.2,
+    "topP": 0.9,
+    "maxOutputTokens": 256,
+    "thinkingConfig": { "thinkingBudget": 1024 }
+  }
+}

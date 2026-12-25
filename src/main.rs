@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aggregation;
 mod anti_luna;
+mod auth_import;
 mod cc_compat;
 mod changelog;
 mod config;
 mod dubias;
+mod endpoint;
 mod features;
 mod geo;
 mod guard;
@@ -12,19 +15,24 @@ mod harnesses;
 mod live;
 mod notices;
 mod overlay;
+mod privacy;
 mod probe;
 mod providers;
 mod proxy;
+mod runaway;
+mod threadripper;
 mod tray;
 mod upgrader;
 mod usage_sync;
+mod wire;
+mod workspace;
 mod updater;
 mod wiring;
 
 use crate::anti_luna::is_luna_model;
 use crate::config::{
     base_local_url, codex_backup_path, codex_config_path, is_auto_start_enabled, load_config,
-    local_host, local_port, normalize_base_url, read_trace_tail, resolve_provider_display_name,
+    normalize_base_url, read_trace_tail, resolve_provider_display_name,
     resolved_update_repo, save_config, set_auto_start, set_user_env_var, slugify_provider_id,
     ProviderEntry, ProxyConfig,
 };
@@ -59,7 +67,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,7 +97,7 @@ async fn route_named_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    live::forward(state, Some(provider_id), subpath, method, uri, headers, body).await
+    wire::serve(state, Some(provider_id), subpath, method, uri, headers, body).await
 }
 
 async fn route_default_provider(
@@ -100,16 +108,18 @@ async fn route_default_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    live::forward(state, None, subpath, method, uri, headers, body).await
+    wire::serve(state, None, subpath, method, uri, headers, body).await
 }
 
 // ---------------------------------------------------------------------------
 // Dashboard UI & SSE Stream
 // ---------------------------------------------------------------------------
-async fn serve_dashboard() -> impl IntoResponse {
+async fn serve_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
         [(header::CACHE_CONTROL, "no-cache")],
-        Html(DASHBOARD_HTML),
+        Html(if state.config_snapshot().hide_mascot {
+            std::borrow::Cow::Owned(DASHBOARD_HTML.replacen("<html ", "<html class=\"no-mascot\" ", 1))
+        } else { std::borrow::Cow::Borrowed(DASHBOARD_HTML) }),
     )
 }
 
@@ -135,8 +145,11 @@ async fn serve_fx_js() -> impl IntoResponse {
 }
 
 /// The page inside the desktop overlay.
-async fn serve_exa() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-cache")], Html(EXA_HTML))
+async fn serve_exa(State(state): State<Arc<AppState>>) -> Response {
+    if state.config_snapshot().hide_mascot {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    ([(header::CACHE_CONTROL, "no-cache")], Html(EXA_HTML)).into_response()
 }
 
 async fn serve_exa_css() -> impl IntoResponse {
@@ -363,7 +376,8 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut provs_out = Vec::with_capacity(pids.len());
     for pid in pids {
         if let Some(entry) = cfg_snap.providers.get(&pid) {
-            let keys_count = entry.keys.iter().filter(|k| !k.trim().is_empty()).count();
+            let session = cfg_snap.sessions.slots(&pid, entry);
+            let keys_count = session.as_ref().map(Vec::len).unwrap_or_else(|| entry.keys.iter().filter(|k| !k.trim().is_empty()).count());
             let probe = probe_snap.get(&pid).cloned().unwrap_or_default();
             provs_out.push(json!({
                 "id": pid,
@@ -373,6 +387,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "env_key": entry.env_key,
                 "accent": if entry.accent.is_empty() { "#E86A33" } else { &entry.accent },
                 "key_count": keys_count,
+                "session_only": session.is_some(),
                 "default_model": entry.default_model,
                 "fallback_model": entry.fallback_model,
                 "extra_headers": entry.extra_headers,
@@ -408,8 +423,12 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "circuit_failure_threshold": cfg_snap.circuit_failure_threshold,
             "circuit_cooldown_seconds": cfg_snap.circuit_cooldown_seconds,
             "privacy_filter_enabled": cfg_snap.privacy_filter_enabled,
+            "reasoning_guard_enabled": cfg_snap.reasoning_guard_enabled,
+            "decacher_enabled": cfg_snap.decacher_enabled,
             "update_repo": resolved_update_repo(&cfg_snap.update_repo),
             "notify_luna": cfg_snap.notify_luna,
+            "blocked_models": cfg_snap.blocked_models,
+            "hide_mascot": cfg_snap.hide_mascot,
             "exa_overlay": cfg_snap.exa_overlay,
             "auto_check": cfg_snap.auto_check,
             "dubias": cfg_snap.dubias,
@@ -481,7 +500,11 @@ struct SettingsReq {
     circuit_failure_threshold: Option<u32>,
     circuit_cooldown_seconds: Option<u64>,
     privacy_filter_enabled: Option<bool>,
+    reasoning_guard_enabled: Option<bool>,
+    decacher_enabled: Option<bool>,
     update_repo: Option<String>,
+    blocked_models: Option<Vec<String>>,
+    hide_mascot: Option<bool>,
     notify_luna: Option<bool>,
     exa_overlay: Option<bool>,
     auto_check: Option<notices::AutoCheck>,
@@ -494,6 +517,10 @@ async fn api_settings(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SettingsReq>,
 ) -> Json<Value> {
+    if req.blocked_models.as_ref().is_some_and(|ids| ids.len() > 128 || ids.iter().any(|id| id.trim().is_empty() || id.len() > 200 || id.chars().any(char::is_control))) {
+        return Json(json!({"ok":false,"message":"Enter at most 128 exact model IDs, up to 200 characters each."}));
+    }
+    let hide_mascot = req.hide_mascot;
     state.update_config(|cfg| {
         if let Some(v) = req.cooldown_seconds {
             cfg.cooldown_seconds = v.clamp(5, 600);
@@ -536,9 +563,12 @@ async fn api_settings(
         if let Some(v) = req.circuit_cooldown_seconds {
             cfg.circuit_cooldown_seconds = v.clamp(10, 600);
         }
-        if let Some(v) = req.notify_luna {
-            cfg.notify_luna = v;
+        if let Some(ids) = req.blocked_models {
+            cfg.blocked_models = ids.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+            cfg.blocked_models.sort_unstable(); cfg.blocked_models.dedup();
         }
+        if let Some(v) = req.hide_mascot { cfg.hide_mascot = v; }
+        if let Some(v) = req.notify_luna { cfg.notify_luna = v; }
         if let Some(v) = req.exa_overlay {
             cfg.exa_overlay = v;
         }
@@ -554,6 +584,12 @@ async fn api_settings(
         if let Some(v) = req.privacy_filter_enabled {
             cfg.privacy_filter_enabled = v;
         }
+        if let Some(v) = req.reasoning_guard_enabled {
+            cfg.reasoning_guard_enabled = v;
+        }
+        if let Some(v) = req.decacher_enabled {
+            cfg.decacher_enabled = v;
+        }
         if let Some(v) = req.model_upgrader_enabled {
             cfg.model_upgrader_enabled = v;
         }
@@ -568,6 +604,10 @@ async fn api_settings(
         }
         let _ = save_config(cfg);
     });
+    if hide_mascot == Some(true) {
+        // Close an overlay that was already visible when the setting changed.
+        overlay::dismiss();
+    }
     Json(json!({ "ok": true }))
 }
 
@@ -586,14 +626,14 @@ async fn api_test_upgrader(
     if req_model.is_empty() {
         return Json(json!({ "ok": false, "message": "Enter a model name to test." }));
     }
-    if is_luna_model(req_model) {
+    if crate::anti_luna::blocked(req_model, &cfg.blocked_models) {
         return Json(json!({
             "ok": true,
             "matched": true,
             "via": "anti-luna",
             "from": req_model,
-            "target": "Auto flagship (Anti-Luna Shield always active)",
-            "rule_name": "Anti-Luna Shield",
+            "target": "Allowed provider default or flagship",
+            "rule_name": "Blocked model policy",
             "strategy": "anti-luna"
         }));
     }
@@ -816,7 +856,7 @@ async fn api_save_provider(
             .or_else(|| prev.as_ref().map(|p| p.protocol.clone()))
             .unwrap_or_else(|| "auto".to_string());
         let protocol = match protocol_raw.as_str() {
-            "responses" | "chat_completions" => protocol_raw,
+            "responses" | "chat_completions" | "anthropic" | "gemini" => protocol_raw,
             _ => "auto".to_string(),
         };
         let mirror_urls = mirrors_opt
@@ -874,6 +914,10 @@ async fn api_delete_provider(
         if cfg.providers.remove(&pid).is_none() {
             return false;
         }
+        // Imported OAuth/API credentials are session-only. Drop them when the
+        // corresponding provider is removed rather than retaining secrets in
+        // the backend's in-memory rotation pool.
+        cfg.sessions.remove(&pid);
         cfg.failover_queue.retain(|x| x != &pid);
         if cfg.default_provider == pid {
             cfg.default_provider = cfg.providers.keys().next().cloned().unwrap_or_default();
@@ -1100,6 +1144,7 @@ async fn api_import(
     state.update_config(|cfg| {
         if !req.merge {
             cfg.providers.clear();
+            cfg.sessions.clear();
         }
         for (pid, mut entry) in req.config.providers {
             entry.base_url = normalize_base_url(&entry.base_url);
@@ -1121,6 +1166,8 @@ async fn api_import(
         cfg.circuit_failure_threshold = req.config.circuit_failure_threshold.clamp(1, 20);
         cfg.circuit_cooldown_seconds = req.config.circuit_cooldown_seconds.clamp(10, 600);
         cfg.privacy_filter_enabled = req.config.privacy_filter_enabled;
+        cfg.reasoning_guard_enabled = req.config.reasoning_guard_enabled;
+        cfg.decacher_enabled = req.config.decacher_enabled;
         cfg.failover_queue = req
             .config
             .failover_queue
@@ -1745,59 +1792,35 @@ async fn api_test_all(State(state): State<Arc<AppState>>) -> Json<Value> {
 // ---------------------------------------------------------------------------
 // Native Desktop App Window Launcher (Zero Background UI RAM on Close)
 // ---------------------------------------------------------------------------
-enum PortStatus {
-    Free,
-    ExoSwitchRunning,
-    OtherProcess,
-}
-
-fn check_port_status() -> PortStatus {
-    use std::io::{Read, Write};
-    let addr: SocketAddr = format!("{}:{}", local_host(), local_port()).parse().unwrap();
-    // Instant when nothing listens; a refused connection is slow on Windows.
-    if std::net::TcpListener::bind(addr).is_ok() {
-        return PortStatus::Free;
-    }
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
-        return PortStatus::Free;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let req = format!(
-        "GET /_api/health HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-        local_host(), local_port()
-    );
-    if stream.write_all(req.as_bytes()).is_ok() {
-        let mut buf = [0u8; 512];
-        if let Ok(n) = stream.read(&mut buf) {
-            let txt = String::from_utf8_lossy(&buf[..n]);
-            if txt.contains("\"exo-switch\"") {
-                return PortStatus::ExoSwitchRunning;
-            }
+/// Keep the actual listener; probing a free port and rebinding races other apps.
+fn allocate_listener(preferred: SocketAddr, last: Option<SocketAddr>) -> std::io::Result<TcpListener> {
+    let mut addrs = vec![last.unwrap_or(preferred)];
+    if addrs[0] != preferred { addrs.push(preferred); }
+    addrs.push(SocketAddr::new(preferred.ip(), 0));
+    for addr in addrs {
+        match TcpListener::bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if addr.port() != 0 && e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            #[cfg(windows)]
+            Err(e) if addr.port() != 0 && e.raw_os_error() == Some(10013) => continue,
+            Err(e) => return Err(e),
         }
     }
-    PortStatus::OtherProcess
+    unreachable!()
 }
 
-fn free_port_if_occupied_by_legacy_proxy() {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps = format!(
-            "Get-NetTCPConnection -LocalPort {} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}",
-            local_port()
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        for _ in 0..15 {
-            if matches!(check_port_status(), PortStatus::Free) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    #[test]
+    fn occupied_listener_survives_and_discovered_port_is_reused() {
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wanted = busy.local_addr().unwrap();
+        let allocated = allocate_listener(wanted, None).unwrap();
+        let active = allocated.local_addr().unwrap();
+        assert_ne!(wanted, active); assert!(std::net::TcpStream::connect(wanted).is_ok());
+        drop(allocated);
+        assert_eq!(allocate_listener(wanted, Some(active)).unwrap().local_addr().unwrap(), active);
     }
 }
 
@@ -1877,19 +1900,33 @@ async fn main() {
     }));
     let headless = std::env::args().any(|a| a == "--headless" || a == "--background");
 
-    match check_port_status() {
-        PortStatus::ExoSwitchRunning => {
+    let preferred = endpoint::preferred();
+    let record = endpoint::record_path(preferred);
+    std::fs::create_dir_all(record.parent().unwrap()).expect("create proxy discovery directory");
+    let instance = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(record.with_extension("lock")).expect("open proxy instance lock");
+    match instance.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => {
             if !headless {
-                launch_app_window();
+                for _ in 0..30 {
+                    let addr = endpoint::remembered(preferred).unwrap_or(preferred);
+                    if endpoint::healthy(addr) { config::set_active_addr(addr); launch_app_window(); break; }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             return;
         }
-        PortStatus::OtherProcess => {
-            free_port_if_occupied_by_legacy_proxy();
-        }
-        PortStatus::Free => {}
+        Err(e) => panic!("proxy instance lock: {e}"),
     }
-
+    let previous = endpoint::remembered(preferred);
+    let reserved = allocate_listener(preferred, previous).expect("allocate proxy listener");
+    let active = reserved.local_addr().expect("bound proxy address");
+    config::set_active_addr(active);
+    config::atomic_write_file(&record, active.port().to_string().as_bytes()).expect("publish proxy port");
+    if active != preferred { config::trace_line(&format!("LISTEN          | preferred={preferred} | active={active}")); }
+    reserved.set_nonblocking(true).expect("configure proxy listener");
+    let listener = tokio::net::TcpListener::from_std(reserved).expect("use reserved proxy listener");
     let cfg = load_config();
     let state = AppState::new(cfg);
     notices::start(state.clone());
@@ -1959,6 +1996,8 @@ async fn main() {
         .route("/_api/stats", get(api_state))
         .route("/_api/toggle", post(api_toggle))
         .route("/_api/settings", post(api_settings))
+        .route("/_api/workspace/manifest", get(workspace::manifest))
+        .route("/_api/aggregation/catalog", get(aggregation::catalog))
         .route("/_api/upgrader/test", post(api_test_upgrader))
         .route("/_api/onboarding/seen", post(api_onboarding_seen))
         .route("/_api/providers/restore-presets", post(api_restore_presets))
@@ -1998,20 +2037,22 @@ async fn main() {
         .route("/_api/test-provider/:pid", post(api_test_provider))
         .route("/_api/test-model/:pid", post(api_test_model))
         .route("/_api/test-all", post(api_test_all))
+        .merge(
+            Router::new()
+                .route("/_api/codex/threadripper", post(threadripper::run))
+                .route("/_api/workspace", post(workspace::edit))
+                .route("/_api/import/oauth", post(auth_import::import))
+                .route("/_api/aggregation/catalog", post(aggregation::save))
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+                .layer(axum::middleware::from_fn(guard::local_editor)),
+        )
+        .route("/p/:provider_id/v1beta/*subpath", any(route_named_provider))
         .route("/p/:provider_id/v1/*subpath", any(route_named_provider))
+        .route("/v1beta/*subpath", any(route_default_provider))
         .route("/v1/*subpath", any(route_default_provider))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(axum::middleware::from_fn(guard::only_local))
         .with_state(state.clone());
-
-    let bind_host = local_host();
-    let bind_port = local_port();
-    let addr: SocketAddr = format!("{}:{}", bind_host, bind_port)
-        .parse()
-        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], bind_port)));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("bind local proxy listener");
 
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     tray::spawn_tray(state.clone(), shutdown_notify.clone());

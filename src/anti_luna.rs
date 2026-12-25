@@ -18,10 +18,16 @@ pub fn is_luna_model(name: &str) -> bool {
     !s.is_empty() && luna_regex().is_match(s)
 }
 
-pub fn extract_protocol_luna(obj: &Value) -> Option<String> {
+pub fn blocked(name: &str, extra: &[String]) -> bool {
+    let name = name.trim().strip_prefix("models/").unwrap_or(name.trim());
+    is_luna_model(name) || extra.iter().any(|id| id.eq_ignore_ascii_case(name))
+}
+
+pub fn blocked_protocol_model(obj: &Value, extra: &[String]) -> Option<String> {
     let map = obj.as_object()?;
     let candidates = [
         map.get("model").and_then(|v| v.as_str()),
+        map.get("modelVersion").and_then(|v| v.as_str()),
         map.get("response")
             .and_then(|r| r.as_object())
             .and_then(|r| r.get("model"))
@@ -32,7 +38,7 @@ pub fn extract_protocol_luna(obj: &Value) -> Option<String> {
             .and_then(|v| v.as_str()),
     ];
     for c in candidates.into_iter().flatten() {
-        if is_luna_model(c) {
+        if blocked(c, extra) {
             return Some(c.trim().to_string());
         }
     }
@@ -43,7 +49,9 @@ pub fn obj_has_protocol_model(obj: &Value) -> bool {
     let Some(map) = obj.as_object() else {
         return false;
     };
-    if map.get("model").and_then(|v| v.as_str()).is_some() {
+    if map.get("modelVersion").and_then(|v| v.as_str()).is_some()
+        || map.get("model").and_then(|v| v.as_str()).is_some()
+    {
         return true;
     }
     if map
@@ -75,7 +83,7 @@ pub struct SseScanResult {
     pub carry: String,
 }
 
-pub fn scan_sse_lines(buf: &str) -> SseScanResult {
+pub fn scan_sse_lines(buf: &str, extra: &[String]) -> SseScanResult {
     if !buf.contains('\n') {
         return SseScanResult {
             bad_luna: None,
@@ -118,7 +126,7 @@ pub fn scan_sse_lines(buf: &str) -> SseScanResult {
                 if let Some(caps) = re.captures(payload) {
                     if let Some(m) = caps.get(1) {
                         let m_str = m.as_str().trim();
-                        if is_luna_model(m_str) {
+                        if blocked(m_str, extra) {
                             return SseScanResult {
                                 bad_luna: Some(m_str.to_string()),
                                 saw_model: true,
@@ -137,7 +145,7 @@ pub fn scan_sse_lines(buf: &str) -> SseScanResult {
             continue;
         };
 
-        if let Some(bad) = extract_protocol_luna(&obj) {
+        if let Some(bad) = blocked_protocol_model(&obj, extra) {
             return SseScanResult {
                 bad_luna: Some(bad),
                 saw_model: true,
@@ -159,7 +167,9 @@ pub fn scan_sse_lines(buf: &str) -> SseScanResult {
 
         if let Some(map) = obj.as_object() {
             let ev_type = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if ev_type.ends_with(".delta") || map.contains_key("delta") || map.contains_key("choices")
+            if ev_type.ends_with(".delta")
+                || map.contains_key("delta")
+                || map.contains_key("choices")
             {
                 saw_delta = true;
             }
@@ -179,6 +189,7 @@ pub fn extract_model_from_value(obj: &Value) -> Option<String> {
     let map = obj.as_object()?;
     for cand in [
         map.get("model").and_then(|v| v.as_str()),
+        map.get("modelVersion").and_then(|v| v.as_str()),
         map.get("response")
             .and_then(|r| r.as_object())
             .and_then(|r| r.get("model"))
@@ -213,7 +224,7 @@ pub fn luna_block_response(
     let payload = json!({
         "error": {
             "message": format!(
-                "Blocked by Exo Switch: '{}' is a banned Luna model (source={}, provider={}). Switch provider or model.",
+                "Blocked by Exo Switch: '{}' is blocked by the model policy (source={}, provider={}). Switch provider or model.",
                 bad_model,
                 direction,
                 if pid_hint.is_empty() { "active" } else { pid_hint }
@@ -225,17 +236,56 @@ pub fn luna_block_response(
     (status, Json(payload)).into_response()
 }
 
-pub fn strip_luna_from_models_json(body: &[u8]) -> Option<Vec<u8>> {
+pub fn strip_blocked_models(body: &[u8], extra: &[String]) -> Option<Vec<u8>> {
     let mut obj: Value = serde_json::from_slice(body).ok()?;
-    let data = obj.get_mut("data")?.as_array_mut()?;
+    let key = if obj.get("data").is_some() {
+        "data"
+    } else {
+        "models"
+    };
+    let data = obj.get_mut(key)?.as_array_mut()?;
     let orig_len = data.len();
     data.retain(|item| {
-        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        !is_luna_model(id)
+        let id = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        !blocked(id, extra)
     });
     if data.len() != orig_len {
         serde_json::to_vec(&obj).ok()
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn exact_extra_ids_are_checked_in_native_metadata_and_lists_only() {
+        let ids = vec!["small-fast".to_owned()];
+        assert!(blocked("SMALL-fast", &ids) && blocked("gpt-luna", &ids));
+        assert!(!blocked("small-faster", &ids));
+        assert_eq!(
+            scan_sse_lines("data: {\"modelVersion\":\"small-fast\"}\n", &ids)
+                .bad_luna
+                .as_deref(),
+            Some("small-fast")
+        );
+        assert!(blocked_protocol_model(&json!({"content":"small-fast"}), &ids).is_none());
+        let list = strip_blocked_models(
+            br#"{"models":[{"name":"models/small-fast"},{"name":"models/large"}]}"#,
+            &ids,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&list).unwrap()["models"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
