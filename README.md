@@ -12,7 +12,7 @@ Keep long coding sessions alive across **Codex**, **Claude Code**, **OpenCode**,
 
 <br />
 
-[![Version](https://img.shields.io/badge/version-2.0.0-7B5BFB?style=for-the-badge)](https://github.com/Exortal/exo-switch/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.0.1-7B5BFB?style=for-the-badge)](https://github.com/Exortal/exo-switch/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-x64-15181E?style=for-the-badge&logo=windows11&logoColor=ECEEF2)](#download--install)
 [![Rust](https://img.shields.io/badge/Rust-Native%20LTO-15181E?style=for-the-badge&logo=rust&logoColor=ECEEF2)](Cargo.toml)
 [![License](https://img.shields.io/badge/License-MIT-15181E?style=for-the-badge)](LICENSE)
@@ -88,17 +88,17 @@ Version 2.0 is a ground-up evolution of the desktop experience and proxy engine:
 
 ### Recommended: Windows Installer (x64)
 
-1. Download **`ExoSwitch-Setup-v2.0.0.exe`** and **`SHA256SUMS.txt`** from the [GitHub Releases](https://github.com/Exortal/exo-switch/releases/latest) page.
+1. Download **`ExoSwitch-Setup-v2.0.1.exe`** and **`SHA256SUMS.txt`** from the [GitHub Releases](https://github.com/Exortal/exo-switch/releases/latest) page.
 2. *(Optional)* Verify the checksum in PowerShell:
    ```powershell
-   Get-FileHash .\ExoSwitch-Setup-v2.0.0.exe -Algorithm SHA256
+   Get-FileHash .\ExoSwitch-Setup-v2.0.1.exe -Algorithm SHA256
    Get-Content .\SHA256SUMS.txt
    ```
-3. Run **`ExoSwitch-Setup-v2.0.0.exe`**. It installs per-user under `%LOCALAPPDATA%\ExoSwitch` (no administrator rights required), creates Start Menu and Desktop shortcuts, and opens Exo Switch immediately.
+3. Run **`ExoSwitch-Setup-v2.0.1.exe`**. It installs per-user under `%LOCALAPPDATA%\ExoSwitch` (no administrator rights required), creates Start Menu and Desktop shortcuts, and opens Exo Switch immediately.
 
 ### Portable Archive (No Installer)
 
-Prefer a portable folder? Download **`exo-switch-v2.0.0-windows-x64.zip`**, extract it, and run **`exo-switch.exe`** while keeping **`exo-switch-ui.exe`** and **`WebView2Loader.dll`** in the same folder.
+Prefer a portable folder? Download **`exo-switch-v2.0.1-windows-x64.zip`**, extract it, and run **`exo-switch.exe`** while keeping **`exo-switch-ui.exe`** and **`WebView2Loader.dll`** in the same folder.
 
 > **Prerequisite:** Windows 10/11 x64 with Microsoft Edge WebView2 Runtime (already pre-installed on Windows 11).
 
