@@ -1849,9 +1849,14 @@ async fn api_test_all(State(state): State<Arc<AppState>>) -> Json<Value> {
 // Native Desktop App Window Launcher (Zero Background UI RAM on Close)
 // ---------------------------------------------------------------------------
 /// Keep the actual listener; probing a free port and rebinding races other apps.
+/// Prefer `preferred` (default 127.0.0.1:8791) whenever available so wired tools
+/// stay on the canonical address; fall back to `last` or an ephemeral port only
+/// while `preferred` is occupied.
 fn allocate_listener(preferred: SocketAddr, last: Option<SocketAddr>) -> std::io::Result<TcpListener> {
-    let mut addrs = vec![last.unwrap_or(preferred)];
-    if addrs[0] != preferred { addrs.push(preferred); }
+    let mut addrs = vec![preferred];
+    if let Some(prev) = last.filter(|a| *a != preferred) {
+        addrs.push(prev);
+    }
     addrs.push(SocketAddr::new(preferred.ip(), 0));
     for addr in addrs {
         match TcpListener::bind(addr) {
@@ -1874,9 +1879,25 @@ mod port_tests {
         let wanted = busy.local_addr().unwrap();
         let allocated = allocate_listener(wanted, None).unwrap();
         let active = allocated.local_addr().unwrap();
-        assert_ne!(wanted, active); assert!(std::net::TcpStream::connect(wanted).is_ok());
+        assert_ne!(wanted, active);
+        assert!(std::net::TcpStream::connect(wanted).is_ok());
         drop(allocated);
-        assert_eq!(allocate_listener(wanted, Some(active)).unwrap().local_addr().unwrap(), active);
+        assert_eq!(
+            allocate_listener(wanted, Some(active))
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+            active
+        );
+        // Once the preferred port is free again, return to it instead of staying stranded.
+        drop(busy);
+        assert_eq!(
+            allocate_listener(wanted, Some(active))
+                .unwrap()
+                .local_addr()
+                .unwrap(),
+            wanted
+        );
     }
 }
 

@@ -563,9 +563,19 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
                 std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
             }
             Err(e) => {
-                // Leave the last working configuration untouched on failure.
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("replace file failed: {e}"));
+                // On Windows, AV or concurrent readers can briefly hold rename locks;
+                // fall back to direct overwrite only when retrying rename still fails.
+                #[cfg(windows)]
+                {
+                    let res = fs::write(path, content);
+                    let _ = fs::remove_file(&tmp);
+                    return res.map_err(|e2| format!("replace file failed: {e} / {e2}"));
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("replace file failed: {e}"));
+                }
             }
         }
     }

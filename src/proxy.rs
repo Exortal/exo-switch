@@ -2464,17 +2464,33 @@ async fn forward(
         let mut base_body = req_body.clone();
 
         let is_gemini_provider = crate::wire::native_path("models", entry);
-        let mut bridge_mode = if track_inference && clean_sub.eq_ignore_ascii_case("responses") {
+        let mut bridge_mode = if track_inference
+            && clean_sub
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case("responses")
+        {
+            let base_l = base_url.to_ascii_lowercase();
             match entry.protocol.as_str() {
                 "gemini" => BridgeMode::Gemini,
                 "anthropic" => BridgeMode::Anthropic,
                 "chat_completions" => BridgeMode::Chat,
                 "responses" => BridgeMode::None,
-                _ if entry.stealth_mode => BridgeMode::None,
+                // Preserve v2.0.2 auto-bridging for known native non-Responses endpoints
+                // even when Stealth Mode is ON; only speculative probing/bridging stays disabled.
                 _ if is_gemini_provider => BridgeMode::Gemini,
-                _ if crate::wire::native_path("messages", entry) => BridgeMode::Anthropic,
-                _ if crate::config::extract_host(&base_url) == "api.deepseek.com" => BridgeMode::Chat,
-                _ => spoken().lock().ok().and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied()).unwrap_or(BridgeMode::None),
+                _ if crate::wire::native_path("messages", entry)
+                    || base_l.contains("anthropic.com")
+                    || base_l.contains("routixai") =>
+                {
+                    BridgeMode::Anthropic
+                }
+                _ if base_l.contains("deepseek.com") => BridgeMode::Chat,
+                _ if entry.stealth_mode => BridgeMode::None,
+                _ => spoken()
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied())
+                    .unwrap_or(BridgeMode::None),
             }
         } else {
             BridgeMode::None
@@ -3311,7 +3327,12 @@ async fn forward(
                         let has_done = peek_text.contains("response.completed")
                             || peek_text.contains("response.done")
                             || peek_text.contains("data: [DONE]");
-                        if clean_sub == "responses" && (peek_err || (!broke_early && !has_done)) && attempt < max_retries {
+                        if clean_sub
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case("responses")
+                            && (peek_err || (!broke_early && !has_done))
+                            && attempt < max_retries
+                        {
                             drop(seat);
                             provider_failed = true;
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -3872,7 +3893,7 @@ async fn forward(
                         // Some providers allow one request per key at a time. With
                         // another answer still running, wait for it instead of giving up.
                         let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
-                        if !key_busy || entry.stealth_mode {
+                        if !key_busy {
                             rate_429_hits = rate_429_hits.saturating_add(1);
                         }
                         let delay = parse_429_delay_secs(

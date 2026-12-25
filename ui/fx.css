@@ -714,24 +714,22 @@ button.look-row { cursor: pointer; }
 .upg-sim-muted { color: var(--text-3); }
 .upg-sim-warn { color: #fbbf24; }
 
-/* Appearance roles. Presets and the three custom colors drive the same palette. */
+/* Appearance roles. Presets and custom colors stay additive to the v2.0.2 Liquid Glass aesthetic. */
 :root {
   --secondary: #b6bed4; --on-primary: #000; --corner: 18px;
-  --shape-button: calc(var(--corner) * .7); --shape-pressed: calc(var(--corner) * .45);
+  --shape-button: 999px;
   --motion-spatial: 340ms cubic-bezier(.38, 1.21, .22, 1);
   --motion-effects: 220ms cubic-bezier(.2, 0, 0, 1);
-  --brand: var(--hi); --accent: var(--hi);
 }
 .look-pop { max-height: calc(100dvh - 64px); overflow-y: auto; max-width: calc(100vw - 20px); }
-.look-palette { display: flex; justify-content: space-between; padding: 8px; border: 1px solid var(--line); border-radius: var(--shape-button); }
+.look-palette { display: flex; justify-content: space-between; padding: 8px; border: 1px solid var(--line); border-radius: 12px; }
 .look-palette label { display: grid; gap: 4px; min-height: 48px; }
 .look-palette input { width: 100%; cursor: pointer; }
-.look-pop :is(label.look-row, button.look-row) { min-height: 48px; }
-:where(body) :is(.card,.panel,.wire-card,.look-pop,.modal,.drawer,.tool-dialog,.tool-strip) { border-radius: var(--corner); }
-.btn { border-radius: var(--shape-button); transition: border-radius var(--motion-spatial), transform var(--motion-spatial), background-color var(--motion-effects); }
-.btn:not(:disabled):active { border-radius: var(--shape-pressed); transform: scale(.98); }
-.btn-primary, .btn-accent, .btn-primary:hover:not(:disabled), .btn-accent:hover:not(:disabled) { background: var(--hi); color: var(--on-primary); }
-.nav-tab.active, .fams button[aria-pressed=true] { color: color-mix(in srgb, var(--secondary) 48%, var(--text)); background-color: color-mix(in srgb, var(--secondary) 16%, var(--bg-elev)); }
+.look-pop :is(label.look-row, button.look-row) { min-height: 44px; }
+:where(body) :is(.card,.panel,.wire-card,.look-pop,.modal,.tool-dialog,.tool-strip) { border-radius: var(--corner); }
+.btn { transition: transform var(--motion-spatial), background-color var(--motion-effects), border-color var(--motion-effects); }
+.btn:not(:disabled):active { transform: scale(.98); }
+.fams button[aria-pressed=true] { color: color-mix(in srgb, var(--secondary) 48%, var(--text)); background-color: color-mix(in srgb, var(--secondary) 16%, var(--bg-elev)); }
 .tag.t-muted { border-color: color-mix(in srgb, var(--glow) 42%, var(--line)); }
 .no-blur *, .no-blur *::before, .no-blur *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
 .no-mascot :is(.exa, .op-me, .rs-exa, .aura, img[src*="/_ui/exa/"]) { display: none !important; }
