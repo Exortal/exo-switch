@@ -790,17 +790,6 @@ mod linux_tray {
         "exo-switch".into()
     }
 
-    pub fn remove_icon() {
-        let hwnd = TRAY_HWND.swap(0, Ordering::SeqCst);
-        if hwnd != 0 {
-            let nid = make_nid(hwnd as HWND, ptr::null_mut(), "");
-            unsafe {
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-                PostMessageW(hwnd as HWND, WM_DESTROY, 0, 0);
-            }
-        }
-    }
-
     pub fn notify(title: &str, body: &str) {
         if !has_nonempty_env("DBUS_SESSION_BUS_ADDRESS")
             && !has_nonempty_env("DISPLAY")
