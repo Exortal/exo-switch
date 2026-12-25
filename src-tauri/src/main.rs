@@ -25,6 +25,7 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 
 const WINDOW: &str = "main";
 const OVERLAY: &str = "exa";
+const WALL: &str = "wall";
 /// Room for Exa and her message, in logical pixels.
 const OVERLAY_SIZE: (f64, f64) = (488.0, 236.0);
 const POLL: Duration = Duration::from_millis(500);
@@ -231,6 +232,7 @@ fn create_window(app: &AppHandle, healthy: bool) -> tauri::Result<WebviewWindow>
     } else {
         WebviewUrl::App("index.html".into())
     };
+    let opener = app.clone();
     WebviewWindowBuilder::new(app, WINDOW, url)
         .title("Exo Switch")
         .inner_size(1280.0, 780.0)
@@ -254,11 +256,49 @@ fn create_window(app: &AppHandle, healthy: bool) -> tauri::Result<WebviewWindow>
             }
             ours
         })
+        .on_new_window(move |url, _| {
+            if is_wall(&url) {
+                let app = opener.clone();
+                // A window cannot be made inside this callback on Windows.
+                std::thread::spawn(move || open_wall(&app, url));
+            } else {
+                open_in_browser(&url);
+            }
+            NewWindowResponse::Deny
+        })
+        .build()
+}
+
+/// The pelican wall is a website, opened live in a window of its own. `wall.js`
+/// hides everything around the results. It gets no access to Exo.
+fn is_wall(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some("mozhenzhen.com") && url.path().starts_with("/pelican")
+}
+
+fn open_wall(app: &AppHandle, url: Url) {
+    if let Some(w) = app.get_webview_window(WALL) {
+        let _ = w.navigate(url);
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return;
+    }
+    let built = WebviewWindowBuilder::new(app, WALL, WebviewUrl::External(url.clone()))
+        .title("Pelican wall, from mozhenzhen.com")
+        .theme(Some(tauri::Theme::Dark))
+        .background_color(Color(10, 10, 10, 255))
+        .initialization_script(include_str!("../shell/wall.js"))
+        .inner_size(1180.0, 820.0)
+        .min_inner_size(480.0, 480.0)
+        .center()
+        .on_navigation(|url| matches!(url.scheme(), "https" | "about" | "blob"))
         .on_new_window(|url, _| {
             open_in_browser(&url);
             NewWindowResponse::Deny
         })
-        .build()
+        .build();
+    if built.is_err() {
+        open_in_browser(&url);
+    }
 }
 
 /// Follows the backend for the life of the window.
@@ -392,7 +432,14 @@ fn main() {
 
     match built {
         // Closing the window ends this process only; the backend keeps running.
-        Ok(app) => app.run(|_, _| {}),
+        // The pelican wall goes with it.
+        Ok(app) => app.run(|app, event| {
+            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = event {
+                if label == WINDOW {
+                    app.exit(0);
+                }
+            }
+        }),
         // No usable webview: the dashboard still works in a normal browser.
         Err(e) => {
             eprintln!("exo-switch-ui: {e}");

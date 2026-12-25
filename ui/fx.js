@@ -435,6 +435,7 @@ const Context = {
         </div></div>`);
       host.classList.toggle('open', open);
     }
+    if (typeof renderHarnessStrip === 'function') renderHarnessStrip();
   },
   attach(root) {
     root.addEventListener('click', (e) => {
@@ -933,6 +934,27 @@ const Win = {
   },
 };
 
+/* ---------- Window frame: light runs around the whole window while Exo works ---------- */
+const WinFrame = {
+  seen: new Map(),
+  working() {
+    const now = Date.now(), ids = new Set();
+    let open = Relay.flows.size > 0;
+    for (const a of S.activity || []) {
+      if (a.status) continue;
+      ids.add(a.id);
+      if (!WinFrame.seen.has(a.id)) WinFrame.seen.set(a.id, now);
+      // A request that never reported back must not light the window forever.
+      open ||= now - WinFrame.seen.get(a.id) < 5 * 60000;
+    }
+    for (const id of WinFrame.seen.keys()) if (!ids.has(id)) WinFrame.seen.delete(id);
+    return open || !!Setup.job || !!Exa.data.checking || !!S.batch_running || Dubias.working || (S.providers || []).some((p) => p.probe?.testing);
+  },
+  attach() {
+    setInterval(() => { if (!document.hidden) byId('winFrame').classList.toggle('busy', WinFrame.working()); }, 300);
+  },
+};
+
 /* ---------- Call chip: one running check, with timer, fill and result ---------- */
 function callChip(name, arg, expected = 1500) {
   const el = document.createElement('span');
@@ -1002,6 +1024,161 @@ const Speed = {
   },
 };
 
+/* ---------- Exa walks you through activating a provider in a tool ----------
+   Exo first tries every model on the provider, so a tool only lists the ones
+   that work. That can take a minute: she counts along and says when it is done.
+   Tools clicked meanwhile wait their turn. */
+const Setup = {
+  NAMES: { codex: 'Codex', claude: 'Claude', deepseek: 'DeepSeek', opencode: 'OpenCode', gemini: 'Gemini CLI', cli: 'CLI' },
+  queue: [], job: null, timer: 0,
+  name: (kind) => Setup.NAMES[kind] || document.querySelector(`.harness-btn[data-harness="${kind}"] .hname`)?.textContent || kind,
+
+  /* Sends the request and resolves with the answer. */
+  run(kind, pid, url, payload) {
+    if (Setup.job?.kind === kind || Setup.queue.some((j) => j.kind === kind)) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      Setup.queue.push({ kind, pid, url, payload, resolve, name: Setup.name(kind), who: S.providers.find((p) => p.id === pid)?.name || 'your provider' });
+      Setup.job ? Setup.paint() : Setup.next();
+    });
+  },
+  async next() {
+    const j = Setup.job = Setup.queue.shift() || null;
+    if (!j) { Exa.badge(); return; }
+    Object.assign(j, { phase: 'check', began: 0, tested: false });
+    Setup.build('busy');
+    Setup.paint();
+    Exa.badge();
+    let d;
+    try {
+      const r = await fetch(j.url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(j.payload) });
+      d = await r.json();
+    } catch { d = { ok: false, message: 'Exo did not answer. Is it still running?' }; }
+    try { await fetchState(); Context.refresh?.(); } catch { /* Exo is gone; still say so */ }
+    Setup.finish(j, d);
+    j.resolve(d);
+  },
+  /* What the check has found so far. Only the models that fit the tool are tried,
+     so count those, and not older results of other models. */
+  tally(j) {
+    const probe = S.providers.find((p) => p.id === j.pid)?.probe || {}, all = probe.model_results || {};
+    j.tried ||= new Set();
+    const now = j.phase === 'check' && probe.testing ? Object.values(all).find((r) => r.state === 'testing') : null;
+    if (now) {
+      j.tried.add(now.model);
+      const at = /\((\d+)\/(\d+)\)/.exec(now.detail);
+      if (at) { j.at = at[1] - 1; j.total = Number(at[2]); }
+    }
+    const results = [...j.tried].map((m) => all[m]).filter(Boolean);
+    const done = results.filter((r) => r.state !== 'testing').length;
+    return { probe, results, total: j.total || 0, now: now?.model, done: now ? j.at : Math.max(done, j.at || 0),
+      works: results.filter((r) => r.state === 'ok' || r.state === 'ratelimit').length };
+  },
+  onProbe(pid) {
+    const j = Setup.job;
+    if (!j || j.pid !== pid || j.phase !== 'check') return;
+    const t = Setup.tally(j);
+    if (t.probe.testing) {
+      if (!j.tested) { j.tested = true; j.log = []; }
+      if (t.done && !j.began) { j.began = Date.now(); j.first = t.done; }
+      for (const r of t.results) {
+        if (r.state !== 'testing' && !j.log.some((x) => x.model === r.model)) j.log.push(r);
+      }
+    } else if (j.tested) {
+      j.phase = 'save';
+    }
+    Setup.paint();
+  },
+  left(j, t) {
+    const n = t.done - j.first;
+    if (n < 2 || !t.total) return '';
+    const s = Math.ceil((Date.now() - j.began) / n * (t.total - t.done) / 1000);
+    return s < 5 ? 'almost done' : s < 90 ? `about ${Math.ceil(s / 5) * 5} s left` : `about ${Math.round(s / 60)} min left`;
+  },
+
+  build(mood) {
+    clearTimeout(Setup.timer);
+    const box = byId('setupPop');
+    box.innerHTML = `<div class="op-say su"><button type="button" class="op-x" data-su="hide" aria-label="Hide">${icon('x', 13)}</button>
+      <b id="suTitle"></b><p id="suText"></p>
+      <div id="suWork"><div class="su-bar"><i id="suFill"></i></div><div class="su-count"><span id="suCount"></span><span id="suLeft"></span></div>
+        <div class="su-log" id="suLog"></div><div class="su-foot"><span id="suNext"></span><button type="button" class="btn btn-sm" id="suSkip" data-su="skip"></button></div></div>
+      </div><span class="op-me">${exaArt(mood, 128)}</span>`;
+    box.classList.add('show');
+    document.body.classList.add('setting-up');
+  },
+  paint() {
+    const j = Setup.job;
+    if (!j || !byId('suTitle')) return;
+    const t = Setup.tally(j), check = j.phase === 'check';
+    byId('suWork').hidden = false;
+    setText(byId('suTitle'), `Getting ${j.name} ready`);
+    setText(byId('suText'), !check ? `Saving ${j.who} to ${j.name}${j.payload.restart_app && j.kind !== 'cli' ? ' and restarting it' : ''}...`
+      : j.skipped ? 'Finishing the model being tried, then moving on.' : j.tested ? `Trying the models on ${j.who} that suit ${j.name}, so it only gets the ones that work.` : `Asking ${j.who} which models it has...`);
+    const counting = check && j.tested && t.total > 0 && !!t.now;
+    const fill = byId('suFill');
+    fill.parentNode.classList.toggle('wait', check && !counting);
+    fill.style.transform = `scaleX(${!check ? 1 : counting ? t.done / t.total : 0})`;
+    setText(byId('suCount'), counting ? `${t.done} of ${t.total} checked, ${t.works} work` : check ? '' : `${t.works} of ${t.total} work`);
+    setText(byId('suLeft'), counting ? Setup.left(j, t) : '');
+    // Newest results, with the model being tried on top.
+    const rows = (j.log || []).slice(-3).reverse().map((r) => ({ id: r.model, ok: r.state === 'ok' || r.state === 'ratelimit', note: r.state === 'ok' ? `${(r.ms / 1000).toFixed(1)} s` : r.state === 'ratelimit' ? 'busy now' : 'no answer' }));
+    if (counting && t.now) rows.unshift({ id: t.now, now: true, note: '' });
+    setHtml(byId('suLog'), rows.map((r) => `<div class="${r.now ? 'now' : r.ok ? 'ok' : 'no'}">${brandIcon(modelFamily(r.id).id, 14)}<span>${esc(r.id)}</span><small>${r.note}</small><i>${r.now ? '' : icon(r.ok ? 'check' : 'x', 12)}</i></div>`).join(''));
+    setText(byId('suNext'), Setup.queue.length ? `Next: ${Setup.queue.map((q) => q.name).join(', ')}` : '');
+    const skip = byId('suSkip');
+    skip.hidden = !(counting && t.works && t.total - t.done > 1) || j.skipped;
+    setText(skip, t.works === 1 ? 'Use the 1 that works' : `Use the ${t.works} that work`);
+    // The button that was clicked counts along.
+    document.querySelectorAll('.harness-btn').forEach((b) => {
+      const mine = b.dataset.harness === j.kind, waits = Setup.queue.some((q) => q.kind === b.dataset.harness);
+      b.classList.toggle('busy', mine || waits);
+      if (mine || waits) setText(b.querySelector('.hstate'), waits ? 'Waiting' : counting ? `${t.done}/${t.total}` : check ? 'Checking' : 'Saving');
+    });
+  },
+  finish(j, d) {
+    const t = Setup.tally(j), ok = !!d?.ok, none = j.tested && !t.works;
+    document.querySelectorAll(`.harness-btn[data-harness="${j.kind}"]`).forEach((b) => b.classList.remove('busy'));
+    renderHarnessStrip();
+    Setup.build(!ok || none ? 'bad' : 'good');
+    byId('suWork').hidden = true;
+    const title = !ok && none ? `${j.name} was not changed` : !ok ? `Could not set up ${j.name}` : none ? `${j.name} is set up, but no model answered` : `${j.name} is ready`;
+    const stop = t.probe.test_aborted || '';
+    const why = /401|no api key/i.test(stop) ? `${j.who} rejected your API key. Check the key, then try again.`
+      : /offline|unreachable/i.test(stop) ? `${j.who} could not be reached. It may be down, or the address may be wrong.`
+      : /429/.test(stop) ? `${j.who} is limiting requests right now. Try again in a few minutes.`
+      : `Exo tried ${t.done === 1 ? '1 model' : t.done + ' models'} on ${j.who} and none worked.`;
+    const text = none ? why + (ok ? '' : ` ${j.name} keeps the setup it had.`) : d?.message || (ok ? '' : 'Something went wrong. Try again.');
+    setText(byId('suTitle'), title);
+    setText(byId('suText'), text);
+    // Working in another window by now? Then she tells you there.
+    if (!document.hasFocus()) {
+      fetch('/_api/notices/say', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title, body: text, good: ok && !none, pid: j.pid || '' }) }).catch(() => {});
+    }
+    const wait = Setup.queue.length ? 2500 : ok && !none ? 7000 : 15000;
+    Setup.job = null;
+    Setup.timer = setTimeout(() => (Setup.queue.length ? Setup.next() : Setup.close()), wait);
+    Exa.badge();
+  },
+  close() {
+    clearTimeout(Setup.timer);
+    byId('setupPop').classList.remove('show');
+    document.body.classList.remove('setting-up');
+    if (!Setup.job && Setup.queue.length) Setup.next();
+  },
+  attach() {
+    byId('setupPop').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-su]');
+      if (b?.dataset.su === 'hide') Setup.close();
+      if (b?.dataset.su === 'skip' && Setup.job?.phase === 'check') {
+        Setup.job.skipped = true;
+        Setup.paint();
+        // Asking again while a check runs stops it; the models found so far are used.
+        fetch('/_api/test-provider/' + encodeURIComponent(Setup.job.pid), { method: 'POST' }).catch(() => {});
+      }
+    });
+  },
+};
+
 /* ---------- Exa, the mascot (drawn in exa.js) ---------- */
 const Exa = {
   data: { notices: [], checking: false },
@@ -1017,7 +1194,7 @@ const Exa = {
     byId('exaCount').hidden = !n;
     setText(byId('exaCount'), n > 9 ? '9+' : String(n));
     byId('exaBtn').title = n ? `${n} new notice${n === 1 ? '' : 's'}` : 'Notices and auto check';
-    const mood = Exa.data.checking ? 'busy' : 'calm';
+    const mood = Exa.data.checking || Setup.job ? 'busy' : 'calm';
     if (Exa.mood !== mood) { Exa.mood = mood; byId('exaFace').innerHTML = exaArt(mood, 28, true); }
   },
   async load() {
@@ -1079,6 +1256,7 @@ const Exa = {
     switchView('providers');
   },
   attach() {
+    Setup.attach();
     Exa.badge();
     const go = (e) => {
       const pid = e.target.closest('[data-pid]')?.dataset.pid;
@@ -1224,6 +1402,7 @@ function startComponents() {
   Look.attach();
   Look.load();
   Win.attach();
+  WinFrame.attach();
   ServerMap.attach();
   Exa.attach();
   // Counts in the tabs change width while the app runs.
