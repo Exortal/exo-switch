@@ -91,6 +91,14 @@ pub fn generate_url(base: &str, model: &str, stream: bool) -> String {
     )
 }
 
+pub fn count_url(base: &str, model: &str) -> String {
+    format!(
+        "{}/models/{}:countTokens",
+        base.trim_end_matches('/'),
+        encode_segment(&bare_model(model))
+    )
+}
+
 /// Percent-encodes a path segment, leaving unreserved characters alone.
 fn encode_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -113,12 +121,6 @@ pub fn is_gemini_endpoint(url: &str) -> bool {
         || host == "ai.google.dev"
         || lower.contains("/v1beta")
         || lower.contains("/v1alpha")
-}
-
-/// Whether a full URL is a `generateContent` call.
-pub fn is_generate_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.contains(":generatecontent") || lower.contains(":streamgeneratecontent")
 }
 
 // ---------------------------------------------------------------------------
@@ -518,7 +520,13 @@ pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
         _ => Vec::new(),
     };
     for item in &items {
-        match item.get("type").and_then(Value::as_str).unwrap_or("") {
+        match item.get("type").and_then(Value::as_str).unwrap_or_else(|| {
+            if item.get("role").is_some() {
+                "message"
+            } else {
+                ""
+            }
+        }) {
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                 let content = item.get("content").unwrap_or(&Value::Null);
@@ -582,7 +590,7 @@ pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
         }
     }
     if contents.is_empty() {
-        contents.push(json!({ "role": "user", "parts": [{ "text": "Hello" }] }));
+        return None; // Do not substitute a fabricated prompt for unsupported input.
     }
     contents = merge_turns(contents);
     out.insert("contents".to_string(), Value::Array(contents));
@@ -1733,10 +1741,6 @@ mod tests {
         assert!(!is_gemini_endpoint(
             "https://us-central1-aiplatform.googleapis.com/v1/projects/p"
         ));
-        assert!(is_generate_url(
-            "https://h/v1beta/models/m:streamGenerateContent?alt=sse"
-        ));
-        assert!(!is_generate_url("https://h/v1/responses"));
     }
 
     fn gemini_answer() -> Value {

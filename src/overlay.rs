@@ -89,7 +89,7 @@ pub fn show(
     std::thread::spawn(move || {
         let mut tries = 0;
         loop {
-            if state.config_snapshot().hide_mascot {
+            if state.config_snapshot().mascot_hidden() {
                 return;
             }
             if SHOWN.load(Ordering::Relaxed) >= id {

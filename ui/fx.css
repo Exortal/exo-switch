@@ -726,7 +726,7 @@ button.look-row { cursor: pointer; }
 .look-palette { display: flex; justify-content: space-between; padding: 8px; border: 1px solid var(--line); border-radius: var(--shape-button); }
 .look-palette label { display: grid; gap: 4px; min-height: 48px; }
 .look-palette input { width: 100%; cursor: pointer; }
-.look-pop :is(label.look-row, button.look-row) { min-height: 44px; }
+.look-pop :is(label.look-row, button.look-row) { min-height: 48px; }
 :where(body) :is(.card,.panel,.wire-card,.look-pop,.modal,.drawer,.tool-dialog,.tool-strip) { border-radius: var(--corner); }
 .btn { border-radius: var(--shape-button); transition: border-radius var(--motion-spatial), transform var(--motion-spatial), background-color var(--motion-effects); }
 .btn:not(:disabled):active { border-radius: var(--shape-pressed); transform: scale(.98); }
@@ -738,3 +738,17 @@ button.look-row { cursor: pointer; }
 .no-mascot .op-say::after { display: none; }
 .still .btn:active { transform: none; }
 @media (prefers-reduced-motion: reduce) { .btn:not(:disabled):active { transform: none; } }
+
+/* Native modal focus trapping; the credential picker may open above setup. */
+.guide-shell { margin: auto; max-width: 96vw; padding: 0; color: var(--text); background: transparent; border: 0; border-radius: var(--corner); }
+.guide-shell::backdrop { background: rgb(0 0 0 / 65%); }
+.guide-shell .guide-modal { transform: none; width: min(34rem, 93vw); max-height: 88dvh; border-radius: var(--corner); background: var(--bg-elev); }
+.guide-shell .guide-body { overflow-y: auto; }
+.guide-shell .guide-body section:not([hidden]) { display: grid; gap: .7rem; }
+.guide-shell .look-row, .guide-shell .btn { min-height: 48px; }
+.guide-shell input { accent-color: var(--hi); }
+.guide-shell output { color: var(--secondary); }
+.guide-shell #guideError:not(:empty) { padding: 0 1.25rem .75rem; color: var(--red); }
+.guide-shell p, .guide-shell output { line-height: 1.5; }
+.guide-shell .guide-foot { flex-wrap: wrap; }
+.guide-shell [hidden] { display: none !important; }

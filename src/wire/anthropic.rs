@@ -114,6 +114,40 @@ pub fn to_responses(body: &[u8]) -> Option<Bytes> {
     if let Some(max) = src.get("max_tokens") {
         out.insert("max_output_tokens".to_string(), max.clone());
     }
+    // Effort is a hint, not a transferable signed thinking block.
+    let effort = match src
+        .get("thinking")
+        .and_then(|v| v.get("type"))
+        .and_then(Value::as_str)
+    {
+        Some("disabled") => Some("none"),
+        Some("adaptive") => match src
+            .get("output_config")
+            .and_then(|v| v.get("effort"))
+            .and_then(Value::as_str)
+        {
+            Some("low") => Some("low"),
+            Some("high" | "max") => Some("high"),
+            _ => Some("medium"),
+        },
+        Some("enabled") => src
+            .get("thinking")
+            .and_then(|v| v.get("budget_tokens"))
+            .and_then(Value::as_u64)
+            .map(|budget| {
+                if budget <= 2048 {
+                    "low"
+                } else if budget <= 8192 {
+                    "medium"
+                } else {
+                    "high"
+                }
+            }),
+        _ => None,
+    };
+    if let Some(effort) = effort {
+        out.insert("reasoning".into(), json!({"effort":effort}));
+    }
     // Anthropic keeps tool calls serial unless asked otherwise; Responses does not.
     out.insert(
         "parallel_tool_calls".to_string(),
@@ -793,6 +827,20 @@ pub(crate) mod tests {
 
     fn translate(request: &Value) -> Value {
         serde_json::from_slice(&to_responses(request.to_string().as_bytes()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn explicit_thinking_settings_map_to_effort_not_fake_signatures() {
+        for (thinking, expected) in [
+            (json!({"type":"enabled","budget_tokens":1024}), "low"),
+            (json!({"type":"adaptive"}), "high"),
+            (json!({"type":"disabled"}), "none"),
+        ] {
+            let req = json!({"model":"m","messages":[{"role":"user","content":"test"}],"thinking":thinking,"output_config":{"effort":"high"}});
+            let mapped: Value =
+                serde_json::from_slice(&to_responses(req.to_string().as_bytes()).unwrap()).unwrap();
+            assert_eq!(mapped["reasoning"]["effort"], expected);
+        }
     }
 
     #[test]

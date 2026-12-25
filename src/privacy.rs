@@ -21,6 +21,7 @@ pub struct Guard {
     originals: HashMap<String, String>,
     markers: HashMap<String, String>,
     pub hits: usize,
+    signed_conflict: bool,
 }
 
 impl Guard {
@@ -39,7 +40,20 @@ impl Guard {
                 }
             }
             Value::Object(fields) => {
+                let signed = ["thoughtSignature", "thought_signature", "signature"]
+                    .iter()
+                    .any(|k| fields.contains_key(*k));
+                let opaque_data = fields.contains_key("mimeType")
+                    || fields.contains_key("mime_type")
+                    || fields
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| matches!(k, "base64" | "redacted_thinking"));
+                let before = self.hits;
                 for (key, value) in fields {
+                    if key == "data" && opaque_data {
+                        continue;
+                    }
                     if !matches!(
                         key.as_str(),
                         "type"
@@ -48,9 +62,10 @@ impl Guard {
                             | "call_id"
                             | "tool_call_id"
                             | "tool_use_id"
+                            | "thoughtSignature"
+                            | "thought_signature"
                             | "signature"
                             | "encrypted_content"
-                            | "data"
                             | "image_url"
                             | "file_data"
                             | "mime_type"
@@ -58,6 +73,9 @@ impl Guard {
                         self.mask(value)
                     }
                 }
+                // Signed reasoning or function-call content cannot be edited
+                // and still be replayed. Never send it unmasked as a fallback.
+                self.signed_conflict |= signed && self.hits != before;
             }
             Value::String(text) => {
                 static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -100,6 +118,7 @@ impl Guard {
         self.originals.clear();
         self.markers.clear();
         self.hits = 0;
+        self.signed_conflict = false;
         let mut request: Value =
             serde_json::from_slice(&body).map_err(|_| "Privacy Guard requires valid JSON.")?;
         let fields = request
@@ -113,6 +132,9 @@ impl Guard {
             "instructions",
             "contents",
             "systemInstruction",
+            "system_instruction",
+            "generateContentRequest",
+            "generate_content_request",
             "tools",
             "output",
             "arguments",
@@ -120,6 +142,9 @@ impl Guard {
             if let Some(field) = fields.get_mut(name) {
                 self.mask(field)
             }
+        }
+        if self.signed_conflict {
+            return Err("Privacy Guard cannot mask signed content without invalidating it. Nothing was sent.");
         }
         if self.hits == 0 {
             return Ok(body);
@@ -173,6 +198,7 @@ impl Guard {
                             | "part"
                             | "content"
                             | "text"
+                            | "thinking"
                             | "summary"
                             | "output_text"
                             | "refusal"
@@ -186,6 +212,26 @@ impl Guard {
             }
             Value::String(text) if text.contains(PREFIX) => *text = self.restore(text),
             _ => {}
+        }
+    }
+
+    // Native Gemini streamGenerateContent without alt=sse returns a JSON
+    // array. Treat it as deltas too: two adjacent chunks can split a marker.
+    fn display_body(&self, value: &mut Value) {
+        if let Some(items) = value
+            .as_array_mut()
+            .filter(|items| items.iter().any(|v| v["candidates"].is_array()))
+        {
+            let mut decoder = Events::default();
+            let mut result = Vec::with_capacity(items.len());
+            for mut item in items.drain(..) {
+                decoder.event(self, &mut item, &mut result);
+                result.push(item);
+            }
+            decoder.flush(&mut result, "");
+            *items = result;
+        } else {
+            self.display(value);
         }
     }
 
@@ -212,7 +258,7 @@ impl Guard {
             };
             return match serde_json::from_slice::<Value>(&bytes) {
                 Ok(mut value) => {
-                    self.display(&mut value);
+                    self.display_body(&mut value);
                     Response::from_parts(parts, Body::from(value.to_string()))
                 }
                 Err(_) => Response::from_parts(parts, Body::from(bytes)),
@@ -258,6 +304,7 @@ impl Guard {
 struct Events {
     line: Vec<u8>,
     partial: HashMap<String, (String, Value)>,
+    event_header: Vec<u8>,
 }
 
 impl Events {
@@ -268,22 +315,29 @@ impl Events {
         value: &mut Value,
         mut template: Value,
         path: &str,
+        terminal: bool,
     ) {
         let Value::String(text) = value else { return };
         let mut current = self.partial.remove(&id).map(|x| x.0).unwrap_or_default();
         current.push_str(text);
+        if terminal {
+            *text = guard.restore(&current);
+            return;
+        }
         // Hold only a strict prefix of a marker. A complete marker is restored
         // in this event and must never be emitted again during flush.
-        let hold = current.rfind("[[").and_then(|i| {
-            let suffix = &current[i..];
-            (suffix.len() < 40
-                && suffix.len() < PREFIX.len() + 32 + 2
-                && guard
+        let marker_len = PREFIX.len() + 32 + 2;
+        let hold = current
+            .rmatch_indices('[')
+            .take_while(|(i, _)| current.len() - i < marker_len)
+            .filter(|(i, _)| {
+                guard
                     .originals
                     .keys()
-                    .any(|marker| marker.starts_with(suffix)))
-            .then_some(i)
-        });
+                    .any(|m| m.starts_with(&current[*i..]))
+            })
+            .map(|(i, _)| i)
+            .last();
         let emit = if let Some(i) = hold {
             let tail = current.split_off(i);
             template[path] = Value::String(tail.clone());
@@ -297,53 +351,120 @@ impl Events {
 
     // Emit a literal unfinished prefix before a finish event (or EOF), not
     // as part of a tool argument or the next choice.
-    fn flush(&mut self, out: &mut Vec<u8>, scope: &str) {
+    fn flush(&mut self, out: &mut Vec<Value>, scope: &str) {
         self.partial.retain(|id, (_, v)| {
             if !id.starts_with(scope) {
                 return true;
             }
-            if let Some(kind) = v["type"].as_str() {
-                out.extend_from_slice(format!("event: {kind}\n").as_bytes());
-            }
-            out.extend_from_slice(format!("data: {v}\n\n").as_bytes());
+            out.push(v.take());
             false
         });
     }
 
-    fn event(&mut self, guard: &Guard, value: &mut Value, before: &mut Vec<u8>) {
+    fn write_flushed(events: Vec<Value>, out: &mut Vec<u8>) {
+        for v in events {
+            if let Some(kind) = v["type"].as_str() {
+                out.extend_from_slice(format!("event: {kind}\n").as_bytes());
+            }
+            out.extend_from_slice(format!("data: {v}\n\n").as_bytes());
+        }
+    }
+
+    fn event(&mut self, guard: &Guard, value: &mut Value, before: &mut Vec<Value>) {
         use serde_json::json;
         let kind = value["type"].as_str().unwrap_or("").to_owned();
         let key = format!(
-            "{}:{}:{}",
-            value["output_index"], value["content_index"], value["index"]
+            "{}:{}:{}:{}:{}:",
+            value["item_id"],
+            value["output_index"],
+            value["content_index"],
+            value["summary_index"],
+            value["index"]
         );
         if matches!(
             kind.as_str(),
             "response.output_text.delta"
                 | "response.refusal.delta"
+                | "response.reasoning_text.delta"
                 | "response.reasoning_summary_text.delta"
         ) {
-            let template = json!({"type":kind, "item_id":value["item_id"], "output_index":value["output_index"], "content_index":value["content_index"]});
+            let template = value.clone();
             if let Some(text) = value.get_mut("delta") {
-                self.delta(guard, format!("{key}:{kind}"), text, template, "delta");
+                self.delta(
+                    guard,
+                    format!("{key}{kind}"),
+                    text,
+                    template,
+                    "delta",
+                    false,
+                );
             }
         } else if kind == "content_block_delta" {
             let index = value["index"].clone();
-            if let Some(text) = value.pointer_mut("/delta/text") {
-                self.delta(
-                    guard,
-                    key.clone(),
-                    text,
-                    json!({"type":kind,"index":index}),
-                    "delta",
-                );
-                if let Some((tail, v)) = self.partial.get_mut(&key) {
-                    v["delta"] = json!({"type":"text_delta","text":tail});
+            for (field, ty) in [("text", "text_delta"), ("thinking", "thinking_delta")] {
+                if let Some(text) = value.pointer_mut(&format!("/delta/{field}")) {
+                    let id = format!("{key}/{field}");
+                    self.delta(
+                        guard,
+                        id.clone(),
+                        text,
+                        json!({"type":kind,"index":index}),
+                        "delta",
+                        false,
+                    );
+                    if let Some((tail, v)) = self.partial.get_mut(&id) {
+                        v["delta"] = json!({"type":ty, (field):tail});
+                    }
+                }
+            }
+        } else if let Some(candidates) = value.get_mut("candidates").and_then(Value::as_array_mut) {
+            for (n, candidate) in candidates.iter_mut().enumerate() {
+                let idx = candidate["index"].as_u64().unwrap_or(n as u64);
+                let scope = format!("gemini/{idx}/");
+                let terminal = !candidate["finishReason"].is_null();
+                if let Some(parts) = candidate
+                    .pointer_mut("/content/parts")
+                    .and_then(Value::as_array_mut)
+                {
+                    let last_text = parts
+                        .iter()
+                        .rposition(|p| p["text"].is_string() && p["thought"] != true);
+                    let last_thought = parts
+                        .iter()
+                        .rposition(|p| p["text"].is_string() && p["thought"] == true);
+                    for (pos, part) in parts.iter_mut().enumerate() {
+                        let thought = part["thought"].as_bool().unwrap_or(false);
+                        let Some(text) = part.get_mut("text") else {
+                            continue;
+                        };
+                        let id = format!("{scope}{thought}");
+                        let last = if thought { last_thought } else { last_text };
+                        self.delta(
+                            guard,
+                            id.clone(),
+                            text,
+                            json!({}),
+                            "candidates",
+                            terminal && last == Some(pos),
+                        );
+                        if let Some((tail, v)) = self.partial.get_mut(&id) {
+                            let mut p = json!({"text":tail});
+                            if thought {
+                                p["thought"] = json!(true);
+                            }
+                            v["candidates"] =
+                                json!([{"index":idx,"content":{"role":"model","parts":[p]}}]);
+                        }
+                    }
+                }
+                if !candidate["finishReason"].is_null() {
+                    self.flush(before, &scope);
                 }
             }
         } else if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
             for (n, choice) in choices.iter_mut().enumerate() {
                 let idx = choice["index"].as_u64().unwrap_or(n as u64);
+                let terminal = !choice["finish_reason"].is_null();
                 for pointer in [
                     "/delta/content",
                     "/delta/reasoning_content",
@@ -352,14 +473,14 @@ impl Events {
                 ] {
                     if let Some(text) = choice.pointer_mut(pointer) {
                         let id = format!("{idx}{pointer}");
-                        self.delta(guard, id.clone(), text, json!({}), "choices");
+                        self.delta(guard, id.clone(), text, json!({}), "choices", terminal);
                         if let Some((tail, v)) = self.partial.get_mut(&id) {
                             let field = pointer.rsplit('/').next().unwrap();
                             let mut c = json!({"index":idx});
                             if pointer == "/text" {
                                 c["text"] = json!(tail)
                             } else {
-                                c["delta"] = json!({field:tail})
+                                c["delta"] = json!({(field):tail})
                             }
                             v["choices"] = json!([c]);
                         }
@@ -371,10 +492,15 @@ impl Events {
             }
         } else {
             match kind.as_str() {
-                "response.completed" | "response.failed" | "message_stop" => self.flush(before, ""),
-                "response.output_text.done" | "response.refusal.done" | "content_block_stop" => {
-                    self.flush(before, &key)
-                }
+                "response.completed"
+                | "response.failed"
+                | "response.incomplete"
+                | "message_stop" => self.flush(before, ""),
+                "response.output_text.done"
+                | "response.refusal.done"
+                | "response.reasoning_text.done"
+                | "response.reasoning_summary_text.done"
+                | "content_block_stop" => self.flush(before, &key),
                 _ => {}
             }
             guard.display(value);
@@ -396,15 +522,25 @@ impl Events {
             self.emit(guard, &mut out);
         }
         if eof {
-            self.flush(&mut out, "")
+            let mut before = Vec::new();
+            self.flush(&mut before, "");
+            Self::write_flushed(before, &mut out);
         }
         Ok(out.into())
     }
 
     fn emit(&mut self, guard: &Guard, out: &mut Vec<u8>) {
+        if self.line.starts_with(b"event:") {
+            std::mem::swap(&mut self.line, &mut self.event_header);
+            self.line.clear();
+            return;
+        }
         if let Some(data) = self.line.strip_prefix(b"data:") {
             if let Ok(mut value) = serde_json::from_slice::<Value>(data) {
-                self.event(guard, &mut value, out);
+                let mut before = Vec::new();
+                self.event(guard, &mut value, &mut before);
+                Self::write_flushed(before, out);
+                out.append(&mut self.event_header);
                 out.extend_from_slice(b"data: ");
                 out.extend_from_slice(value.to_string().as_bytes());
                 if self.line.ends_with(b"\r\n") {
@@ -418,8 +554,11 @@ impl Events {
             }
         }
         if self.line.starts_with(b"data: [DONE]") {
-            self.flush(out, "")
+            let mut before = Vec::new();
+            self.flush(&mut before, "");
+            Self::write_flushed(before, out);
         }
+        out.append(&mut self.event_header);
         out.append(&mut self.line);
     }
 }
@@ -440,8 +579,18 @@ mod tests {
     }
 
     #[test]
+    fn signed_replay_is_never_silently_corrupted() {
+        let mut guard = enabled();
+        assert!(guard.protect(Bytes::from_static(br#"{"messages":[{"content":[{"type":"thinking","thinking":"owner@example.test","signature":"opaque"}]}]}"#)).is_err());
+        let safe = Bytes::from_static(br#"{"messages":[{"content":[{"type":"thinking","thinking":"ordinary text","signature":"opaque"}]}]}"#);
+        assert_eq!(guard.protect(safe.clone()).unwrap(), safe);
+        let tool = Bytes::from_static(br#"{"input":[{"data":"owner@example.test"}]}"#);
+        assert_ne!(guard.protect(tool.clone()).unwrap(), tool);
+    }
+
+    #[test]
     fn masks_secret_and_keeps_tool_arguments_masked() {
-        let secret = "sk-proj-123456789012345678901234";
+        let secret = "Bearer synthetic-test-only";
         let mut guard = enabled();
         let body = guard.protect(Bytes::from(format!(
             r#"{{"input":"send {secret}","tools":[{{"type":"function","function":{{"arguments":"{secret}"}}}}]}}"#
@@ -457,7 +606,7 @@ mod tests {
 
     #[tokio::test]
     async fn restores_json_response_values() {
-        let secret = "sk-proj-123456789012345678901234";
+        let secret = "operator@example.test";
         let mut guard = enabled();
         let _ = guard
             .protect(Bytes::from(format!(r#"{{"input":"{secret}"}}"#)))
@@ -474,9 +623,77 @@ mod tests {
         assert!(String::from_utf8(bytes.to_vec()).unwrap().contains(secret));
     }
 
+    #[test]
+    fn every_marker_split_roundtrips_in_native_text_streams() {
+        use serde_json::json;
+        let mut guard = enabled();
+        guard
+            .protect(Bytes::from_static(br#"{"input":"patient@example.test"}"#))
+            .unwrap();
+        let marker = guard.markers["patient@example.test"].clone();
+        for i in 1..marker.len() {
+            let (a, b) = marker.split_at(i);
+            for proto in ["responses", "chat", "messages", "gemini"] {
+                let mut decoder = Events::default();
+                let mut bytes = Vec::new();
+                for text in [a, b] {
+                    let event = match proto {
+                        "responses" => json!({"type":"response.output_text.delta","delta":text}),
+                        "chat" => json!({"choices":[{"index":1,"delta":{"content":text}}]}),
+                        "messages" => {
+                            json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":text}})
+                        }
+                        _ => {
+                            json!({"candidates":[{"index":0,"content":{"parts":[{"text":text}]}}]})
+                        }
+                    };
+                    for packet in format!("data: {event}\r\n\r\n").as_bytes().chunks(3) {
+                        bytes.extend(decoder.push(&guard, packet, false).unwrap());
+                    }
+                }
+                bytes.extend(decoder.push(&guard, &[], true).unwrap());
+                let wire = String::from_utf8(bytes).unwrap();
+                assert_eq!(
+                    wire.matches("patient@example.test").count(),
+                    1,
+                    "{proto} split {i}"
+                );
+                assert!(!wire.contains(PREFIX));
+            }
+        }
+    }
+    #[test]
+    fn gemini_count_wrapper_and_final_json_stream_chunk_are_guarded() {
+        use serde_json::json;
+        let mut guard = enabled();
+        let protected = guard
+            .protect(Bytes::from(
+                json!({"generateContentRequest":{
+            "contents":[{"parts":[{"text":"owner@example.test"}]}]}})
+                .to_string(),
+            ))
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&protected).contains("owner@example.test"));
+        let marker = &guard.markers["owner@example.test"];
+        let (a, b) = marker.split_at(10);
+        let mut chunks = json!([
+            {"candidates":[{"content":{"parts":[{"text":a}]}}]},
+            {"candidates":[{"content":{"parts":[{"text":format!("{b} literal [")}]}, "finishReason":"STOP"}]}
+        ]);
+        guard.display_body(&mut chunks);
+        assert_eq!(
+            chunks[0]["candidates"][0]["content"]["parts"][0]["text"],
+            ""
+        );
+        assert_eq!(
+            chunks[1]["candidates"][0]["content"]["parts"][0]["text"],
+            "owner@example.test literal ["
+        );
+    }
+
     #[tokio::test]
     async fn restores_marker_split_across_sse_events() {
-        let secret = "sk-proj-123456789012345678901234";
+        let secret = "operator@example.test";
         let mut guard = enabled();
         let _ = guard
             .protect(Bytes::from(format!(r#"{{"input":"{secret}"}}"#)))

@@ -250,6 +250,7 @@ pub fn strip_blocked_models(body: &[u8], extra: &[String]) -> Option<Vec<u8>> {
             .get("id")
             .or_else(|| item.get("name"))
             .and_then(|v| v.as_str())
+            .or_else(|| item.as_str())
             .unwrap_or("");
         !blocked(id, extra)
     });

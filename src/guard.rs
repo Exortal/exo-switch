@@ -90,9 +90,7 @@ pub async fn only_local(req: Request, next: Next) -> Response {
 /// Editing local Codex files requires a loopback-only listener and an explicit
 /// same-origin dashboard request. Never expose the editor on a shared proxy.
 pub async fn local_editor(req: Request, next: Next) -> Response {
-    let local = crate::config::local_host()
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
+    let local = crate::config::listener_is_loopback();
     let h = req.headers();
     let same_origin = h
         .get(header::ORIGIN)

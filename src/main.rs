@@ -19,7 +19,8 @@ mod privacy;
 mod probe;
 mod providers;
 mod proxy;
-mod runaway;
+#[cfg(test)]
+mod routing_fixture;
 mod threadripper;
 mod tray;
 mod upgrader;
@@ -117,7 +118,7 @@ async fn route_default_provider(
 async fn serve_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
         [(header::CACHE_CONTROL, "no-cache")],
-        Html(if state.config_snapshot().hide_mascot {
+        Html(if state.config_snapshot().mascot_hidden() {
             std::borrow::Cow::Owned(DASHBOARD_HTML.replacen("<html ", "<html class=\"no-mascot\" ", 1))
         } else { std::borrow::Cow::Borrowed(DASHBOARD_HTML) }),
     )
@@ -146,7 +147,7 @@ async fn serve_fx_js() -> impl IntoResponse {
 
 /// The page inside the desktop overlay.
 async fn serve_exa(State(state): State<Arc<AppState>>) -> Response {
-    if state.config_snapshot().hide_mascot {
+    if state.config_snapshot().mascot_hidden() {
         return StatusCode::NO_CONTENT.into_response();
     }
     ([(header::CACHE_CONTROL, "no-cache")], Html(EXA_HTML)).into_response()
@@ -393,6 +394,8 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "extra_headers": entry.extra_headers,
                 "protocol": if entry.protocol.is_empty() { "auto" } else { &entry.protocol },
                 "mirror_urls": entry.mirror_urls,
+                "user_agent": entry.user_agent,
+                "stealth_mode": entry.stealth_mode,
                 "is_default": pid == cfg_snap.default_provider,
                 "is_codex_active": pid == codex_pid,
                 "route": format!("/p/{}/v1", pid),
@@ -423,7 +426,6 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "circuit_failure_threshold": cfg_snap.circuit_failure_threshold,
             "circuit_cooldown_seconds": cfg_snap.circuit_cooldown_seconds,
             "privacy_filter_enabled": cfg_snap.privacy_filter_enabled,
-            "reasoning_guard_enabled": cfg_snap.reasoning_guard_enabled,
             "decacher_enabled": cfg_snap.decacher_enabled,
             "update_repo": resolved_update_repo(&cfg_snap.update_repo),
             "notify_luna": cfg_snap.notify_luna,
@@ -500,7 +502,6 @@ struct SettingsReq {
     circuit_failure_threshold: Option<u32>,
     circuit_cooldown_seconds: Option<u64>,
     privacy_filter_enabled: Option<bool>,
-    reasoning_guard_enabled: Option<bool>,
     decacher_enabled: Option<bool>,
     update_repo: Option<String>,
     blocked_models: Option<Vec<String>>,
@@ -583,9 +584,6 @@ async fn api_settings(
         }
         if let Some(v) = req.privacy_filter_enabled {
             cfg.privacy_filter_enabled = v;
-        }
-        if let Some(v) = req.reasoning_guard_enabled {
-            cfg.reasoning_guard_enabled = v;
         }
         if let Some(v) = req.decacher_enabled {
             cfg.decacher_enabled = v;
@@ -679,12 +677,32 @@ async fn api_test_upgrader(
     }
 }
 
-async fn api_onboarding_seen(State(state): State<Arc<AppState>>) -> Json<Value> {
-    state.update_config(|cfg| {
-        cfg.onboarding_seen = true;
-        let _ = save_config(cfg);
+#[derive(Default, Deserialize)]
+struct OnboardingChoice {
+    hide_mascot: Option<bool>,
+}
+
+async fn api_onboarding_seen(
+    State(state): State<Arc<AppState>>,
+    choice: Option<Json<OnboardingChoice>>,
+) -> Json<Value> {
+    let hide = choice.and_then(|req| req.hide_mascot);
+    // A failed save or restart mid-wizard must not enable mascot overlays.
+    let saved = state.update_config(|cfg| {
+        let mut next = cfg.clone();
+        if let Some(hide) = hide { next.hide_mascot = hide; }
+        next.onboarding_seen = true;
+        save_config(&next)?;
+        *cfg = next;
+        Ok::<_, String>(())
     });
-    Json(json!({ "ok": true }))
+    match saved {
+        Ok(()) => {
+            if hide == Some(true) { overlay::dismiss(); }
+            Json(json!({"ok":true}))
+        }
+        Err(_) => Json(json!({"ok":false,"message":"Could not save setup. Check the ExoProxy directory and try again."})),
+    }
 }
 
 async fn api_restore_presets(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -764,6 +782,10 @@ struct SaveProviderReq {
     extra_headers: Option<BTreeMap<String, String>>,
     protocol: Option<String>,
     mirror_urls: Option<Value>,
+    #[serde(default)]
+    user_agent: Option<String>,
+    #[serde(default)]
+    stealth_mode: Option<bool>,
 }
 
 fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Option<Vec<String>> {
@@ -797,6 +819,9 @@ async fn api_save_provider(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SaveProviderReq>,
 ) -> Response {
+    if req.user_agent.as_ref().is_some_and(|ua| ua.len() > 256 || !ua.bytes().all(|c| c == b' ' || c.is_ascii_graphic())) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"message":"User-Agent must be at most 256 printable ASCII characters, without line breaks."}))).into_response();
+    }
     let name = req.name.trim().to_string();
     let base_url = normalize_base_url(&req.base_url);
     if name.is_empty() || base_url.is_empty() {
@@ -862,9 +887,17 @@ async fn api_save_provider(
         let mirror_urls = mirrors_opt
             .or_else(|| prev.as_ref().map(|p| p.mirror_urls.clone()))
             .unwrap_or_default();
+        let user_agent = req
+            .user_agent
+            .or_else(|| prev.as_ref().map(|p| p.user_agent.clone()))
+            .unwrap_or_default();
+        let user_agent = user_agent.trim().to_string();
+        let stealth_mode = req
+            .stealth_mode
+            .unwrap_or_else(|| prev.as_ref().map(|p| p.stealth_mode).unwrap_or(true));
 
         let primary_key = keys.first().cloned().unwrap_or_default();
-        let env_pair = (env_key.clone(), primary_key);
+        let env_pair = (env_key.clone(), primary_key, stealth_mode);
 
         cfg.providers.insert(
             pid.clone(),
@@ -880,6 +913,8 @@ async fn api_save_provider(
                 extra_headers,
                 protocol,
                 mirror_urls,
+                user_agent,
+                stealth_mode,
             },
         );
         if cfg.default_provider.is_empty() {
@@ -1116,6 +1151,8 @@ async fn api_export(
     if !include_keys {
         for p in cfg.providers.values_mut() {
             p.keys.clear();
+            // Arbitrary imported custom headers may carry a private token under any name.
+            p.extra_headers.clear();
         }
     }
     Json(json!({
@@ -1156,7 +1193,9 @@ async fn api_import(
             }
             if req.merge && entry.keys.is_empty() {
                 if let Some(existing) = cfg.providers.get(&pid) {
-                    entry.keys = existing.keys.clone();
+                    if normalize_base_url(&existing.base_url) == entry.base_url {
+                        entry.keys = existing.keys.clone();
+                    }
                 }
             }
             cfg.providers.insert(pid, entry);
@@ -1166,7 +1205,6 @@ async fn api_import(
         cfg.circuit_failure_threshold = req.config.circuit_failure_threshold.clamp(1, 20);
         cfg.circuit_cooldown_seconds = req.config.circuit_cooldown_seconds.clamp(10, 600);
         cfg.privacy_filter_enabled = req.config.privacy_filter_enabled;
-        cfg.reasoning_guard_enabled = req.config.reasoning_guard_enabled;
         cfg.decacher_enabled = req.config.decacher_enabled;
         cfg.failover_queue = req
             .config
@@ -1366,10 +1404,28 @@ async fn ensure_models_tested_for_wiring(
     skip_test: bool,
 ) -> Result<Vec<String>, String> {
     let resolved = crate::config::resolve_active_provider(cfg, target_pid);
+    let is_stealth = resolved
+        .as_ref()
+        .and_then(|(pid, _, _)| cfg.providers.get(pid))
+        .map(|p| p.stealth_mode)
+        .unwrap_or(false);
     if !skip_test {
         if let Some((pid, _, _)) = resolved.as_ref() {
-            test_provider_models_for_harness(state.clone(), pid.clone(), 0, Some(harness_kind))
-                .await;
+            if is_stealth {
+                // Stealth mode: never fire synthetic POST "Reply with OK." probes; only fetch GET /v1/models if catalog is empty.
+                let has_catalog = state
+                    .probe_states
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(pid).map(|pr| !pr.models.is_empty()))
+                    .unwrap_or(false);
+                if !has_catalog {
+                    scan_provider_catalog(state.clone(), pid.clone()).await;
+                }
+            } else {
+                test_provider_models_for_harness(state.clone(), pid.clone(), 0, Some(harness_kind))
+                    .await;
+            }
         }
     }
     let available = provider_models_for_wiring(state, cfg, target_pid);
@@ -1408,7 +1464,7 @@ async fn ensure_models_tested_for_wiring(
             .unwrap_or((0, 0, 0, 0));
 
         // Abort activation when ALL matching models failed (never fall back to bundled/all models)
-        if tested_count > 0 && ok_count == 0 && rl_count == 0 && fail_count > 0 {
+        if !is_stealth && tested_count > 0 && ok_count == 0 && rl_count == 0 && fail_count > 0 {
             return Err(format!(
                 "All {} {} models on {} failed live testing (0 OK, {} failed). Activation aborted so {} isn't loaded with broken or default models.",
                 fail_count,
@@ -1996,7 +2052,6 @@ async fn main() {
         .route("/_api/stats", get(api_state))
         .route("/_api/toggle", post(api_toggle))
         .route("/_api/settings", post(api_settings))
-        .route("/_api/workspace/manifest", get(workspace::manifest))
         .route("/_api/aggregation/catalog", get(aggregation::catalog))
         .route("/_api/upgrader/test", post(api_test_upgrader))
         .route("/_api/onboarding/seen", post(api_onboarding_seen))
@@ -2041,6 +2096,7 @@ async fn main() {
             Router::new()
                 .route("/_api/codex/threadripper", post(threadripper::run))
                 .route("/_api/workspace", post(workspace::edit))
+                .route("/_api/workspace/manifest", post(workspace::manifest))
                 .route("/_api/import/oauth", post(auth_import::import))
                 .route("/_api/aggregation/catalog", post(aggregation::save))
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.0.2 | 2026-12-25 | Stealth Anti-Detect Proxy & Runaway Reasoning Guard
+
+Hardens upstream proxy traffic so strict relays see clean, native client requests out of the box, and stops runaway upstream reasoning loops before they freeze Codex.
+
+### New
+- **Stealth Protection (ON by default for all providers)**: Native HTTP/2 (`h2`) negotiation, `gzip`/`brotli` compression, JSON key-order preservation (`preserve_order`), real client `User-Agent` passthrough & caching, single-auth header parity (`Authorization` vs `x-api-key`), pinned primary key (no multi-key polling), capped retries, and zero silent cross-protocol conversion on `400` errors
+- **Runaway Reasoning Loop Guard**: Detects stuck Responses SSE streams emitting 96+ consecutive empty, identical-length encrypted reasoning items within 30s and aborts cleanly with an SSE error frame—no partial-response retries, protecting Codex session history from multi-megabyte bloat
+
+### Fixed
+- Preserved real `claude-cli/...` User-Agent instead of overwriting it with Chrome UA on Anthropic requests
+- Preserved outbound `Content-Encoding` header for compressed client requests while stripping proxy-identifying headers (`x-forwarded-*`, `via`, `forwarded`)
+- Cleaned up probe, balance, speedtest, and verify-identity headers (removed `originator`/`session_id` leaks on Anthropic probes and added cached real User-Agent everywhere)
+- Prevented stale cached probe failures from blocking `Wire Via Proxy` in Stealth Mode
+
 ## v2.0.1 | 2026-12-25 | Dubias Model Check & Faster Proxy
 
 Check whether a provider really gives you the model it claims, plus a much faster proxy.

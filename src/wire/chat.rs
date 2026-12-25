@@ -55,7 +55,7 @@ pub fn to_responses(body: &[u8]) -> Option<Bytes> {
             _ => return None,
         };
         if let Some(content) = content {
-            input.push(json!({"role":role,"content":content}));
+            input.push(json!({"type":"message","role":role,"content":content}));
         }
         for call in arr(msg.get("tool_calls")) {
             input.push(json!({"type":"function_call","call_id":call["id"].as_str()?,

@@ -1,6 +1,4 @@
-use crate::config::{
-    home_dir, normalize_base_url, save_config, ProviderEntry, ProxyConfig,
-};
+use crate::config::{home_dir, normalize_base_url, save_config, ProviderEntry, ProxyConfig};
 use crate::features::DailyTokenBucket;
 use crate::proxy::AppState;
 use rusqlite::{Connection, OpenFlags};
@@ -24,6 +22,8 @@ pub struct CcImportSummary {
     pub imported_providers: usize,
     pub updated_providers: usize,
     pub skipped_providers: usize,
+    pub unchanged_providers: usize,
+    pub need_credentials: usize,
     pub endpoints_merged: usize,
     pub failover_added: usize,
     pub usage_days_imported: usize,
@@ -33,10 +33,13 @@ pub struct CcImportSummary {
 impl CcImportSummary {
     pub fn to_json(&self, source: &str) -> Value {
         let msg = format!(
-            "CC Switch import ({}): {} added, {} updated, {} mirrors, {} failover, {} usage days ({} reqs).",
+            "CC Switch import ({}): {} added, {} updated, {} unchanged, {} skipped (invalid or no usable address), {} need credentials, {} mirrors, {} failover, {} usage days ({} reqs).",
             source,
             self.imported_providers,
             self.updated_providers,
+            self.unchanged_providers,
+            self.skipped_providers,
+            self.need_credentials,
             self.endpoints_merged,
             self.failover_added,
             self.usage_days_imported,
@@ -47,6 +50,8 @@ impl CcImportSummary {
             "source": source,
             "imported_providers": self.imported_providers,
             "updated_providers": self.updated_providers,
+            "unchanged_providers": self.unchanged_providers,
+            "need_credentials": self.need_credentials,
             "skipped_providers": self.skipped_providers,
             "endpoints_merged": self.endpoints_merged,
             "failover_added": self.failover_added,
@@ -128,27 +133,31 @@ fn first_nonempty<'a>(vals: &[Option<&'a str>]) -> String {
 }
 
 fn extract_toml_field(toml_str: &str, keys: &[&str]) -> String {
-    let Ok(val) = toml_str.trim_start_matches('\u{feff}').parse::<toml::Value>() else {
+    let Ok(val) = toml_str
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Value>()
+    else {
         return String::new();
     };
-    for key in keys {
-        if let Some(s) = val.get(*key).and_then(|v| v.as_str()) {
-            let t = s.trim();
-            if !t.is_empty() {
-                return t.to_string();
-            }
-        }
-    }
-    // Look inside [model_providers.*]
-    if let Some(mp) = val.get("model_providers").and_then(|v| v.as_table()) {
-        for (_, tbl) in mp {
-            for key in keys {
-                if let Some(s) = tbl.get(*key).and_then(|v| v.as_str()) {
-                    let t = s.trim();
-                    if !t.is_empty() {
-                        return t.to_string();
-                    }
-                }
+    let tables = val.get("model_providers").and_then(toml::Value::as_table);
+    let selected =
+        tables.and_then(
+            |t| match val.get("model_provider").and_then(toml::Value::as_str) {
+                Some(id) => t.get(id),
+                None if t.len() == 1 => t.values().next(),
+                _ => None,
+            },
+        );
+    // Never fall through to an unrelated provider's URL or auth fields.
+    for scope in selected.into_iter().chain(std::iter::once(&val)) {
+        for key in keys {
+            if let Some(s) = scope
+                .get(*key)
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return s.to_owned();
             }
         }
     }
@@ -173,13 +182,12 @@ fn extract_from_settings_config(app_type: &str, cfg_val: &Value) -> ExtractedCcP
     let at = app_type.trim().to_ascii_lowercase();
 
     // 1. Codex format: { auth: { OPENAI_API_KEY }, config: "<toml>" }
-    if at == "codex" || cfg_val.get("config").and_then(|v| v.as_str()).is_some() {
+    if let Some(toml_cfg) = cfg_val.get("config").and_then(Value::as_str) {
         let auth = cfg_val.get("auth");
-        let toml_cfg = cfg_val
-            .get("config")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
         out.base_url = extract_toml_field(toml_cfg, &["base_url"]);
+        if out.base_url.is_empty() {
+            return out;
+        }
         out.default_model = extract_toml_field(toml_cfg, &["model"]);
         out.api_key = first_nonempty(&[
             auth.and_then(|a| a.get("OPENAI_API_KEY"))
@@ -190,59 +198,95 @@ fn extract_from_settings_config(app_type: &str, cfg_val: &Value) -> ExtractedCcP
                 &["experimental_bearer_token", "api_key"],
             )),
         ]);
-        if !out.base_url.is_empty() {
-            out.protocol = "responses".to_string();
+        out.protocol = match extract_toml_field(toml_cfg, &["wire_api"]).as_str() {
+            "chat" | "chat_completions" => "chat_completions",
+            _ => "responses",
         }
+        .to_owned();
     }
 
-    // 2. Claude / Gemini / env-map format: { env: { ... } }
+    // Keep an address, credential and model in the same configuration family.
+    // Some exports contain environment variables for several installed tools.
     if let Some(env) = cfg_val.get("env").and_then(|v| v.as_object()) {
         if out.base_url.is_empty() {
-            out.base_url = first_nonempty(&[
-                env.get("ANTHROPIC_BASE_URL").and_then(|v| v.as_str()),
-                env.get("GOOGLE_GEMINI_BASE_URL").and_then(|v| v.as_str()),
-                env.get("OPENAI_BASE_URL").and_then(|v| v.as_str()),
-                env.get("OPENAI_API_BASE").and_then(|v| v.as_str()),
-            ]);
-        }
-        if out.api_key.is_empty() {
-            out.api_key = first_nonempty(&[
-                env.get("ANTHROPIC_AUTH_TOKEN").and_then(|v| v.as_str()),
-                env.get("ANTHROPIC_API_KEY").and_then(|v| v.as_str()),
-                env.get("GEMINI_API_KEY").and_then(|v| v.as_str()),
-                env.get("OPENAI_API_KEY").and_then(|v| v.as_str()),
-            ]);
-        }
-        if out.default_model.is_empty() {
-            out.default_model = first_nonempty(&[
-                env.get("ANTHROPIC_MODEL").and_then(|v| v.as_str()),
-                env.get("ANTHROPIC_DEFAULT_SONNET_MODEL")
-                    .and_then(|v| v.as_str()),
-                env.get("ANTHROPIC_DEFAULT_OPUS_MODEL")
-                    .and_then(|v| v.as_str()),
-                env.get("GEMINI_MODEL").and_then(|v| v.as_str()),
-                env.get("OPENAI_MODEL").and_then(|v| v.as_str()),
-            ]);
+            let first = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|k| {
+                        env.get(*k)?
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let families = [
+                (
+                    "claude",
+                    first(&["ANTHROPIC_BASE_URL"]),
+                    first(&["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]),
+                    first(&[
+                        "ANTHROPIC_MODEL",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                    ]),
+                ),
+                (
+                    "gemini",
+                    first(&["GOOGLE_GEMINI_BASE_URL"]),
+                    first(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+                    first(&["GEMINI_MODEL"]),
+                ),
+                (
+                    "codex",
+                    first(&["OPENAI_BASE_URL", "OPENAI_API_BASE"]),
+                    first(&["OPENAI_API_KEY"]),
+                    first(&["OPENAI_MODEL"]),
+                ),
+            ];
+            let app = if at == "claude-desktop" {
+                "claude"
+            } else {
+                at.as_str()
+            };
+            let known = matches!(app, "claude" | "gemini" | "codex");
+            let mut candidates = families
+                .into_iter()
+                .filter(|(family, url, _, _)| !url.is_empty() && (!known || *family == app));
+            if let Some((_, url, key, model)) = candidates.next() {
+                if candidates.next().is_some() {
+                    return ExtractedCcProvider::default();
+                }
+                out.base_url = url;
+                out.api_key = key;
+                out.default_model = model;
+            }
         }
     }
 
     // 3. OpenCode / MCode / generic nested options: { options: { baseURL, apiKey }, ... }
-    if let Some(opts) = cfg_val.get("options").and_then(|v| v.as_object()) {
-        if out.base_url.is_empty() {
-            out.base_url = first_nonempty(&[
-                opts.get("baseURL").and_then(|v| v.as_str()),
-                opts.get("base_url").and_then(|v| v.as_str()),
-                opts.get("url").and_then(|v| v.as_str()),
-            ]);
-        }
-        if out.api_key.is_empty() {
+    if let Some(opts) = cfg_val
+        .get("options")
+        .and_then(|v| v.as_object())
+        .filter(|_| out.base_url.is_empty())
+    {
+        out.base_url = first_nonempty(&[
+            opts.get("baseURL").and_then(|v| v.as_str()),
+            opts.get("base_url").and_then(|v| v.as_str()),
+            opts.get("url").and_then(|v| v.as_str()),
+        ]);
+        if !out.base_url.is_empty() {
             out.api_key = first_nonempty(&[
                 opts.get("apiKey").and_then(|v| v.as_str()),
                 opts.get("api_key").and_then(|v| v.as_str()),
                 opts.get("token").and_then(|v| v.as_str()),
             ]);
         }
-        if let Some(hdrs) = opts.get("headers").and_then(|v| v.as_object()) {
+        if let Some(hdrs) = opts
+            .get("headers")
+            .and_then(|v| v.as_object())
+            .filter(|_| !out.base_url.is_empty())
+        {
             for (k, v) in hdrs {
                 if let Some(sv) = v.as_str() {
                     out.extra_headers.insert(k.clone(), sv.to_string());
@@ -253,7 +297,8 @@ fn extract_from_settings_config(app_type: &str, cfg_val: &Value) -> ExtractedCcP
 
     // 4. Direct flat fields (OpenClaw, Hermes, Pi, OMP, Kimi, Copilot, Qoder, ZCode, Agy, WorkBuddy)
     if let Some(obj) = cfg_val.as_object() {
-        if out.base_url.is_empty() {
+        let flat = out.base_url.is_empty();
+        if flat {
             out.base_url = first_nonempty(&[
                 obj.get("baseUrl").and_then(|v| v.as_str()),
                 obj.get("base_url").and_then(|v| v.as_str()),
@@ -268,7 +313,7 @@ fn extract_from_settings_config(app_type: &str, cfg_val: &Value) -> ExtractedCcP
                     .and_then(|v| v.as_str()),
             ]);
         }
-        if out.api_key.is_empty() {
+        if flat {
             out.api_key = first_nonempty(&[
                 obj.get("apiKey").and_then(|v| v.as_str()),
                 obj.get("api_key").and_then(|v| v.as_str()),
@@ -317,9 +362,20 @@ fn extract_from_settings_config(app_type: &str, cfg_val: &Value) -> ExtractedCcP
     if let Some(hdrs) = cfg_val.get("headers").and_then(|v| v.as_object()) {
         for (k, v) in hdrs {
             if let Some(sv) = v.as_str() {
-                out.extra_headers.entry(k.clone()).or_insert_with(|| sv.to_string());
+                out.extra_headers
+                    .entry(k.clone())
+                    .or_insert_with(|| sv.to_string());
             }
         }
+    }
+
+    if out.protocol == "auto" {
+        out.protocol = match at.as_str() {
+            "gemini" => "gemini",
+            "claude" | "claude-desktop" => "anthropic",
+            _ => "auto",
+        }
+        .to_owned();
     }
 
     // Skip CC Switch internal loopback proxy URLs if a user already had CC Switch proxying
@@ -328,8 +384,25 @@ fn extract_from_settings_config(app_type: &str, cfg_val: &Value) -> ExtractedCcP
         out.base_url.clear();
     }
 
-    out.base_url = normalize_base_url(&out.base_url);
+    out.base_url = import_base(&out.base_url).unwrap_or_default();
     out
+}
+
+fn import_base(raw: &str) -> Option<String> {
+    if raw.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http")
+    }) {
+        return None;
+    }
+    let base = normalize_base_url(raw);
+    let url = reqwest::Url::parse(&base).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(base)
 }
 
 /// Which Exo provider an imported entry belongs to. CC Switch reuses one id (often
@@ -340,16 +413,23 @@ fn pick_pid(cfg: &ProxyConfig, raw_id: &str, app_type: &str, base_url: &str) -> 
     let same = |id: &str| {
         cfg.providers.get(id).map(|e| {
             let ours = normalize_base_url(&e.base_url);
-            ours.is_empty()
-                || ours.eq_ignore_ascii_case(base_url)
-                || e.mirror_urls.iter().any(|m| normalize_base_url(m).eq_ignore_ascii_case(base_url))
+            let same_url = |url: &str| {
+                reqwest::Url::parse(url)
+                    .ok()
+                    .is_some_and(|u| Some(u) == reqwest::Url::parse(base_url).ok())
+            };
+            same_url(&ours)
         })
     };
     if base_url.is_empty() {
         // Without an address there is no telling whose key it is.
         return None;
     }
-    let app = sanitize_pid(if app_type.trim().is_empty() { "import" } else { app_type });
+    let app = sanitize_pid(if app_type.trim().is_empty() {
+        "import"
+    } else {
+        app_type
+    });
     std::iter::once(pid.clone())
         .chain(std::iter::once(format!("{pid}_{app}")))
         .chain((2..100).map(|n| format!("{pid}_{app}_{n}")))
@@ -375,7 +455,10 @@ fn upsert_provider(
 
     let safe_accent = {
         let a = accent.trim();
-        if a.starts_with('#') && (a.len() == 4 || a.len() == 7) {
+        if a.starts_with('#')
+            && (a.len() == 4 || a.len() == 7)
+            && a[1..].bytes().all(|c| c.is_ascii_hexdigit())
+        {
             a.to_string()
         } else {
             "#E86A33".to_string()
@@ -405,7 +488,9 @@ fn upsert_provider(
             }
         }
         for m in mirror_urls {
-            let norm = normalize_base_url(&m);
+            let Some(norm) = import_base(&m) else {
+                continue;
+            };
             if !norm.is_empty()
                 && norm != existing.base_url
                 && !existing.mirror_urls.iter().any(|x| x == &norm)
@@ -415,10 +500,13 @@ fn upsert_provider(
                 changed = true;
             }
         }
+        if existing.keys.is_empty() {
+            summary.need_credentials += 1;
+        }
         if changed {
             summary.updated_providers += 1;
         } else {
-            summary.skipped_providers += 1;
+            summary.unchanged_providers += 1;
         }
     } else {
         if extracted.base_url.is_empty() {
@@ -427,7 +515,9 @@ fn upsert_provider(
         }
         let mut clean_mirrors = Vec::new();
         for m in mirror_urls {
-            let norm = normalize_base_url(&m);
+            let Some(norm) = import_base(&m) else {
+                continue;
+            };
             if !norm.is_empty() && norm != extracted.base_url && !clean_mirrors.contains(&norm) {
                 clean_mirrors.push(norm);
                 summary.endpoints_merged += 1;
@@ -438,6 +528,9 @@ fn upsert_provider(
         } else {
             vec![extracted.api_key]
         };
+        if keys.is_empty() {
+            summary.need_credentials += 1;
+        }
         let display = if name.trim().is_empty() {
             pid.clone()
         } else {
@@ -457,6 +550,8 @@ fn upsert_provider(
                 extra_headers: extracted.extra_headers,
                 protocol: extracted.protocol,
                 mirror_urls: clean_mirrors,
+                user_agent: String::new(),
+                stealth_mode: true,
             },
         );
         summary.imported_providers += 1;
@@ -466,6 +561,63 @@ fn upsert_provider(
         cfg.failover_queue.push(pid);
         summary.failover_added += 1;
     }
+}
+
+struct RawCcRow {
+    id: String,
+    app_type: String,
+    name: String,
+    settings_config: String,
+    notes: String,
+    icon_color: String,
+    in_failover: bool,
+    meta: String,
+}
+
+fn read_db_providers(conn: &Connection) -> Result<Vec<RawCcRow>, String> {
+    let mut raw_rows = Vec::new();
+    {
+        let mut schema = conn
+            .prepare("PRAGMA table_info(providers)")
+            .map_err(|e| e.to_string())?;
+        let columns = schema
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let optional = |column: &str, fallback: &str| {
+            if columns.contains(column) {
+                format!("COALESCE({column}, {fallback})")
+            } else {
+                fallback.to_owned()
+            }
+        };
+        let sql = format!("SELECT id, app_type, name, settings_config, {}, {}, {}, {} FROM providers ORDER BY {}, id",
+            optional("notes", "''"), optional("icon_color", "''"), optional("in_failover_queue", "0"),
+            optional("meta", "'{}'"), optional("sort_index", "CAST(999999 AS INTEGER)"));
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Failed to query CC Switch providers table: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RawCcRow {
+                    id: r.get(0)?,
+                    app_type: r.get(1)?,
+                    name: r.get(2)?,
+                    settings_config: r.get(3)?,
+                    notes: r.get(4)?,
+                    icon_color: r.get(5)?,
+                    in_failover: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                    meta: r.get(7)?,
+                })
+            })
+            .map_err(|e| format!("Failed to read CC Switch provider rows: {}", e))?;
+        for row in rows {
+            raw_rows.push(row.map_err(|_| "Invalid CC Switch provider row; nothing imported.")?);
+        }
+    }
+
+    Ok(raw_rows)
 }
 
 pub fn import_from_cc_switch_db(
@@ -503,60 +655,26 @@ pub fn import_from_cc_switch_db(
             ))
         }) {
             for row in rows.flatten() {
-                endpoints_map
-                    .entry((row.0, row.1))
-                    .or_default()
-                    .push(row.2);
+                endpoints_map.entry((row.0, row.1)).or_default().push(row.2);
             }
         }
     }
 
-    struct RawCcRow {
-        id: String,
-        app_type: String,
-        name: String,
-        settings_config: String,
-        notes: String,
-        icon_color: String,
-        in_failover: bool,
-    }
-
-    let mut raw_rows = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, app_type, name, settings_config, COALESCE(notes, ''), COALESCE(icon_color, ''), in_failover_queue
-                 FROM providers
-                 ORDER BY COALESCE(sort_index, 999999) ASC, id ASC",
-            )
-            .map_err(|e| format!("Failed to query CC Switch providers table: {}", e))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(RawCcRow {
-                    id: r.get(0)?,
-                    app_type: r.get(1)?,
-                    name: r.get(2)?,
-                    settings_config: r.get(3)?,
-                    notes: r.get(4)?,
-                    icon_color: r.get(5)?,
-                    in_failover: r.get::<_, i64>(6).unwrap_or(0) != 0,
-                })
-            })
-            .map_err(|e| format!("Failed to read CC Switch provider rows: {}", e))?;
-        for row in rows.flatten() {
-            raw_rows.push(row);
-        }
-    }
+    let raw_rows = read_db_providers(&conn)?;
 
     let mut summary = CcImportSummary::default();
-    state.update_config(|cfg| {
+    state.update_config(|current| {
+        let mut staged = current.clone();
+        let cfg = &mut staged;
         for row in raw_rows {
-            let cfg_val: Value =
-                serde_json::from_str(&row.settings_config).unwrap_or(Value::Null);
-            let extracted = extract_from_settings_config(&row.app_type, &cfg_val);
-            let mirrors = endpoints_map
+            let cfg_val: Value = serde_json::from_str(&row.settings_config).unwrap_or(Value::Null);
+            let mut extracted = extract_from_settings_config(&row.app_type, &cfg_val);
+            let meta = serde_json::from_str(&row.meta).unwrap_or(Value::Null);
+            protocol_from_meta(&mut extracted, &meta);
+            let mut mirrors = endpoints_map
                 .remove(&(row.id.clone(), row.app_type.clone()))
                 .unwrap_or_default();
+            mirrors.extend(meta_mirrors(&meta));
             upsert_provider(
                 cfg,
                 &mut summary,
@@ -570,8 +688,10 @@ pub fn import_from_cc_switch_db(
                 mirrors,
             );
         }
-        let _ = save_config(cfg);
-    });
+        save_config(cfg)?;
+        *current = staged;
+        Ok::<_, String>(())
+    })?;
 
     // Optional usage history migration (skips dates that already have data in Exo Switch)
     if import_usage {
@@ -652,7 +772,7 @@ pub fn import_from_cc_switch_db(
 struct CcJsonProvider {
     #[serde(default)]
     id: String,
-    #[serde(default)]
+    #[serde(default, alias = "appType")]
     app_type: String,
     #[serde(default)]
     name: String,
@@ -670,30 +790,110 @@ struct CcJsonProvider {
     mirror_urls: Vec<String>,
 }
 
+// CC Switch v2 serializes each app's ProviderManager at the top level;
+// older / exchange files use an ungrouped providers array or ID map.
+fn json_rows(payload: &Value) -> Result<Vec<Value>, String> {
+    fn group(v: &Value, app: Option<&str>) -> Option<Vec<Value>> {
+        let mut rows = if let Some(list) = v.as_array() {
+            list.clone()
+        } else {
+            v.as_object()?
+                .iter()
+                .map(|(id, row)| {
+                    let mut row = row.clone();
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.entry("id").or_insert(json!(id));
+                    }
+                    row
+                })
+                .collect()
+        };
+        if let Some(app) = app {
+            for row in &mut rows {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove("appType");
+                    obj.insert("app_type".into(), json!(app));
+                }
+            }
+        }
+        rows.sort_by_key(|r| {
+            r.get("sortIndex")
+                .or(r.get("sort_index"))
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX)
+        });
+        Some(rows)
+    }
+    if payload.is_array() {
+        return Ok(group(payload, None).unwrap_or_default());
+    }
+    if let Some(rows) = payload.get("providers").and_then(|p| group(p, None)) {
+        return Ok(rows);
+    }
+    let mut all = Vec::new();
+    let mut recognized = false;
+    if let Some(apps) = payload.get("apps").unwrap_or(payload).as_object() {
+        for (app, manager) in apps {
+            if let Some(rows) = manager.get("providers").and_then(|p| group(p, Some(app))) {
+                recognized = true;
+                all.extend(rows);
+            }
+        }
+    }
+    if recognized {
+        Ok(all)
+    } else {
+        Err("Expected CC Switch providers or per-app provider managers.".into())
+    }
+}
+
+fn protocol_from_meta(extracted: &mut ExtractedCcProvider, meta: &Value) {
+    if let Some(mode) = meta.get("apiFormat").and_then(Value::as_str) {
+        match mode {
+            "openai_chat" => extracted.protocol = "chat_completions".into(),
+            "openai_responses" => extracted.protocol = "responses".into(),
+            "gemini" | "anthropic" => extracted.protocol = mode.into(),
+            _ => {}
+        }
+    }
+    // A full endpoint cannot be used as a base verbatim (e.g. /messages/messages).
+    if meta.get("isFullUrl").and_then(Value::as_bool) == Some(true) {
+        let address = &extracted.base_url;
+        let mut base = ["/chat/completions", "/messages", "/responses"]
+            .iter()
+            .find_map(|suffix| address.strip_suffix(suffix));
+        if let Some((prefix, resource)) = address.rsplit_once("/models/") {
+            if let Some(call) = crate::wire::gemini::parse_call(&format!("models/{resource}")) {
+                base = Some(prefix);
+                extracted.protocol = "gemini".into();
+                if extracted.default_model.is_empty() {
+                    extracted.default_model = call.model;
+                }
+            }
+        }
+        // Host-only bases acquire /v1 during normal routing. Do not silently
+        // send a full endpoint's keys down a different path.
+        extracted.base_url = base
+            .filter(|base| normalize_base_url(base) == *base)
+            .unwrap_or("")
+            .to_owned();
+    }
+}
+
+fn meta_mirrors(meta: &Value) -> impl Iterator<Item = String> + '_ {
+    meta["custom_endpoints"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|v| v["url"].as_str())
+        .filter_map(import_base)
+}
+
 pub fn import_from_cc_switch_json(
     state: &AppState,
     payload: &Value,
 ) -> Result<CcImportSummary, String> {
-    let arr: Vec<Value> = if let Some(list) = payload.as_array() {
-        list.clone()
-    } else if let Some(list) = payload.get("providers").and_then(|v| v.as_array()) {
-        list.clone()
-    } else if let Some(obj) = payload.get("providers").and_then(|v| v.as_object()) {
-        // Also support map-style { providers: { id: { ... } } }
-        obj.iter()
-            .map(|(k, v)| {
-                let mut cloned = v.clone();
-                if let Some(m) = cloned.as_object_mut() {
-                    m.entry("id".to_string())
-                        .or_insert_with(|| Value::String(k.clone()));
-                }
-                cloned
-            })
-            .collect()
-    } else {
-        return Err("Unrecognized CC Switch JSON format (expected a providers array or object)."
-            .to_string());
-    };
+    let arr = json_rows(payload)?;
 
     // Optional top-level provider_endpoints array
     let mut ep_map: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
@@ -707,8 +907,12 @@ pub fn import_from_cc_switch_json(
             ) {
                 ep_map
                     .entry((
-                        sanitize_pid(pid),
-                        ep.get("app_type").or_else(|| ep.get("appType")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        pid.trim().to_owned(),
+                        ep.get("app_type")
+                            .or_else(|| ep.get("appType"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                     ))
                     .or_default()
                     .push(url.to_string());
@@ -717,7 +921,9 @@ pub fn import_from_cc_switch_json(
     }
 
     let mut summary = CcImportSummary::default();
-    state.update_config(|cfg| {
+    state.update_config(|current| {
+        let mut staged = current.clone();
+        let cfg = &mut staged;
         for item in arr {
             let Ok(p) = serde_json::from_value::<CcJsonProvider>(item.clone()) else {
                 summary.skipped_providers += 1;
@@ -728,18 +934,18 @@ pub fn import_from_cc_switch_json(
             } else {
                 p.name.clone()
             };
-            let extracted = if !p.settings_config.is_null() {
+            let mut extracted = if !p.settings_config.is_null() {
                 extract_from_settings_config(&p.app_type, &p.settings_config)
             } else {
                 extract_from_settings_config(&p.app_type, &item)
             };
+            protocol_from_meta(&mut extracted, &item["meta"]);
             let mut mirrors = p.endpoints;
             mirrors.extend(p.mirror_urls);
+            mirrors.extend(meta_mirrors(&item["meta"]));
             // Mirrors get this provider's key, so only take those of the same app.
-            let id = sanitize_pid(&raw_id);
-            for app in [p.app_type.as_str(), ""] {
-                mirrors.extend(ep_map.remove(&(id.clone(), app.to_string())).unwrap_or_default());
-            }
+            let id = raw_id.trim().to_owned();
+            mirrors.extend(ep_map.remove(&(id, p.app_type.clone())).unwrap_or_default());
             upsert_provider(
                 cfg,
                 &mut summary,
@@ -753,8 +959,10 @@ pub fn import_from_cc_switch_json(
                 mirrors,
             );
         }
-        let _ = save_config(cfg);
-    });
+        save_config(cfg)?;
+        *current = staged;
+        Ok::<_, String>(())
+    })?;
 
     Ok(summary)
 }
@@ -791,9 +999,10 @@ pub fn export_cc_switch_json(cfg: &ProxyConfig, include_keys: bool) -> Value {
                 }
             })
         } else {
-            let mut toml_lines = vec![
-                format!("base_url = \"{}\"", entry.base_url.replace('"', "\\\"")),
-            ];
+            let mut toml_lines = vec![format!(
+                "base_url = \"{}\"",
+                entry.base_url.replace('"', "\\\"")
+            )];
             if !entry.default_model.trim().is_empty() {
                 toml_lines.push(format!(
                     "model = \"{}\"",
@@ -844,8 +1053,143 @@ mod tests {
     use super::*;
 
     fn add(cfg: &mut ProxyConfig, id: &str, app: &str, base: &str, key: &str) {
-        let e = ExtractedCcProvider { base_url: normalize_base_url(base), api_key: key.into(), ..Default::default() };
-        upsert_provider(cfg, &mut CcImportSummary::default(), id, app, id, "", "", false, e, Vec::new());
+        let e = ExtractedCcProvider {
+            base_url: normalize_base_url(base),
+            api_key: key.into(),
+            ..Default::default()
+        };
+        upsert_provider(
+            cfg,
+            &mut CcImportSummary::default(),
+            id,
+            app,
+            id,
+            "",
+            "",
+            false,
+            e,
+            Vec::new(),
+        );
+    }
+
+    #[test]
+    fn app_managers_preserve_ids_order_and_selected_codex_route() {
+        let payload = json!({"version":2,"codex":{"current":"z","providers":{
+            "a":{"sortIndex":2}, "z":{"sortIndex":1}}}, "gemini":{"providers":{"a":{"name":"Gemini"}}},
+            "mcp":{"servers":{}}, "prompts":{}});
+        let rows = json_rows(&payload).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["id"], "z");
+        assert_eq!(rows[0]["app_type"], "codex");
+        assert_eq!(rows[2]["app_type"], "gemini");
+        assert!(json_rows(&json!({"prompts":{}})).is_err());
+        let settings = json!({"auth":{"OPENAI_API_KEY":"synthetic-fixture"}, "config":
+            "model_provider='z'\nmodel='fixture'\n[model_providers.a]\nbase_url='https://wrong.example/v1'\n[model_providers.z]\nbase_url='https://right.example/plan/v3'\nwire_api='chat'"});
+        let imported = extract_from_settings_config("codex", &settings);
+        assert_eq!(imported.base_url, "https://right.example/plan/v3");
+        assert_eq!(imported.protocol, "chat_completions");
+        assert_eq!(imported.default_model, "fixture");
+        let mut gem = extract_from_settings_config(
+            "gemini",
+            &json!({"env":{
+            "GOOGLE_GEMINI_BASE_URL":"https://relay.example/v1beta","GEMINI_MODEL":"synthetic"}}),
+        );
+        assert_eq!(gem.protocol, "gemini");
+        protocol_from_meta(&mut gem, &json!({"isFullUrl":true}));
+        assert!(
+            gem.base_url.is_empty(),
+            "never append a path to an unrecognized full URL"
+        );
+        let mut endpoint = extract_from_settings_config(
+            "gemini",
+            &json!({"baseUrl":"https://relay.example/plan/v1beta/models/native:generateContent"}),
+        );
+        protocol_from_meta(&mut endpoint, &json!({"isFullUrl":true}));
+        assert_eq!(endpoint.base_url, "https://relay.example/plan/v1beta");
+        assert_eq!(endpoint.default_model, "native");
+    }
+
+    #[test]
+    fn mixed_environments_never_pair_a_key_with_a_different_relay() {
+        let input = json!({"env":{"ANTHROPIC_BASE_URL":"https://a.example",
+            "GOOGLE_GEMINI_BASE_URL":"https://b.example/v1beta","GEMINI_API_KEY":"gemini-only"},
+            "options":{"baseURL":"https://c.example","apiKey":"another-provider"}});
+        let claude = extract_from_settings_config("claude", &input);
+        assert_eq!(claude.base_url, "https://a.example/v1");
+        assert!(claude.api_key.is_empty());
+        let gem = extract_from_settings_config("gemini", &input);
+        assert_eq!(
+            (gem.base_url.as_str(), gem.api_key.as_str()),
+            ("https://b.example/v1beta", "gemini-only")
+        );
+        assert!(extract_from_settings_config("", &input).base_url.is_empty());
+        let mut cfg = ProxyConfig::default();
+        add(
+            &mut cfg,
+            "same",
+            "codex",
+            "https://primary.example",
+            "primary-only",
+        );
+        cfg.providers
+            .get_mut("same")
+            .unwrap()
+            .mirror_urls
+            .push("https://mirror.example/v1".into());
+        add(
+            &mut cfg,
+            "same",
+            "codex",
+            "https://mirror.example",
+            "mirror-only",
+        );
+        assert_eq!(cfg.providers["same"].keys, ["primary-only"]);
+        assert_eq!(cfg.providers["same_codex"].keys, ["mirror-only"]);
+        let meta = json!({"custom_endpoints":{"a":{"url":"https://one.example/v2"},
+            "b":{"url":"https://bad.example/?key=fixture"}, "c":{"url":"ftp://wrong.example"}}});
+        assert_eq!(
+            meta_mirrors(&meta).collect::<Vec<_>>(),
+            ["https://one.example/v2"]
+        );
+    }
+
+    #[test]
+    fn case_sensitive_paths_are_distinct_and_reimport_does_not_shuffle_keys() {
+        let mut cfg = ProxyConfig::default();
+        add(
+            &mut cfg,
+            "same",
+            "codex",
+            "https://relay.example/A",
+            "fixture-A",
+        );
+        add(
+            &mut cfg,
+            "same",
+            "codex",
+            "https://relay.example/a",
+            "fixture-b",
+        );
+        assert_eq!(cfg.providers["same"].keys, ["fixture-A"]);
+        assert_eq!(cfg.providers["same_codex"].keys, ["fixture-b"]);
+    }
+
+    #[test]
+    fn old_and_current_cc_databases_load_without_touching_source() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE providers(id TEXT, app_type TEXT, name TEXT, settings_config TEXT);
+            INSERT INTO providers VALUES('one','gemini','One','{}'),('two','claude','Two','{}')",
+        )
+        .unwrap();
+        let old = read_db_providers(&db).unwrap();
+        assert_eq!(old.len(), 2);
+        assert!(!old[0].in_failover);
+        db.execute_batch("ALTER TABLE providers ADD sort_index INTEGER; ALTER TABLE providers ADD in_failover_queue INTEGER;
+            ALTER TABLE providers ADD meta TEXT; UPDATE providers SET sort_index=0, in_failover_queue=1 WHERE id='two'").unwrap();
+        let rows = read_db_providers(&db).unwrap();
+        assert_eq!(rows[0].id, "two");
+        assert!(rows[0].in_failover);
     }
 
     #[test]
@@ -853,18 +1197,59 @@ mod tests {
         let mut cfg = ProxyConfig::default();
         cfg.providers.clear();
         for _ in 0..2 {
-            add(&mut cfg, "default", "claude", "https://claude.example", "k-claude");
-            add(&mut cfg, "default", "codex", "https://codex.example/v1", "k-codex");
-            add(&mut cfg, "default", "codex", "https://other.example/v1", "k-other");
+            add(
+                &mut cfg,
+                "default",
+                "claude",
+                "https://claude.example",
+                "k-claude",
+            );
+            add(
+                &mut cfg,
+                "default",
+                "codex",
+                "https://codex.example/v1",
+                "k-codex",
+            );
+            add(
+                &mut cfg,
+                "default",
+                "codex",
+                "https://other.example/v1",
+                "k-other",
+            );
             add(&mut cfg, "default", "gemini", "", "k-nowhere");
         }
-        let got: Vec<_> = ["default", "default_codex", "default_codex_2"].iter().map(|p| (cfg.providers[*p].base_url.as_str(), cfg.providers[*p].keys.clone())).collect();
+        let got: Vec<_> = ["default", "default_codex", "default_codex_2"]
+            .iter()
+            .map(|p| {
+                (
+                    cfg.providers[*p].base_url.as_str(),
+                    cfg.providers[*p].keys.clone(),
+                )
+            })
+            .collect();
         assert_eq!(cfg.providers.len(), 3);
-        assert_eq!(got[0], ("https://claude.example/v1", vec!["k-claude".to_string()]));
-        assert_eq!(got[1], ("https://codex.example/v1", vec!["k-codex".to_string()]));
-        assert_eq!(got[2], ("https://other.example/v1", vec!["k-other".to_string()]));
+        assert_eq!(
+            got[0],
+            ("https://claude.example/v1", vec!["k-claude".to_string()])
+        );
+        assert_eq!(
+            got[1],
+            ("https://codex.example/v1", vec!["k-codex".to_string()])
+        );
+        assert_eq!(
+            got[2],
+            ("https://other.example/v1", vec!["k-other".to_string()])
+        );
         // The same address still collects a second key.
-        add(&mut cfg, "default", "claude", "https://claude.example/v1", "k-claude-2");
+        add(
+            &mut cfg,
+            "default",
+            "claude",
+            "https://claude.example/v1",
+            "k-claude-2",
+        );
         assert_eq!(cfg.providers["default"].keys, ["k-claude", "k-claude-2"]);
     }
 }

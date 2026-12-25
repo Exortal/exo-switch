@@ -208,7 +208,7 @@ fn model_listing(models: &[String]) -> Value {
             .map(|m| json!({
                 "name": format!("models/{}", gemini::bare_model(m)),
                 "displayName": gemini::bare_model(m),
-                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]
             }))
             .collect::<Vec<_>>()
     })
@@ -217,7 +217,7 @@ fn model_listing(models: &[String]) -> Value {
 /// The listing for the active provider, from the catalog Exo Switch scanned.
 fn model_list(state: &AppState, explicit_pid: Option<&str>) -> Response {
     let cfg = state.config_snapshot();
-    let models: Vec<String> = resolve_active_provider(&cfg, explicit_pid)
+    let mut models: Vec<String> = resolve_active_provider(&cfg, explicit_pid)
         .and_then(|(pid, _, _)| {
             state
                 .probe_states
@@ -226,6 +226,7 @@ fn model_list(state: &AppState, explicit_pid: Option<&str>) -> Response {
                 .and_then(|states| states.get(&pid).map(|p| p.models.clone()))
         })
         .unwrap_or_default();
+    models.retain(|m| !crate::anti_luna::blocked(m, &cfg.blocked_models));
     (
         StatusCode::OK,
         [(
@@ -402,6 +403,12 @@ pub fn native_path(path: &str, e: &crate::config::ProviderEntry) -> bool {
     }
 }
 
+/// In automatic strict mode, keep the client's wire format even for a relay
+/// with an unknown host. Selecting an explicit upstream protocol opts into that adapter.
+pub fn passthrough_path(path: &str, e: &crate::config::ProviderEntry) -> bool {
+    (e.protocol == "auto" && e.stealth_mode) || native_path(path, e)
+}
+
 /// The proxy's front door for everything that is not a Responses request.
 ///
 /// A request in another format is translated into Responses, which is what
@@ -431,6 +438,10 @@ pub async fn serve(
     }
     let model = match &incoming {
         Some(Inbound::Gemini { call, .. }) => Some(call.model.clone()),
+        None if gemini::is_count_tokens(&path) => path
+            .split_once("models/")
+            .and_then(|(_, model)| model.rsplit_once(':'))
+            .map(|(name, _)| name.to_owned()),
         _ => serde_json::from_slice::<ModelOnly>(&body)
             .ok()
             .and_then(|v| v.model),
@@ -449,7 +460,7 @@ pub async fn serve(
         });
     let route_pid = selected.clone().or_else(|| explicit_pid.clone());
     let provider = resolve_active_provider(&cfg, route_pid.as_deref()).map(|(_, e, _)| e);
-    let native = provider.is_some_and(|e| native_path(&path, e));
+    let native = provider.is_some_and(|e| passthrough_path(&path, e));
     if is_google_list && explicit_pid.is_none() && !cfg.aggregated_models.is_empty() {
         let ids = crate::aggregation::selected(&cfg)
             .cloned()
@@ -935,6 +946,26 @@ mod tests {
     }
 
     #[test]
+    fn strict_auto_preserves_native_inputs_and_explicit_protocols_allow_conversion() {
+        let mut e: crate::config::ProviderEntry =
+            serde_json::from_value(json!({"name":"relay","base_url":"https://relay.example/v1"}))
+                .unwrap();
+        assert!(e.stealth_mode);
+        for path in [
+            "messages",
+            "chat/completions",
+            "models/alpha:generateContent",
+        ] {
+            assert!(passthrough_path(path, &e));
+        }
+        e.protocol = "responses".into();
+        assert!(!passthrough_path("messages", &e));
+        e.protocol = "gemini".into();
+        assert!(passthrough_path("models/alpha:generateContent", &e));
+        assert!(!passthrough_path("messages", &e));
+    }
+
+    #[test]
     fn the_model_listing_is_gemini_shaped() {
         let models = vec![
             "gemini-2.5-pro".to_string(),
@@ -945,9 +976,9 @@ mod tests {
             listing,
             json!({ "models": [
                 { "name": "models/gemini-2.5-pro", "displayName": "gemini-2.5-pro",
-                  "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"] },
+                  "supportedGenerationMethods": ["generateContent", "streamGenerateContent"] },
                 { "name": "models/gemini-3-flash", "displayName": "gemini-3-flash",
-                  "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"] }
+                  "supportedGenerationMethods": ["generateContent", "streamGenerateContent"] }
             ] })
         );
         assert_eq!(model_listing(&[]), json!({ "models": [] }));
