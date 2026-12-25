@@ -879,6 +879,7 @@ pub struct ChatToResponsesSse {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub tool_calls: HashMap<usize, (String, String, String)>,
+    finish_reason: String,
 }
 
 impl ChatToResponsesSse {
@@ -895,6 +896,7 @@ impl ChatToResponsesSse {
             input_tokens: 0,
             output_tokens: 0,
             tool_calls: HashMap::new(),
+            finish_reason: String::new(),
         }
     }
 
@@ -917,6 +919,13 @@ impl ChatToResponsesSse {
         let Ok(val) = serde_json::from_str::<Value>(payload) else {
             return Vec::new();
         };
+        if let Some(e) = val.get("error").filter(|e| !e.is_null()) {
+            let why = e.get("message").and_then(|m| m.as_str()).or(e.as_str()).unwrap_or("The provider reported an error.").to_string();
+            return self.fail(&why);
+        }
+        if let Some(r) = val["choices"][0]["finish_reason"].as_str() {
+            self.finish_reason = r.to_string();
+        }
         if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
             if !m.trim().is_empty() {
                 self.model = m.trim().to_string();
@@ -989,8 +998,11 @@ impl ChatToResponsesSse {
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for tc in tcs {
                     let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let fresh = !self.tool_calls.contains_key(&idx);
+                    let resp = &self.resp_id;
+                    // Without an id from the provider, one that no other answer uses.
                     let entry = self.tool_calls.entry(idx).or_insert_with(|| {
-                        (format!("call_{}", idx), String::new(), String::new())
+                        (format!("call_{}_{}", &resp[5..], idx), String::new(), String::new())
                     });
                     if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                         if !id.is_empty() {
@@ -1001,7 +1013,17 @@ impl ChatToResponsesSse {
                         if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
                             entry.1.push_str(name);
                         }
-                        if let Some(args) = f.get("arguments").and_then(|v| v.as_str()) {
+                        if fresh {
+                            out.push_str(&Self::fmt_sse(
+                                "response.output_item.added",
+                                &json!({
+                                    "type": "response.output_item.added",
+                                    "output_index": idx + 1,
+                                    "item": { "id": format!("fc_{}", entry.0), "type": "function_call", "status": "in_progress", "call_id": entry.0, "name": entry.1, "arguments": "" }
+                                }),
+                            ));
+                        }
+                        if let Some(args) = f.get("arguments").and_then(|v| v.as_str()).filter(|a| !a.is_empty()) {
                             entry.2.push_str(args);
                             out.push_str(&Self::fmt_sse(
                                 "response.function_call_arguments.delta",
@@ -1020,14 +1042,38 @@ impl ChatToResponsesSse {
         out.into_bytes()
     }
 
-    pub fn finish(&mut self) -> Vec<u8> {
+    /// Ends the answer as failed, so the tool tries again and does not take half
+    /// an answer for a whole one.
+    pub fn fail(&mut self, why: &str) -> Vec<u8> {
         if self.completed {
             return Vec::new();
         }
         self.completed = true;
+        failed_response(&self.resp_id, &self.model, why)
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.completed {
+            return Vec::new();
+        }
+        let whole = |args: &str| args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok();
+        if self.finish_reason.is_empty() && self.tool_calls.values().any(|t| !whole(&t.2)) {
+            return self.fail("The provider's answer stopped in the middle of a tool call.");
+        }
+        self.completed = true;
+        let mut out = String::new();
         let mut output_items: Vec<Value> = Vec::new();
+        // Tools read finished items from `output_item.done`, not from the list at the end.
+        let mut done = |out: &mut String, index: usize, item: Value| {
+            out.push_str(&Self::fmt_sse("response.output_item.done", &json!({ "type": "response.output_item.done", "output_index": index, "item": item })));
+            output_items.push(item);
+        };
         if !self.full_text.is_empty() {
-            output_items.push(json!({
+            out.push_str(&Self::fmt_sse(
+                "response.output_text.done",
+                &json!({ "type": "response.output_text.done", "item_id": self.msg_id, "output_index": 0, "content_index": 0, "text": self.full_text }),
+            ));
+            done(&mut out, 0, json!({
                 "id": self.msg_id,
                 "type": "message",
                 "status": "completed",
@@ -1039,7 +1085,8 @@ impl ChatToResponsesSse {
         tc_keys.sort();
         for idx in tc_keys {
             if let Some((cid, name, args)) = self.tool_calls.get(&idx) {
-                output_items.push(json!({
+                let args = if args.trim().is_empty() { "{}" } else { args.as_str() };
+                done(&mut out, idx + 1, json!({
                     "id": format!("fc_{}", cid),
                     "type": "function_call",
                     "status": "completed",
@@ -1049,28 +1096,38 @@ impl ChatToResponsesSse {
                 }));
             }
         }
-        let mut out = String::new();
-        out.push_str(&Self::fmt_sse(
-            "response.completed",
-            &json!({
-                "type": "response.completed",
-                "response": {
-                    "id": self.resp_id,
-                    "object": "response",
-                    "status": "completed",
-                    "model": self.model,
-                    "output": output_items,
-                    "usage": {
-                        "input_tokens": self.input_tokens,
-                        "output_tokens": self.output_tokens,
-                        "total_tokens": self.input_tokens + self.output_tokens
-                    }
+        let short = self.finish_reason == "length";
+        let kind = if short { "response.incomplete" } else { "response.completed" };
+        let mut ev = json!({
+            "type": kind,
+            "response": {
+                "id": self.resp_id,
+                "object": "response",
+                "status": if short { "incomplete" } else { "completed" },
+                "model": self.model,
+                "output": output_items,
+                "usage": {
+                    "input_tokens": self.input_tokens,
+                    "output_tokens": self.output_tokens,
+                    "total_tokens": self.input_tokens + self.output_tokens
                 }
-            }),
-        ));
+            }
+        });
+        if short {
+            ev["response"]["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+        }
+        out.push_str(&Self::fmt_sse(kind, &ev));
         out.push_str("data: [DONE]\n\n");
         out.into_bytes()
     }
+}
+
+fn failed_response(id: &str, model: &str, why: &str) -> Vec<u8> {
+    let ev = json!({
+        "type": "response.failed",
+        "response": { "id": id, "object": "response", "status": "failed", "model": model, "output": [], "error": { "code": "server_error", "message": why } }
+    });
+    format!("event: response.failed\ndata: {ev}\n\n").into_bytes()
 }
 
 // ---------------------------------------------------------------------------
@@ -1414,11 +1471,12 @@ pub struct AnthropicToResponsesSse {
     full_text: String,
     active_tools: HashMap<usize, (String, String, String)>, // block_idx -> (call_id, name, args)
     finished: bool,
+    stop_reason: String,
 }
 
 impl AnthropicToResponsesSse {
     pub fn new(requested_model: &str) -> Self {
-        let ts = now_secs() as u64;
+        let ts = uuid::Uuid::new_v4().simple().to_string();
         Self {
             resp_id: format!("resp_anth_{}", ts),
             msg_id: format!("msg_anth_{}", ts),
@@ -1431,6 +1489,7 @@ impl AnthropicToResponsesSse {
             full_text: String::new(),
             active_tools: HashMap::new(),
             finished: false,
+            stop_reason: String::new(),
         }
     }
 
@@ -1628,7 +1687,14 @@ impl AnthropicToResponsesSse {
                     }
                 }
             }
+            "error" => {
+                let why = val["error"]["message"].as_str().unwrap_or("The provider reported an error.").to_string();
+                return self.fail(&why);
+            }
             "message_delta" => {
+                if let Some(r) = val["delta"]["stop_reason"].as_str() {
+                    self.stop_reason = r.to_string();
+                }
                 if let Some(u) = val.get("usage") {
                     if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
                         self.output_tokens = self.output_tokens.max(o);
@@ -1642,6 +1708,14 @@ impl AnthropicToResponsesSse {
             _ => {}
         }
         out.into_bytes()
+    }
+
+    pub fn fail(&mut self, why: &str) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        failed_response(&self.resp_id, &self.model, why)
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
@@ -1716,15 +1790,18 @@ impl AnthropicToResponsesSse {
             }
         }
 
+        let short = self.stop_reason == "max_tokens";
+        let kind = if short { "response.incomplete" } else { "response.completed" };
         out.push_str(&Self::fmt_sse(
-            "response.completed",
+            kind,
             &json!({
-                "type": "response.completed",
+                "type": kind,
                 "response": {
                     "id": self.resp_id,
                     "object": "response",
                     "created_at": now_secs() as u64,
-                    "status": "completed",
+                    "status": if short { "incomplete" } else { "completed" },
+                    "incomplete_details": if short { json!({ "reason": "max_output_tokens" }) } else { Value::Null },
                     "model": self.model,
                     "output": final_output,
                     "output_text": self.full_text,

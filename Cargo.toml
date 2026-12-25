@@ -1,6 +1,6 @@
 [package]
 name = "exo-switch"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Unified Codex Provider Switcher & Max-Optimized Local AI Proxy"
 license = "MIT"
@@ -13,7 +13,9 @@ bytes = "1"
 chrono = { version = "0.4", features = ["clock"] }
 dirs = "5"
 futures-util = "0.3"
+lmfpd = "0.2.2"
 regex = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
