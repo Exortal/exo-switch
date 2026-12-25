@@ -5,8 +5,10 @@
 Hardens upstream proxy traffic so strict relays see clean, native client requests out of the box, and stops runaway upstream reasoning loops before they freeze Codex.
 
 ### New
+- **Full Native Linux Support (x64)**: StatusNotifierItem D-Bus system tray (`ksni`) with desktop notifications, XDG autostart, persistent user env vars (`env.sh` + `environment.d`), native Tauri WebKitGTK 4.1 window & overlay, Linux in-app auto-updater, and `install-linux.sh` / `build-linux.sh`
 - **Stealth Protection (ON by default for all providers)**: Native HTTP/2 (`h2`) negotiation, `gzip`/`brotli` compression, JSON key-order preservation (`preserve_order`), real client `User-Agent` passthrough & caching, single-auth header parity (`Authorization` vs `x-api-key`), pinned primary key (no multi-key polling), capped retries, and zero silent cross-protocol conversion on `400` errors
 - **Runaway Reasoning Loop Guard**: Detects stuck Responses SSE streams emitting 96+ consecutive empty, identical-length encrypted reasoning items within 30s and aborts cleanly with an SSE error frame—no partial-response retries, protecting Codex session history from multi-megabyte bloat
+- **Multi-Protocol Routing, Model Aggregation & Workspace Tools**: Gemini/Anthropic/Chat cross-protocol adapters, `exo/<provider>/<model>` exact-provider aggregation, per-provider `User-Agent` override, exact-ID blocked model policy, opt-in Decacher, reversible Privacy Guard, improved CC Switch migration, session-only `auth.json` import, and loopback Codex workspace / history tools
 
 ### Fixed
 - Preserved real `claude-cli/...` User-Agent instead of overwriting it with Chrome UA on Anthropic requests
