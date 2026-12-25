@@ -406,6 +406,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "version": APP_VERSION,
+        "platform": std::env::consts::OS,
         "local_url": base_local_url(),
         "enabled": state.enabled.load(Ordering::Relaxed),
         "onboarding_seen": cfg_snap.onboarding_seen,
@@ -1904,8 +1905,19 @@ mod port_tests {
 pub(crate) fn launch_app_window() {
     // Tauri window (src-tauri/), installed next to this exe. The browser window
     // below is only the fallback for when it is missing.
-    if overlay::window_exe().is_some_and(|ui| std::process::Command::new(ui).spawn().is_ok()) {
-        return;
+    if let Some(ui) = overlay::window_exe() {
+        let mut cmd = std::process::Command::new(ui);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0);
+        }
+        if cmd.spawn().is_ok() {
+            return;
+        }
     }
 
     let url = format!("{}/_ui", base_local_url());
@@ -1958,14 +1970,72 @@ pub(crate) fn launch_app_window() {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let app_arg = format!("--app={}", url);
+        let ui_profile = crate::config::data_dir().join("ui-window");
+        let _ = std::fs::create_dir_all(&ui_profile);
+        let profile_arg = format!("--user-data-dir={}", ui_profile.to_string_lossy());
+        for bin in [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "brave-browser",
+            "microsoft-edge",
+        ] {
+            let launched = std::process::Command::new(bin)
+                .args([
+                    &app_arg,
+                    &profile_arg,
+                    "--window-size=1280,780",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .spawn();
+            if launched.is_ok() {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn();
     }
 }
 
 async fn shutdown_signal(notify: Arc<tokio::sync::Notify>) {
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = notify.notified() => {}
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = notify.notified() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = notify.notified() => {}
+        }
     }
 }
 

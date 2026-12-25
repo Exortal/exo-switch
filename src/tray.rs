@@ -1,9 +1,8 @@
-//! Native Windows System Tray (Notification Area / "^" hidden icons chevron).
+//! Native System Tray (Windows Win32 Notification Area + Linux StatusNotifierItem/D-Bus).
 //!
-//! Uses direct Win32 `user32.dll` / `shell32.dll` FFI with zero external crates
-//! so `exo-switch.exe` stays in the system tray when its UI window is closed,
-//! keeps the local proxy running in the background, and lets the user reopen
-//! the UI, pause/resume the proxy, or quit cleanly from the tray menu.
+//! Keeps `exo-switch` in the system tray when its UI window is closed, keeps the
+//! local proxy running in the background, and lets the user reopen the UI,
+//! pause/resume the proxy, or quit cleanly from the tray menu.
 
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -20,16 +19,26 @@ pub fn spawn_tray(state: Arc<AppState>, shutdown_notify: Arc<Notify>) {
         .ok();
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn spawn_tray(state: Arc<AppState>, shutdown_notify: Arc<Notify>) {
+    linux_tray::spawn(state, shutdown_notify);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn spawn_tray(_state: Arc<AppState>, _shutdown_notify: Arc<Notify>) {}
 
-/// Shows a Windows notification from the tray icon.
+/// Shows a desktop notification from the tray/session.
 #[cfg(windows)]
 pub fn notify(title: &str, body: &str) {
     win_tray::notify(title, body);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn notify(title: &str, body: &str) {
+    linux_tray::notify(title, body);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn notify(_title: &str, _body: &str) {}
 
 #[cfg(windows)]
@@ -511,6 +520,285 @@ mod win_tray {
             if !hicon.is_null() {
                 DestroyIcon(hicon);
             }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tray {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use ksni::menu::StandardItem;
+    use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
+    use tokio::sync::Notify;
+
+    use crate::proxy::AppState;
+
+    static LAST_LAUNCH_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn open_window_debounced() {
+        let now = now_ms();
+        let prev = LAST_LAUNCH_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 1200 {
+            return;
+        }
+        LAST_LAUNCH_MS.store(now, Ordering::Relaxed);
+        tokio::task::spawn_blocking(crate::launch_app_window);
+    }
+
+    fn decode_png_icon(bytes: &[u8]) -> Option<Icon> {
+        let mut decoder = png::Decoder::new(bytes);
+        decoder.set_transformations(
+            png::Transformations::EXPAND
+                | png::Transformations::STRIP_16
+                | png::Transformations::ALPHA,
+        );
+        let mut reader = decoder.read_info().ok()?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).ok()?;
+        let raw = &buf[..info.buffer_size()];
+        let pixel_count = (info.width as usize).checked_mul(info.height as usize)?;
+        let mut argb = Vec::with_capacity(pixel_count * 4);
+        match info.color_type {
+            png::ColorType::Rgba => {
+                for px in raw.chunks_exact(4) {
+                    argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+                }
+            }
+            png::ColorType::Rgb => {
+                for px in raw.chunks_exact(3) {
+                    argb.extend_from_slice(&[255, px[0], px[1], px[2]]);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for px in raw.chunks_exact(2) {
+                    argb.extend_from_slice(&[px[1], px[0], px[0], px[0]]);
+                }
+            }
+            png::ColorType::Grayscale => {
+                for &g in raw {
+                    argb.extend_from_slice(&[255, g, g, g]);
+                }
+            }
+            _ => return None,
+        }
+        Some(Icon {
+            width: info.width as i32,
+            height: info.height as i32,
+            data: argb,
+        })
+    }
+
+    fn embedded_icons() -> Vec<Icon> {
+        const ICON_32: &[u8] = include_bytes!("../src-tauri/icons/32x32.png");
+        const ICON_128: &[u8] = include_bytes!("../src-tauri/icons/128x128.png");
+        [ICON_32, ICON_128]
+            .into_iter()
+            .filter_map(decode_png_icon)
+            .collect()
+    }
+
+    struct ExoLinuxTray {
+        state: Arc<AppState>,
+        shutdown_notify: Arc<Notify>,
+        icons: Vec<Icon>,
+    }
+
+    impl ExoLinuxTray {
+        fn status_text(&self) -> String {
+            let status = if self.state.enabled.load(Ordering::Relaxed) {
+                "Running"
+            } else {
+                "Paused"
+            };
+            format!(
+                "Proxy {status} ({})",
+                crate::config::base_local_url()
+            )
+        }
+    }
+
+    impl Tray for ExoLinuxTray {
+        fn id(&self) -> String {
+            "exo-switch".into()
+        }
+
+        fn title(&self) -> String {
+            "Exo Switch".into()
+        }
+
+        fn icon_name(&self) -> String {
+            "exo-switch".into()
+        }
+
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            self.icons.clone()
+        }
+
+        fn tool_tip(&self) -> ToolTip {
+            ToolTip {
+                icon_name: "exo-switch".into(),
+                icon_pixmap: Vec::new(),
+                title: "Exo Switch".into(),
+                description: self.status_text(),
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            open_window_debounced();
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            let enabled = self.state.enabled.load(Ordering::Relaxed);
+            vec![
+                MenuItem::Standard(StandardItem {
+                    label: "Open Exo Switch".into(),
+                    activate: Box::new(|_| open_window_debounced()),
+                    ..Default::default()
+                }),
+                MenuItem::Standard(StandardItem {
+                    label: if enabled {
+                        "Pause Proxy".into()
+                    } else {
+                        "Resume Proxy".into()
+                    },
+                    activate: Box::new(|this: &mut Self| {
+                        let prev = this.state.enabled.load(Ordering::Relaxed);
+                        this.state.enabled.store(!prev, Ordering::Relaxed);
+                        this.state.emit_event(
+                            "proxy_toggle",
+                            serde_json::json!({ "enabled": !prev }),
+                        );
+                    }),
+                    ..Default::default()
+                }),
+                MenuItem::Separator,
+                MenuItem::Standard(StandardItem {
+                    label: "Quit Exo Switch".into(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.shutdown_notify.notify_one();
+                    }),
+                    ..Default::default()
+                }),
+            ]
+        }
+    }
+
+    pub fn spawn(state: Arc<AppState>, shutdown_notify: Arc<Notify>) {
+        // Skip spawning D-Bus tray when there is no graphical/D-Bus session.
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        {
+            return;
+        }
+        tokio::spawn(async move {
+            let tray = ExoLinuxTray {
+                state: state.clone(),
+                shutdown_notify: shutdown_notify.clone(),
+                icons: embedded_icons(),
+            };
+            let handle = match tray.assume_sni_available(true).spawn().await {
+                Ok(h) => h,
+                Err(e) => {
+                    crate::config::trace_line(&format!("TRAY_LINUX      | unavailable: {e}"));
+                    return;
+                }
+            };
+            // Watch proxy enabled state without subscribing to `events_tx` (so
+            // `events_tx.receiver_count() == 0` stays accurate for desktop notices).
+            let mut last_enabled = state.enabled.load(Ordering::Relaxed);
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown_notify.notified() => {
+                        handle.shutdown().await;
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let cur = state.enabled.load(Ordering::Relaxed);
+                        if cur != last_enabled {
+                            last_enabled = cur;
+                            handle.update(|_| {}).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn installed_icon_arg() -> String {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for rel in ["assets/icon.png", "icon.png"] {
+                    let p = dir.join(rel);
+                    if p.exists() {
+                        return p.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+        "exo-switch".into()
+    }
+
+    pub fn notify(title: &str, body: &str) {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        {
+            return;
+        }
+        let icon = installed_icon_arg();
+        let sent = Command::new("notify-send")
+            .args(["--app-name=Exo Switch", "--icon", &icon, "--", title, body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if !sent {
+            let gvariant_str = |s: &str| {
+                format!(
+                    "'{}'",
+                    s.replace('\\', "\\\\")
+                        .replace('\'', "\\'")
+                        .replace('\n', "\\n")
+                        .replace('\r', "")
+                )
+            };
+            let _ = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.Notifications",
+                    "--object-path",
+                    "/org/freedesktop/Notifications",
+                    "--method",
+                    "org.freedesktop.Notifications.Notify",
+                    "'Exo Switch'",
+                    "0",
+                    &gvariant_str(&icon),
+                    &gvariant_str(title),
+                    &gvariant_str(body),
+                    "[]",
+                    "{}",
+                    "5000",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
         }
     }
 }

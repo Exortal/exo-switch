@@ -897,10 +897,12 @@ const Look = {
     root.style.setProperty('--glow', tertiary);
     document.body.classList.toggle('rail', rail);
     if (!!on !== Look.wasOn) { Look.wasOn = !!on; ServerMap.draw(); }
-    const want = on && Look.state.blur ? material : 'none';
+    const isLinux = (typeof S !== 'undefined' && S.platform === 'linux') || /Linux/i.test(navigator.userAgent || '');
+    const effectiveMaterial = isLinux ? 'clear' : material;
+    const want = on && Look.state.blur ? effectiveMaterial : 'none';
     if (HOST && Look.sent !== want) {
       Look.sent = want;
-      HOST.core.invoke('set_glass', { material: want }).catch(() => toast('Windows could not apply that background'));
+      HOST.core.invoke('set_glass', { material: want }).catch(() => toast('Could not apply that window background'));
     }
     if (!byId('lookPop')) return;
     byId('lookPrimary').value = primary;
@@ -916,7 +918,11 @@ const Look = {
     byId('lookNote').hidden = !!HOST;
     byId('lookMotion').classList.toggle('on', motion);
     byId('lookRail').classList.toggle('on', rail);
-    document.querySelectorAll('#lookMaterial button').forEach((b) => { b.disabled = !on; b.setAttribute('aria-pressed', b.dataset.v === material); });
+    document.querySelectorAll('#lookMaterial button').forEach((b) => {
+      const linuxUnsupported = isLinux && b.dataset.v !== 'clear';
+      b.disabled = !on || linuxUnsupported;
+      b.setAttribute('aria-pressed', b.dataset.v === effectiveMaterial);
+    });
     document.querySelectorAll('#lookAccent button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === accent));
     document.querySelectorAll('#lookGlow button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === glow));
     byId('btnRail')?.setAttribute('aria-expanded', !rail);

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use tauri::ipc::CapabilityBuilder;
 use tauri::webview::{Color, NewWindowResponse};
+#[cfg(not(target_os = "linux"))]
 use tauri::window::{Effect, EffectsBuilder};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -89,6 +90,11 @@ fn spawn_backend() -> Result<(), String> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not start {}: {e}", exe.display()))
@@ -118,22 +124,32 @@ fn start_backend() -> Result<(), String> {
 
 /// Window material behind a see-through dashboard; anything else is plain glass.
 #[tauri::command]
+#[cfg_attr(target_os = "linux", allow(unused_variables))]
 fn set_glass(window: WebviewWindow, material: String) -> Result<(), String> {
-    let effect = match material.as_str() {
-        "mica" => Some(Effect::MicaDark),
-        "acrylic" => Some(Effect::Acrylic),
-        _ => None,
-    };
-    // Applying one material does not remove the last one, so clear first.
-    window.set_effects(None).map_err(|e| e.to_string())?;
-    if let Some(e) = effect {
-        let config = EffectsBuilder::new()
-            .effect(e)
-            .color(Color(10, 10, 10, 60))
-            .build();
-        window.set_effects(config).map_err(|e| e.to_string())?;
+    // Composited Linux desktops already support plain alpha transparency via
+    // `.transparent(true)`; Tauri's `set_effects` (Mica/Acrylic) is unsupported on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let effect = match material.as_str() {
+            "mica" => Some(Effect::MicaDark),
+            "acrylic" => Some(Effect::Acrylic),
+            _ => None,
+        };
+        // Applying one material does not remove the last one, so clear first.
+        window.set_effects(None).map_err(|e| e.to_string())?;
+        if let Some(e) = effect {
+            let config = EffectsBuilder::new()
+                .effect(e)
+                .color(Color(10, 10, 10, 60))
+                .build();
+            window.set_effects(config).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 /// Lets the dashboard, and only that address, use the window buttons.
@@ -322,15 +338,20 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
 
 /// Lower right corner of the main screen, clear of the taskbar.
 fn overlay_position(app: &AppHandle) -> (f64, f64) {
-    let Ok(Some(screen)) = app.primary_monitor() else {
+    let monitor = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()));
+    let Some(screen) = monitor else {
         return (0.0, 0.0);
     };
     let (scale, area) = (screen.scale_factor(), screen.work_area());
     let right = f64::from(area.position.x) + f64::from(area.size.width);
     let bottom = f64::from(area.position.y) + f64::from(area.size.height);
     (
-        right / scale - OVERLAY_SIZE.0,
-        bottom / scale - OVERLAY_SIZE.1,
+        (right / scale - OVERLAY_SIZE.0).max(0.0),
+        (bottom / scale - OVERLAY_SIZE.1).max(0.0),
     )
 }
 

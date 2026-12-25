@@ -1557,7 +1557,7 @@
           <div class="wire-card card">
             <div>
               <div class="wire-head"><h4>CLI Environment</h4><span class="wire-state">Not wired</span></div>
-              <p>Writes <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code>, and <code>EXO_PROXY_KEY</code> to Windows User Environment Variables.</p>
+              <p>Writes <code>OPENAI_BASE_URL</code>, <code>OPENAI_API_KEY</code>, and <code>EXO_PROXY_KEY</code> to User Environment Variables.</p>
             </div>
             <div class="ctx" data-ctx="cli"><div class="cm-none">Reading session logs</div></div>
             <div><button class="btn btn-sm" onclick="wireClient('cli')">Wire CLI Env</button></div>
@@ -1748,7 +1748,7 @@
           <div class="panel-head">
             <div class="panel-head-left">
               <h3>Privacy, System & Backup</h3>
-              <span class="panel-sub">Security guardrails, Windows startup, env diagnostics & shareable config</span>
+              <span class="panel-sub">Security guardrails, login startup, env diagnostics & shareable config</span>
             </div>
           </div>
           <div class="sys-row">
@@ -1792,8 +1792,8 @@
           </div>
           <div class="sys-row">
             <div class="sys-info">
-              <div class="sys-title">Start with Windows (Minimized to System Tray)</div>
-              <div class="sys-desc">Automatically launches Exo Switch silently in the background when you sign in to Windows.</div>
+              <div class="sys-title">Start on Login (Minimized to System Tray)</div>
+              <div class="sys-desc">Automatically launches Exo Switch silently in the background when you sign in.</div>
             </div>
             <div class="toggle-pill" onclick="toggleAutoStart()">
               <div class="switch" id="swAutoStart"></div>
@@ -1814,7 +1814,7 @@
           <div class="sys-row">
             <div class="sys-info">
               <div class="sys-title">Environment Conflict Scanner</div>
-              <div class="sys-desc" id="envConflictSummary">Checks Windows User env vars for stale <code>OPENAI_BASE_URL</code> or <code>ANTHROPIC_BASE_URL</code> overrides hijacking your tools.</div>
+              <div class="sys-desc" id="envConflictSummary">Checks User env vars for stale <code>OPENAI_BASE_URL</code> or <code>ANTHROPIC_BASE_URL</code> overrides hijacking your tools.</div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn btn-sm" onclick="scanEnvConflicts()">Scan Conflicts</button>
@@ -4066,7 +4066,7 @@ async function toggleAutoStart() {
   if (!d.ok) { toast(d.message || 'Auto-start update failed'); return; }
   S.auto_start = !!d.enabled;
   renderSettings();
-  toast(S.auto_start ? 'Exo Switch will start silently in system tray with Windows' : 'Windows auto-start disabled');
+  toast(S.auto_start ? 'Exo Switch will start silently in the system tray on login' : 'Login auto-start disabled');
 }
 async function scanEnvConflicts() {
   const r = await fetch('/_api/env-conflicts');

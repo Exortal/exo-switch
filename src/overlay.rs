@@ -20,8 +20,12 @@ pub fn window_exe() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name(name)).filter(|p| p.exists())
 }
 
-/// Not over a full-screen game, video or presentation.
+/// Not over a full-screen game, video or presentation (and requires a display on Linux).
 pub fn can_show() -> bool {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
     window_exe().is_some() && !full_screen_app()
 }
 
@@ -61,9 +65,17 @@ fn start(id: i64) -> bool {
     let Some(exe) = window_exe() else {
         return false;
     };
-    let child = std::process::Command::new(exe)
-        .arg(format!("--overlay={id}"))
-        .spawn();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(format!("--overlay={id}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0);
+    }
+    let child = cmd.spawn();
     match (child, CHILD.lock()) {
         (Ok(c), Ok(mut slot)) => {
             *slot = Some(c);

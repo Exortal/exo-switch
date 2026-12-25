@@ -89,10 +89,21 @@ pub fn codex_backup_path() -> PathBuf {
 }
 
 pub fn opencode_config_path() -> PathBuf {
-    home_dir()
-        .join(".config")
-        .join("opencode")
-        .join("opencode.json")
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home_dir().join(".config"));
+        return cfg_dir.join("opencode").join("opencode.json");
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        home_dir()
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json")
+    }
 }
 
 pub const EXO_CLAUDE_DESKTOP_PROFILE_ID: &str = "00000000-0000-4000-8000-000000e80501";
@@ -589,11 +600,183 @@ pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
     atomic_write_file(&path, format!("{}\n", body).as_bytes())
 }
 
+fn is_valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && !bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn posix_shell_quote(val: &str) -> String {
+    format!("'{}'", val.replace('\'', "'\\''"))
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn posix_shell_unquote(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        t[1..t.len() - 1].replace("'\\''", "'")
+    } else if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        t.to_string()
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_env_sh(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        if let Some((k, v)) = body.split_once('=') {
+            let key = k.trim();
+            if is_valid_env_name(key) {
+                map.insert(key.to_string(), posix_shell_unquote(v));
+            }
+        }
+    }
+    map
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn render_env_sh(map: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("# Managed by Exo Switch — sourced by shell profiles\n");
+    for (k, v) in map {
+        if is_valid_env_name(k) {
+            out.push_str(&format!("export {}={}\n", k, posix_shell_quote(v)));
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn render_systemd_env_conf(map: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("# Managed by Exo Switch\n");
+    for (k, v) in map {
+        if is_valid_env_name(k) {
+            let escaped = v
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            out.push_str(&format!("{}=\"{}\"\n", k, escaped));
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn format_xdg_desktop_entry(exe: &std::path::Path) -> String {
+    let raw = exe.to_string_lossy();
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+        .replace('%', "%%");
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=Exo Switch\n\
+         Comment=Local AI proxy and provider switcher\n\
+         Exec=\"{escaped}\" --background\n\
+         Icon=exo-switch\n\
+         Terminal=false\n\
+         Categories=Development;Utility;\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(unix)]
+fn unix_xdg_config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".config"))
+}
+
+#[cfg(unix)]
+fn unix_env_sh_path() -> PathBuf {
+    data_dir().join("env.sh")
+}
+
+#[cfg(unix)]
+fn unix_read_env_map() -> BTreeMap<String, String> {
+    fs::read_to_string(unix_env_sh_path())
+        .map(|s| parse_env_sh(&s))
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn unix_ensure_shell_source_hook() {
+    const START: &str = "# >>> exo-switch env >>>";
+    const BLOCK: &str = "\n# >>> exo-switch env >>>\n[ -f \"$HOME/ExoProxy/env.sh\" ] && . \"$HOME/ExoProxy/env.sh\"\n# <<< exo-switch env <<<\n";
+    let home = home_dir();
+    let profile = home.join(".profile");
+    let mut targets = vec![profile];
+    for rc in [".bashrc", ".zshrc"] {
+        let p = home.join(rc);
+        if p.exists() {
+            targets.push(p);
+        }
+    }
+    for path in targets {
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        if existing.contains(START) {
+            continue;
+        }
+        let mut next = existing;
+        if !next.is_empty() && !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(BLOCK);
+        let _ = atomic_write_file(&path, next.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+fn unix_write_env_map(map: &BTreeMap<String, String>, touch_profiles: bool) {
+    let sh_body = render_env_sh(map);
+    let _ = atomic_write_file(&unix_env_sh_path(), sh_body.as_bytes());
+    #[cfg(target_os = "linux")]
+    {
+        let env_d = unix_xdg_config_home()
+            .join("environment.d")
+            .join("90-exo-switch.conf");
+        if map.is_empty() {
+            let _ = fs::remove_file(&env_d);
+        } else {
+            let conf = render_systemd_env_conf(map);
+            let _ = atomic_write_file(&env_d, conf.as_bytes());
+        }
+    }
+    if touch_profiles && !map.is_empty() {
+        unix_ensure_shell_source_hook();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_path() -> PathBuf {
+    unix_xdg_config_home()
+        .join("autostart")
+        .join("exo-switch.desktop")
+}
+
 pub fn get_user_env_var(name: &str) -> String {
-    if name.trim().is_empty() {
+    let key = name.trim();
+    if key.is_empty() {
         return String::new();
     }
-    if let Ok(v) = std::env::var(name) {
+    if let Ok(v) = std::env::var(key) {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -604,7 +787,7 @@ pub fn get_user_env_var(name: &str) -> String {
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
         if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
-            if let Ok(val) = hkcu.get_value::<String, _>(name) {
+            if let Ok(val) = hkcu.get_value::<String, _>(key) {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     return trimmed.to_string();
@@ -612,15 +795,25 @@ pub fn get_user_env_var(name: &str) -> String {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        if let Some(val) = unix_read_env_map().get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
     String::new()
 }
 
 pub fn set_user_env_var(name: &str, value: &str) {
-    if name.trim().is_empty() {
+    let key = name.trim();
+    if !is_valid_env_name(key) {
         return;
     }
     let clean = value.trim();
-    std::env::set_var(name, clean);
+    std::env::set_var(key, clean);
     #[cfg(windows)]
     {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
@@ -628,16 +821,32 @@ pub fn set_user_env_var(name: &str, value: &str) {
         if let Ok(hkcu) =
             RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_SET_VALUE)
         {
-            let _ = hkcu.set_value(name, &clean);
+            let _ = hkcu.set_value(key, &clean);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut map = unix_read_env_map();
+        map.insert(key.to_string(), clean.to_string());
+        unix_write_env_map(&map, true);
+        #[cfg(target_os = "linux")]
+        if !cfg!(test) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "set-environment", &format!("{key}={clean}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
         }
     }
 }
 
 pub fn delete_user_env_var(name: &str) {
-    if name.trim().is_empty() {
+    let key = name.trim();
+    if !is_valid_env_name(key) {
         return;
     }
-    std::env::remove_var(name);
+    std::env::remove_var(key);
     #[cfg(windows)]
     {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
@@ -645,7 +854,23 @@ pub fn delete_user_env_var(name: &str) {
         if let Ok(hkcu) =
             RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Environment", KEY_SET_VALUE)
         {
-            let _ = hkcu.delete_value(name);
+            let _ = hkcu.delete_value(key);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut map = unix_read_env_map();
+        if map.remove(key).is_some() {
+            unix_write_env_map(&map, false);
+        }
+        #[cfg(target_os = "linux")]
+        if !cfg!(test) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "unset-environment", key])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
         }
     }
 }
@@ -659,6 +884,18 @@ pub fn is_auto_start_enabled() -> bool {
             .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
         {
             return key.get_value::<String, _>("ExoSwitch").is_ok();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_autostart_path();
+        if let Ok(text) = fs::read_to_string(&path) {
+            let disabled = text.lines().any(|line| {
+                let l = line.trim();
+                l.eq_ignore_ascii_case("Hidden=true")
+                    || l.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
+            });
+            return !disabled;
         }
     }
     false
@@ -683,7 +920,21 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_autostart_path();
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("resolve current exe failed: {}", e))?;
+            let body = format_xdg_desktop_entry(&exe);
+            atomic_write_file(&path, body.as_bytes())?;
+        } else if path.exists() {
+            fs::remove_file(&path)
+                .map_err(|e| format!("remove autostart entry failed: {}", e))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = enabled;
         Ok(())
@@ -776,5 +1027,27 @@ mod first_launch_tests {
         cfg.hide_mascot = true;
         let after: ProxyConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
         assert!(after.mascot_hidden());
+    }
+
+    #[test]
+    fn linux_env_and_autostart_formatting_round_trips_safely() {
+        assert!(is_valid_env_name("OPENAI_BASE_URL"));
+        assert!(!is_valid_env_name("1BAD"));
+        assert!(!is_valid_env_name("BAD;rm"));
+
+        let mut map = BTreeMap::new();
+        map.insert("OPENAI_BASE_URL".to_string(), "http://127.0.0.1:8791/v1".to_string());
+        map.insert("CUSTOM_NOTE".to_string(), "user's $HOME \"test\"".to_string());
+        let sh = render_env_sh(&map);
+        let parsed = parse_env_sh(&sh);
+        assert_eq!(parsed, map);
+
+        let conf = render_systemd_env_conf(&map);
+        assert!(conf.contains("OPENAI_BASE_URL=\"http://127.0.0.1:8791/v1\"\n"));
+        assert!(conf.contains("CUSTOM_NOTE=\"user's $HOME \\\"test\\\"\"\n"));
+
+        let desktop = format_xdg_desktop_entry(std::path::Path::new("/home/a $b/exo-switch"));
+        assert!(desktop.contains("Exec=\"/home/a \\$b/exo-switch\" --background\n"));
+        assert!(desktop.contains("X-GNOME-Autostart-enabled=true\n"));
     }
 }

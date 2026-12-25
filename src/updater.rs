@@ -1,10 +1,12 @@
-//! Safe GitHub Releases auto-updater for Exo Switch.
+//! Safe GitHub Releases auto-updater for Exo Switch (Windows & Linux).
 //! - Checks GitHub Releases API with graceful offline & rate-limit fallbacks
 //! - Restricts downloads strictly to GitHub release asset hosts
-//! - Verifies PE magic bytes and SHA-256 against `SHA256SUMS.txt` (pure Rust, zero extra crates);
-//!   a download that cannot be verified is never installed
-//! - Runs the release's installer silently, which replaces the proxy and the window together.
-//!   A release without an installer still replaces `exo-switch.exe` on its own.
+//! - Verifies executable/archive magic bytes and SHA-256 against `SHA256SUMS.txt`
+//!   (pure Rust, zero extra crates); a download that cannot be verified is never installed
+//! - On Windows: runs the release's installer silently (replaces proxy + window together)
+//!   or swaps `exo-switch.exe` in place.
+//! - On Linux: extracts the `.tar.gz` bundle (replaces `exo-switch` + `exo-switch-ui`
+//!   together) or swaps the standalone ELF binary in place and restarts cleanly.
 
 use crate::config::trace_line;
 use serde::{Deserialize, Serialize};
@@ -121,20 +123,68 @@ fn base_result(repo: &str, state: &str, message: String, ok: bool) -> UpdateChec
     }
 }
 
-/// `ExoSwitch-Setup-v1.4.0.exe`: replaces the proxy and the window together.
+/// `ExoSwitch-Setup-v1.4.0.exe`: replaces the proxy and the window together on Windows.
 fn is_installer(name: &str) -> bool {
     let low = name.to_lowercase();
     low.starts_with("exoswitch-setup") && low.ends_with(".exe")
 }
 
-/// Which release file to update from; 0 is not usable. Other .exe files are
-/// ignored on purpose: whatever is chosen here gets run.
-fn asset_rank(name: &str) -> u8 {
-    match name {
-        n if is_installer(n) => 2,
-        "exo-switch.exe" | "exoproxy.exe" => 1,
+/// `exo-switch-v2.0.2-linux-x64.tar.gz`: replaces `exo-switch` and `exo-switch-ui` together on Linux.
+fn is_linux_bundle(name: &str, arch: &str) -> bool {
+    let low = name.to_lowercase();
+    if !(low.starts_with("exo-switch") && low.contains("linux") && low.ends_with(".tar.gz")) {
+        return false;
+    }
+    match arch {
+        "x86_64" => low.contains("x64") || low.contains("x86_64") || low.contains("amd64"),
+        "aarch64" => low.contains("arm64") || low.contains("aarch64"),
+        _ => false,
+    }
+}
+
+fn is_linux_standalone(name: &str, arch: &str) -> bool {
+    let low = name.to_lowercase();
+    if low.ends_with(".exe") || low.ends_with(".zip") || low.ends_with(".tar.gz") || low.ends_with(".txt") || low.ends_with(".sha256") || low.contains("-ui") {
+        return false;
+    }
+    if low == "exo-switch" {
+        return true;
+    }
+    if !low.starts_with("exo-switch-linux-") {
+        return false;
+    }
+    match arch {
+        "x86_64" => low.ends_with("x64") || low.ends_with("x86_64") || low.ends_with("amd64"),
+        "aarch64" => low.ends_with("arm64") || low.ends_with("aarch64"),
+        _ => false,
+    }
+}
+
+/// Platform-aware asset ranking; 0 is not usable.
+fn asset_rank_for(name: &str, os: &str, arch: &str) -> u8 {
+    let low = name.to_lowercase();
+    match os {
+        "windows" => match low.as_str() {
+            n if is_installer(n) => 2,
+            "exo-switch.exe" | "exoproxy.exe" => 1,
+            _ => 0,
+        },
+        "linux" => {
+            if is_linux_bundle(&low, arch) {
+                2
+            } else if is_linux_standalone(&low, arch) {
+                1
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
+}
+
+/// Which release file to update from on the current OS/arch; 0 is not usable.
+fn asset_rank(name: &str) -> u8 {
+    asset_rank_for(name, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> UpdateCheckResult {
@@ -355,8 +405,19 @@ pub async fn download_and_stage_update(
     if bytes.len() < 64 * 1024 {
         return Err("Downloaded file is unexpectedly small; aborting update.".to_string());
     }
-    if req.asset_name.to_lowercase().ends_with(".exe") && !bytes.starts_with(b"MZ") {
+    let low_asset = req.asset_name.to_lowercase();
+    if low_asset.ends_with(".exe") && !bytes.starts_with(b"MZ") {
         return Err("Downloaded file is not a valid Windows executable (missing PE header).".to_string());
+    }
+    if low_asset.ends_with(".tar.gz") && !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Err("Downloaded file is not a valid gzip tarball archive.".to_string());
+    }
+    if !low_asset.ends_with(".exe")
+        && !low_asset.ends_with(".tar.gz")
+        && !low_asset.ends_with(".zip")
+        && !bytes.starts_with(b"\x7fELF")
+    {
+        return Err("Downloaded file is not a valid Linux ELF executable.".to_string());
     }
 
     let actual_sha = sha256_hex(&bytes);
@@ -389,10 +450,15 @@ pub async fn download_and_stage_update(
     // The open window watches for this file and shows "updating" while it exists.
     let marker = PathBuf::from(format!("{}.new", target_exe.display()));
     let installer = is_installer(&req.asset_name);
+    let linux_bundle = low_asset.ends_with(".tar.gz");
     let staged_path = if installer {
         fs::write(&marker, b"")
             .map_err(|e| format!("Failed to write to the install folder: {}", e))?;
         std::env::temp_dir().join(format!("ExoSwitch-Setup-{}.exe", std::process::id()))
+    } else if linux_bundle {
+        fs::write(&marker, b"")
+            .map_err(|e| format!("Failed to write to the install folder: {}", e))?;
+        std::env::temp_dir().join(format!("exo-switch-update-{}.tar.gz", std::process::id()))
     } else {
         marker
     };
@@ -400,8 +466,8 @@ pub async fn download_and_stage_update(
         .map_err(|e| format!("Failed to stage update binary to {}: {}", staged_path.display(), e))?;
 
     trace_line(&format!(
-        "UPDATE_STAGED   | ver={} | sha256={} | installer={}",
-        req.latest_version, actual_sha, installer
+        "UPDATE_STAGED   | ver={} | sha256={} | installer={} | bundle={}",
+        req.latest_version, actual_sha, installer, linux_bundle
     ));
 
     #[cfg(windows)]
@@ -422,7 +488,32 @@ pub async fn download_and_stage_update(
         });
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let headless = std::env::args().any(|a| a == "--headless" || a == "--background");
+        run_after_exit_unix(&swap_script_unix(
+            &target_exe,
+            &staged_path,
+            linux_bundle,
+            std::process::id(),
+            headless,
+        ))?;
+        return Ok(ApplyUpdateResult {
+            ok: true,
+            status: "applying".to_string(),
+            message: format!(
+                "Verified update v{} (SHA-256). Restarting Exo Switch...",
+                req.latest_version
+            ),
+            version: req.latest_version.clone(),
+            checksum_verified: true,
+            sha256: actual_sha,
+            staged_path: staged_path.to_string_lossy().to_string(),
+            restarting: true,
+        });
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(ApplyUpdateResult {
             ok: true,
@@ -512,6 +603,84 @@ fn run_after_exit(script: &str) -> Result<(), String> {
     std::process::Command::new("cmd.exe")
         .args(["/C", &path.to_string_lossy()])
         .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to launch updater swap script: {}", e))?;
+    Ok(())
+}
+
+/// POSIX shell swap helper for Linux: waits for the exiting PID, installs the
+/// verified bundle or ELF binary atomically, and relaunches Exo Switch.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn swap_script_unix(
+    target: &Path,
+    staged: &Path,
+    bundle: bool,
+    pid: u32,
+    headless: bool,
+) -> String {
+    let sh_quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let target_q = sh_quote(target);
+    let staged_q = sh_quote(staged);
+    let target_dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let dir_q = sh_quote(target_dir);
+    let marker_path = PathBuf::from(format!("{}.new", target.display()));
+    let marker_q = sh_quote(&marker_path);
+    let launch_flag = if headless { " --headless" } else { "" };
+
+    let install = if bundle {
+        "TMPDIR=$(mktemp -d)\n\
+         if tar -xzf \"$STAGED\" -C \"$TMPDIR\" 2>/dev/null; then\n\
+           NEW_BIN=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch' | head -n 1)\n\
+           NEW_UI=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch-ui' | head -n 1)\n\
+           if [ -n \"$NEW_BIN\" ]; then\n\
+             chmod 0755 \"$NEW_BIN\" && mv -f \"$NEW_BIN\" \"$TARGET\"\n\
+           fi\n\
+           if [ -n \"$NEW_UI\" ]; then\n\
+             chmod 0755 \"$NEW_UI\" && mv -f \"$NEW_UI\" \"$DIR/exo-switch-ui\"\n\
+           fi\n\
+         fi\n\
+         rm -rf \"$TMPDIR\" \"$STAGED\" \"$MARKER\"\n"
+    } else {
+        "chmod 0755 \"$STAGED\" && mv -f \"$STAGED\" \"$TARGET\"\n\
+         rm -f \"$MARKER\"\n"
+    };
+
+    format!(
+        "#!/bin/sh\n\
+         TARGET={target_q}\n\
+         DIR={dir_q}\n\
+         STAGED={staged_q}\n\
+         MARKER={marker_q}\n\
+         i=0\n\
+         while [ \"$i\" -lt 40 ]; do\n\
+           if ! kill -0 {pid} 2>/dev/null; then break; fi\n\
+           sleep 0.25\n\
+           i=$((i + 1))\n\
+         done\n\
+         {install}\
+         if [ -x \"$TARGET\" ]; then\n\
+           nohup \"$TARGET\"{launch_flag} >/dev/null 2>&1 &\n\
+         fi\n\
+         rm -f \"$0\"\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_after_exit_unix(script: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let path = std::env::temp_dir().join(format!("exo-switch-update-{}.sh", std::process::id()));
+    fs::write(&path, script)
+        .map_err(|e| format!("Failed to write updater helper script: {}", e))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("Failed to mark updater helper script executable: {}", e))?;
+    std::process::Command::new("/bin/sh")
+        .arg(&path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("Failed to launch updater swap script: {}", e))?;
     Ok(())
@@ -614,11 +783,61 @@ mod tests {
 
     #[test]
     fn update_prefers_the_installer_and_ignores_other_programs() {
-        let pick = |names: &[&str]| names.iter().copied().filter(|n| asset_rank(n) > 0).max_by_key(|n| asset_rank(n)).map(str::to_string);
-        assert_eq!(pick(&["exo-switch.exe", "exoswitch-setup-v1.5.0.exe", "a.zip"]).as_deref(), Some("exoswitch-setup-v1.5.0.exe"));
-        assert_eq!(pick(&["exo-switch-ui.exe", "exo-switch.exe"]).as_deref(), Some("exo-switch.exe"));
-        assert_eq!(pick(&["other.exe", "exo-switch-ui.exe"]), None);
+        let pick_for = |names: &[&str], os: &str, arch: &str| {
+            names
+                .iter()
+                .copied()
+                .filter(|n| asset_rank_for(n, os, arch) > 0)
+                .max_by_key(|n| asset_rank_for(n, os, arch))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            pick_for(
+                &["exo-switch.exe", "exoswitch-setup-v1.5.0.exe", "a.zip"],
+                "windows",
+                "x86_64"
+            )
+            .as_deref(),
+            Some("exoswitch-setup-v1.5.0.exe")
+        );
+        assert_eq!(
+            pick_for(&["exo-switch-ui.exe", "exo-switch.exe"], "windows", "x86_64").as_deref(),
+            Some("exo-switch.exe")
+        );
+        assert_eq!(
+            pick_for(&["other.exe", "exo-switch-ui.exe"], "windows", "x86_64"),
+            None
+        );
         assert!(is_installer("ExoSwitch-Setup-v1.4.0.exe"));
+
+        // Linux x86_64 prefers the full tar.gz bundle over standalone ELF, and ignores Windows/arm64 assets.
+        assert_eq!(
+            pick_for(
+                &[
+                    "ExoSwitch-Setup-v2.0.3.exe",
+                    "exo-switch-linux-x64",
+                    "exo-switch-v2.0.3-linux-x64.tar.gz",
+                    "exo-switch-v2.0.3-linux-arm64.tar.gz",
+                ],
+                "linux",
+                "x86_64"
+            )
+            .as_deref(),
+            Some("exo-switch-v2.0.3-linux-x64.tar.gz")
+        );
+        assert_eq!(
+            pick_for(
+                &["exo-switch-ui", "exo-switch-linux-x64"],
+                "linux",
+                "x86_64"
+            )
+            .as_deref(),
+            Some("exo-switch-linux-x64")
+        );
+        assert_eq!(
+            pick_for(&["ExoSwitch-Setup-v2.0.3.exe", "exo-switch.exe"], "linux", "x86_64"),
+            None
+        );
     }
 
     #[test]
@@ -628,5 +847,21 @@ mod tests {
         assert!(s.contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR:~0,-1%\"\r\n"));
         assert!(s.contains("if errorlevel 1 start \"\" \"%TARGET%\"\r\n"));
         assert!(!s.contains("move /Y") && s.lines().all(|l| !l.starts_with(' ')));
+    }
+
+    #[test]
+    fn unix_swap_script_quotes_paths_and_replaces_bundle_safely() {
+        let s = swap_script_unix(
+            Path::new("/home/user's dir/.local/lib/exo-switch/exo-switch"),
+            Path::new("/tmp/exo-switch-update-42.tar.gz"),
+            true,
+            42,
+            true,
+        );
+        assert!(s.starts_with("#!/bin/sh\n"));
+        assert!(s.contains("TARGET='/home/user'\\''s dir/.local/lib/exo-switch/exo-switch'\n"));
+        assert!(s.contains("tar -xzf \"$STAGED\""));
+        assert!(s.contains("exo-switch-ui"));
+        assert!(s.contains("nohup \"$TARGET\" --headless"));
     }
 }

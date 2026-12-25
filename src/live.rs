@@ -1082,9 +1082,11 @@ fn has_ext(p: &Path, ext: &str) -> bool {
 }
 
 fn codex_usage() -> Option<Usage> {
-    let files = newest_files(home_dir().join(".codex").join("sessions"), &|p| {
-        has_ext(p, "jsonl")
-    });
+    let codex_dir = codex_config_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".codex"));
+    let files = newest_files(codex_dir.join("sessions"), &|p| has_ext(p, "jsonl"));
     // Helper agents write their own files; the window shown is the main chat's.
     let main: Vec<_> = files
         .into_iter()

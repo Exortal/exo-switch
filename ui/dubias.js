@@ -658,7 +658,7 @@ const Dubias = {
         // The picture is handed over as a promise, so the click still counts.
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': Dubias.picture(r).then((b) => b.blob) })]);
         toast('Picture copied. Paste it anywhere.');
-      } catch { toast('Windows did not allow copying. Use Save picture instead.'); }
+      } catch { toast('Clipboard copy was blocked. Use Save picture instead.'); }
     } else if (a === 'save') {
       const b = await Dubias.picture(r), name = `dubias-${r.model}${r.rival ? '-vs-' + Dubias.who(r.rival) : ''}-${new Date(r.id).toISOString().slice(0, 16)}`;
       try {

@@ -20,9 +20,12 @@ permissions:
   contents: write
 
 jobs:
-  release-windows:
-    name: Build, Package & Publish Release (Windows x64)
+  build-windows:
+    name: Build & Package (Windows x64)
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,7 +61,7 @@ jobs:
         shell: pwsh
         run: |
           $patterns = @('\bsk-proj-[A-Za-z0-9_-]{20,}\b', '\bsk-ant-[A-Za-z0-9_-]{20,}\b', '\bsk-or-v1-[A-Za-z0-9_-]{20,}\b', '\bAIzaSy[A-Za-z0-9_-]{25,}\b', '\bghp_[A-Za-z0-9]{20,}\b', '\bAKIA[0-9A-Z]{16}\b')
-          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1 |
+          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1,*.sh |
             Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
           foreach ($f in $files) {
             $txt = Get-Content -Raw -LiteralPath $f.FullName -ErrorAction SilentlyContinue
@@ -81,7 +84,7 @@ jobs:
             src-tauri
 
       - name: Build LTO-optimized Windows release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Build Tauri window
         run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
@@ -101,7 +104,7 @@ jobs:
           & $iscc /Q "/DAppVersion=${{ steps.meta.outputs.version }}" installer\ExoSwitch.iss
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
 
-      - name: Package release artifacts & SHA256SUMS.txt
+      - name: Package Windows release artifacts
         shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
@@ -112,11 +115,8 @@ jobs:
           $uiSrc = "src-tauri\target\release\exo-switch-ui.exe"
           if (-not (Test-Path $uiSrc)) { throw "Missing $uiSrc" }
 
-          # Versions before 1.4 can only update from this file. Keep it: with the
-          # installer as the only .exe they would replace themselves with it.
           Copy-Item $exeSrc "dist\exo-switch.exe" -Force
 
-          # Portable zip bundle with binary, icon, shortcuts, and config templates
           $stage = "dist\stage\exo-switch-$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
           Copy-Item $exeSrc "$stage\exo-switch.exe" -Force
@@ -132,42 +132,137 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           Remove-Item -Recurse -Force "dist\stage"
 
-          # Generate SHA256SUMS.txt
-          $checksumLines = @()
-          foreach ($art in @("ExoSwitch-Setup-v$ver.exe", "exo-switch.exe", "exo-switch-v$ver-windows-x64.zip")) {
-            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\$art").Hash.ToLower()
-            $checksumLines += "$h  $art"
-          }
-          $checksumLines -join "`n" | Set-Content -Path "dist\SHA256SUMS.txt" -NoNewline -Encoding UTF8
-          Write-Host "=== SHA256SUMS.txt ==="
-          Get-Content "dist\SHA256SUMS.txt"
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: |
+            dist/ExoSwitch-Setup-v${{ steps.meta.outputs.version }}.exe
+            dist/exo-switch.exe
+            dist/exo-switch-v${{ steps.meta.outputs.version }}-windows-x64.zip
 
-      - name: Generate structured release notes
-        shell: pwsh
+  build-linux:
+    name: Build & Package (Linux x64)
+    needs: build-windows
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK3 & WebKitGTK 4.1 dependencies
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = "${{ steps.meta.outputs.version }}"
-          $repo = "${{ github.repository }}"
-          $sums = Get-Content -Raw "dist\SHA256SUMS.txt"
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            xdg-utils
 
-          # Notes come from this version's section in CHANGELOG.md
-          $log = (Get-Content -Raw "CHANGELOG.md") -replace "`r", ""
-          $pattern = "(?ms)^## v" + [regex]::Escape($ver) + " \|[^|\n]*\| ([^\n]*)\n(.*?)(?=^## v|\z)"
-          if ($log -notmatch $pattern) { throw "CHANGELOG.md has no entry for v$ver" }
-          $title = $Matches[1].Trim()
-          $changes = $Matches[2].Trim()
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
 
-          $notes = @"
-          <div align="center">
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
 
-          # Exo Switch ``$tag``
+      - name: Build LTO-optimized Linux release binary
+        run: cargo build --release --locked
 
-          **$title**  
+      - name: Build Tauri window (Linux)
+        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+
+      - name: Package Linux release artifacts
+        env:
+          VER: ${{ needs.build-windows.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp target/release/exo-switch dist/exo-switch-linux-x64
+          chmod 0755 dist/exo-switch-linux-x64
+
+          STAGE="dist/stage/exo-switch-v${VER}-linux-x64"
+          mkdir -p "$STAGE/assets"
+          install -m 0755 target/release/exo-switch "$STAGE/exo-switch"
+          install -m 0755 src-tauri/target/release/exo-switch-ui "$STAGE/exo-switch-ui"
+          install -m 0755 install-linux.sh "$STAGE/install-linux.sh"
+          install -m 0644 assets/icon.png "$STAGE/assets/icon.png"
+          cp .env.example proxy_config.example.json README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md "$STAGE/"
+
+          tar -C dist/stage -czf "dist/exo-switch-v${VER}-linux-x64.tar.gz" "exo-switch-v${VER}-linux-x64"
+          rm -rf dist/stage
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: |
+            dist/exo-switch-linux-x64
+            dist/exo-switch-v${{ needs.build-windows.outputs.version }}-linux-x64.tar.gz
+
+  publish:
+    name: Checksums & Publish GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: dist
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: dist
+
+      - name: Generate unified SHA256SUMS.txt & release notes
+        env:
+          TAG: ${{ needs.build-windows.outputs.tag }}
+          VER: ${{ needs.build-windows.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          (
+            cd dist
+            sha256sum \
+              "ExoSwitch-Setup-v${VER}.exe" \
+              "exo-switch.exe" \
+              "exo-switch-v${VER}-windows-x64.zip" \
+              "exo-switch-v${VER}-linux-x64.tar.gz" \
+              "exo-switch-linux-x64" > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import os, re, pathlib
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          repo = os.environ["REPO"]
+          sums = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          log = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").replace("\r", "")
+          m = re.search(rf"(?ms)^## v{re.escape(ver)} \|[^|\n]*\| ([^\n]*)\n(.*?)(?=^## v|\Z)", log)
+          if not m:
+              raise SystemExit(f"CHANGELOG.md has no entry for v{ver}")
+          title = m.group(1).strip()
+          changes = m.group(2).strip()
+          notes = f"""<div align="center">
+
+          # Exo Switch `{tag}`
+
+          **{title}**  
           *Native Rust Local AI Proxy for Codex Desktop · Claude Code · DeepSeek · OpenCode · Gemini CLI*
 
           <p>
-            <img src="https://img.shields.io/badge/release-$tag-E86A33?style=for-the-badge" alt="Release $tag" />
+            <img src="https://img.shields.io/badge/release-{tag}-E86A33?style=for-the-badge" alt="Release {tag}" />
             <img src="https://img.shields.io/badge/Windows-x64-0EA5E9?style=for-the-badge&logo=windows" alt="Windows x64" />
+            <img src="https://img.shields.io/badge/Linux-x64-F59E0B?style=for-the-badge&logo=linux" alt="Linux x64" />
             <img src="https://img.shields.io/badge/Built_with-Rust-10B981?style=for-the-badge&logo=rust" alt="Rust" />
             <img src="https://img.shields.io/badge/Auto--Updater-SHA--256_Verified-8B5CF6?style=for-the-badge" alt="SHA-256 Verified" />
           </p>
@@ -175,40 +270,44 @@ jobs:
           </div>
 
           <p align="center">
-            <img src="https://raw.githubusercontent.com/$repo/$tag/assets/screenshots/01-providers-health.png" alt="Exo Switch Providers and Health" width="900" />
+            <img src="https://raw.githubusercontent.com/{repo}/{tag}/assets/screenshots/01-providers-health.png" alt="Exo Switch Providers and Health" width="900" />
           </p>
 
-          $changes
+          {changes}
 
           ---
 
-          ## How to Upgrade
+          ## How to Install / Upgrade
 
-          Download **``ExoSwitch-Setup-v$ver.exe``** and run it. It installs over your current version and keeps your keys and providers. From v1.4 on, the in-app updater does this for you.
+          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). From v1.4 on, the in-app updater handles upgrades automatically.
 
-          Coming from v1.3 or older, use the installer: the old in-app updater replaces ``exo-switch.exe`` only and leaves the new window out. Prefer no installer? Use **``exo-switch-v$ver-windows-x64.zip``**.
+          **Linux x64:** Download **`exo-switch-v{ver}-linux-x64.tar.gz`**, extract it, and run `./install-linux.sh` (add `--autostart` for login startup). Requires `webkit2gtk-4.1` and `gtk3` for the desktop window; the `exo-switch` backend also runs headless or in any browser with zero GTK deps.
 
           <details>
-          <summary><strong>SHA-256 Checksums & Windows SmartScreen Verification</strong></summary>
+          <summary><strong>SHA-256 Checksums & Verification</strong></summary>
 
-          ``````text
-          $sums
-          ``````
+          ```text
+          {sums}
+          ```
 
           > [!NOTE]
-          > **Windows SmartScreen:** Because this open-source binary is unsigned, Windows Defender SmartScreen may show a one-time *"Windows protected your PC"* dialog. Click **More info → Run anyway**, or verify the file hash against ``SHA256SUMS.txt`` above.
+          > **Windows SmartScreen:** Because this open-source binary is unsigned, Windows Defender SmartScreen may show a one-time *"Windows protected your PC"* dialog. Click **More info → Run anyway**, or verify the file hash against `SHA256SUMS.txt` above.
 
           </details>
-          "@
-          $notes | Set-Content -Path "dist\RELEASE_NOTES.md" -Encoding UTF8
-      - name: Upload build artifacts (always available for inspection & dry runs)
+          """
+          pathlib.Path("dist/RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Upload combined release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: exo-switch-${{ steps.meta.outputs.tag }}-windows-x64
+          name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
           path: |
-            dist/ExoSwitch-Setup-v${{ steps.meta.outputs.version }}.exe
+            dist/ExoSwitch-Setup-v${{ needs.build-windows.outputs.version }}.exe
             dist/exo-switch.exe
-            dist/exo-switch-v${{ steps.meta.outputs.version }}-windows-x64.zip
+            dist/exo-switch-v${{ needs.build-windows.outputs.version }}-windows-x64.zip
+            dist/exo-switch-v${{ needs.build-windows.outputs.version }}-linux-x64.tar.gz
+            dist/exo-switch-linux-x64
             dist/SHA256SUMS.txt
             dist/RELEASE_NOTES.md
 
@@ -216,13 +315,15 @@ jobs:
         if: ${{ inputs.dry_run != true }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Exo Switch ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.build-windows.outputs.tag }}
+          name: Exo Switch ${{ needs.build-windows.outputs.tag }}
           body_path: dist/RELEASE_NOTES.md
           draft: false
           prerelease: false
           files: |
-            dist/ExoSwitch-Setup-v${{ steps.meta.outputs.version }}.exe
+            dist/ExoSwitch-Setup-v${{ needs.build-windows.outputs.version }}.exe
             dist/exo-switch.exe
-            dist/exo-switch-v${{ steps.meta.outputs.version }}-windows-x64.zip
+            dist/exo-switch-v${{ needs.build-windows.outputs.version }}-windows-x64.zip
+            dist/exo-switch-v${{ needs.build-windows.outputs.version }}-linux-x64.tar.gz
+            dist/exo-switch-linux-x64
             dist/SHA256SUMS.txt

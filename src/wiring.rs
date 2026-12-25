@@ -10,6 +10,8 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -214,6 +216,23 @@ fn load_codex_bundled_template() -> Option<Value> {
             .join("codex.exe");
         if cand.exists() {
             candidates.push(cand.to_string_lossy().to_string());
+        }
+    }
+    #[cfg(unix)]
+    {
+        let home = crate::config::home_dir();
+        for cand in [
+            home.join(".local/bin/codex"),
+            home.join(".npm-global/bin/codex"),
+            home.join(".bun/bin/codex"),
+            PathBuf::from("/usr/local/bin/codex"),
+            PathBuf::from("/usr/bin/codex"),
+            PathBuf::from("/opt/Codex/resources/codex"),
+            PathBuf::from("/opt/codex/codex"),
+        ] {
+            if cand.exists() {
+                candidates.push(cand.to_string_lossy().to_string());
+            }
         }
     }
     if let Some(msix_cli) = find_windows_codex_msix_cli() {
@@ -853,6 +872,10 @@ if (-not $launched) {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = linux_restart_desktop_app("codex");
+    }
 }
 
 /// Safely restarts (or launches) a desktop GUI harness (Claude Desktop, OpenCode Desktop,
@@ -1027,11 +1050,232 @@ if (-not $launched) {{
             .spawn();
         true
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_restart_desktop_app(kind)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = kind;
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_restart_desktop_app(kind: &str) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let kind_low = kind.to_ascii_lowercase();
+    let (comm_patterns, desktop_names, fallback_bins): (&[&str], &[&str], &[&str]) =
+        match kind_low.as_str() {
+            "codex" => (
+                &["codex-desktop", "openai-codex", "codex"],
+                &["codex", "openai-codex", "com.openai.codex"],
+                &["codex-desktop", "openai-codex"],
+            ),
+            "claude" => (
+                &["claude-desktop", "claude"],
+                &["claude-desktop", "claude", "anthropic-claude"],
+                &["claude-desktop"],
+            ),
+            "opencode" => (
+                &["opencode-desktop", "opencode"],
+                &["opencode", "opencode-desktop"],
+                &["opencode-desktop"],
+            ),
+            "deepseek" => (
+                &["deepseek-harness", "deepseek-desktop", "dsh-desktop", "deepseek"],
+                &["deepseek-harness", "deepseek-desktop", "dsh-desktop"],
+                &["deepseek-harness", "dsh-desktop"],
+            ),
+            _ => return false,
+        };
+
+    // Never attempt GUI relaunch in a headless non-graphical session.
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
+
+    let kind_owned = kind_low.clone();
+    let comms: Vec<String> = comm_patterns.iter().map(|s| s.to_string()).collect();
+    let desktops: Vec<String> = desktop_names.iter().map(|s| s.to_string()).collect();
+    let fallbacks: Vec<String> = fallback_bins.iter().map(|s| s.to_string()).collect();
+
+    std::thread::spawn(move || {
+        let self_pid = std::process::id();
+        let mut pids: Vec<u32> = Vec::new();
+        let mut discovered_exe: Option<PathBuf> = None;
+        let mut discovered_appimage: Option<PathBuf> = None;
+
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if pid == self_pid {
+                    continue;
+                }
+                let proc_dir = entry.path();
+                let comm = fs::read_to_string(proc_dir.join("comm"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let exe = fs::read_link(proc_dir.join("exe")).ok();
+                let exe_str = exe
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let cmdline_raw = fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+                let cmdline_lower = String::from_utf8_lossy(&cmdline_raw).to_ascii_lowercase();
+
+                let name_matches = comms
+                    .iter()
+                    .any(|pat| comm == *pat || exe_str.contains(pat.as_str()));
+                if !name_matches {
+                    continue;
+                }
+                // Guard: avoid killing interactive CLI sessions running inside a TTY.
+                let is_gui = exe_str.contains("appimage")
+                    || exe_str.contains("electron")
+                    || exe_str.contains("desktop")
+                    || exe_str.contains("harness")
+                    || exe_str.contains("/opt/")
+                    || exe_str.contains("/app/")
+                    || cmdline_lower.contains("--type=renderer")
+                    || cmdline_lower.contains("--type=gpu-process")
+                    || cmdline_lower.contains("--ozone-platform")
+                    || fs::read_link(proc_dir.join("fd/0"))
+                        .map(|t| !t.to_string_lossy().starts_with("/dev/pts/"))
+                        .unwrap_or(false);
+                if !is_gui {
+                    continue;
+                }
+                pids.push(pid);
+                if discovered_appimage.is_none() {
+                    if let Ok(env_raw) = fs::read(proc_dir.join("environ")) {
+                        for kv in env_raw.split(|b| *b == 0) {
+                            if let Some(val) = kv.strip_prefix(b"APPIMAGE=") {
+                                let p = PathBuf::from(String::from_utf8_lossy(val).into_owned());
+                                if p.exists() {
+                                    discovered_appimage = Some(p);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if discovered_exe.is_none() {
+                    if let Some(ref p) = exe {
+                        if p.exists() && !p.to_string_lossy().contains(" (deleted)") {
+                            discovered_exe = Some(p.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let cache_file = crate::config::data_dir().join(format!("harness_exe_{kind_owned}.txt"));
+        let best_exec = discovered_appimage.or(discovered_exe);
+        if let Some(ref p) = best_exec {
+            let _ = crate::config::atomic_write_file(&cache_file, p.to_string_lossy().as_bytes());
+        }
+
+        if !pids.is_empty() {
+            for &pid in &pids {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(175));
+                if pids
+                    .iter()
+                    .all(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+                {
+                    break;
+                }
+            }
+            for &pid in &pids {
+                if Path::new(&format!("/proc/{pid}")).exists() {
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+
+        let spawn_detached = |program: &Path| -> bool {
+            let mut cmd = Command::new(program);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            if let Some(dir) = program.parent() {
+                if dir.is_dir() {
+                    cmd.current_dir(dir);
+                }
+            }
+            cmd.spawn().is_ok()
+        };
+
+        // 1. Relaunch captured AppImage/binary from running process
+        if let Some(ref p) = best_exec {
+            if p.exists() && spawn_detached(p) {
+                return;
+            }
+        }
+        // 2. Cached path from a previous run
+        if let Ok(saved) = fs::read_to_string(&cache_file) {
+            let p = PathBuf::from(saved.trim());
+            if p.exists() && spawn_detached(&p) {
+                return;
+            }
+        }
+        // 3. Installed desktop entry via gtk-launch
+        let home = crate::config::home_dir();
+        let app_dirs = [
+            home.join(".local/share/applications"),
+            PathBuf::from("/usr/local/share/applications"),
+            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+            home.join(".local/share/flatpak/exports/share/applications"),
+        ];
+        for dir in &app_dirs {
+            let Ok(rd) = fs::read_dir(dir) else { continue };
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                let low = fname.to_ascii_lowercase();
+                if low.ends_with(".desktop") && desktops.iter().any(|d| low.contains(d.as_str())) {
+                    let ok = Command::new("gtk-launch")
+                        .arg(&fname)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .process_group(0)
+                        .spawn()
+                        .is_ok();
+                    if ok {
+                        return;
+                    }
+                }
+            }
+        }
+        // 4. Fallback binary on PATH
+        for bin in fallbacks {
+            if spawn_detached(Path::new(&bin)) {
+                return;
+            }
+        }
+    });
+    true
 }
 
 // ---------------------------------------------------------------------------
