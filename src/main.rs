@@ -21,6 +21,7 @@ mod providers;
 mod proxy;
 #[cfg(test)]
 mod routing_fixture;
+mod session_filter;
 mod threadripper;
 mod tray;
 mod upgrader;
@@ -413,6 +414,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "mirror_urls": entry.mirror_urls,
                 "user_agent": entry.user_agent,
                 "stealth_mode": entry.stealth_mode,
+                "session_filter_mode": entry.session_filter_mode,
                 "is_default": pid == cfg_snap.default_provider,
                 "is_codex_active": pid == codex_pid,
                 "route": format!("/p/{}/v1", pid),
@@ -437,6 +439,9 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "cooldown_seconds": cfg_snap.cooldown_seconds,
             "turn_limit_max": cfg_snap.turn_limit_max,
             "turn_limit_keep_recent": cfg_snap.turn_limit_keep_recent,
+            "session_filter_mode": cfg_snap.session_filter_mode,
+            "session_rotate_after": cfg_snap.session_rotate_after,
+            "session_compact_fallback": cfg_snap.session_compact_fallback,
             "max_retries": cfg_snap.max_retries,
             "auto_failover": cfg_snap.auto_failover,
             "strict_model_failover": cfg_snap.strict_model_failover,
@@ -463,6 +468,10 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
         "total_errors": state.total_errors.load(Ordering::Relaxed),
         "luna_blocks": state.luna_blocks.load(Ordering::Relaxed),
         "model_upgrades": state.model_upgrades.load(Ordering::Relaxed),
+        "turns_folded": state.turns_folded.load(Ordering::Relaxed),
+        "decrypt_repairs": state.decrypt_repairs.load(Ordering::Relaxed),
+        "session_rotations": state.session_rotations.load(Ordering::Relaxed),
+        "auto_compactions": state.auto_compactions.load(Ordering::Relaxed),
         "upgrader_hits": upgrader::hits_snapshot(),
         "secrets_redacted": state.secrets_redacted.load(Ordering::Relaxed),
         "total_input_tokens": state.total_input_tokens.load(Ordering::Relaxed),
@@ -511,6 +520,9 @@ struct SettingsReq {
     cooldown_seconds: Option<u64>,
     turn_limit_max: Option<usize>,
     turn_limit_keep_recent: Option<usize>,
+    session_filter_mode: Option<String>,
+    session_rotate_after: Option<u64>,
+    session_compact_fallback: Option<bool>,
     max_retries: Option<usize>,
     wire_via_proxy: Option<bool>,
     restart_codex_on_switch: Option<bool>,
@@ -559,6 +571,15 @@ async fn api_settings(
         }
         if let Some(v) = req.turn_limit_keep_recent {
             cfg.turn_limit_keep_recent = if v == 0 { 0 } else { v.clamp(4, 200) };
+        }
+        if let Some(m) = req.session_filter_mode {
+            cfg.session_filter_mode = session_filter::FilterMode::parse(&m).as_str().to_string();
+        }
+        if let Some(v) = req.session_rotate_after {
+            cfg.session_rotate_after = if v == 0 { 0 } else { v.clamp(5, 1000) };
+        }
+        if let Some(v) = req.session_compact_fallback {
+            cfg.session_compact_fallback = v;
         }
         if let Some(v) = req.max_retries {
             cfg.max_retries = v.clamp(1, 50);
@@ -810,6 +831,8 @@ struct SaveProviderReq {
     user_agent: Option<String>,
     #[serde(default)]
     stealth_mode: Option<bool>,
+    #[serde(default)]
+    session_filter_mode: Option<String>,
 }
 
 fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Option<Vec<String>> {
@@ -919,6 +942,18 @@ async fn api_save_provider(
         let stealth_mode = req
             .stealth_mode
             .unwrap_or_else(|| prev.as_ref().map(|p| p.stealth_mode).unwrap_or(true));
+        let session_filter_mode = req
+            .session_filter_mode
+            .map(|m| {
+                let t = m.trim().to_ascii_lowercase();
+                if t.is_empty() || t == "inherit" {
+                    String::new()
+                } else {
+                    session_filter::FilterMode::parse(&t).as_str().to_string()
+                }
+            })
+            .or_else(|| prev.as_ref().map(|p| p.session_filter_mode.clone()))
+            .unwrap_or_default();
 
         let primary_key = keys.first().cloned().unwrap_or_default();
         let env_pair = (env_key.clone(), primary_key, stealth_mode);
@@ -939,6 +974,7 @@ async fn api_save_provider(
                 mirror_urls,
                 user_agent,
                 stealth_mode,
+                session_filter_mode,
             },
         );
         if cfg.default_provider.is_empty() {

@@ -274,6 +274,7 @@ pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
                     mirror_urls: Vec::new(),
                     user_agent: String::new(),
                     stealth_mode: true,
+                    session_filter_mode: String::new(),
                 },
             );
         }

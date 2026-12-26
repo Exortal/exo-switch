@@ -424,9 +424,20 @@ pub async fn serve(
     subpath: String,
     method: Method,
     uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    mut headers: HeaderMap,
+    mut body: Bytes,
 ) -> Response {
+    // Codex CLI/Desktop sends `Content-Encoding: zstd` (and other SDKs send gzip/deflate/br).
+    // Decode inbound compressed JSON once at the entry boundary so Privacy Guard, live metering,
+    // streaming detection, Anti-Luna, Model Upgrader, Silent Compaction, and bridges all inspect
+    // real JSON rather than failing silently on raw compressed bytes.
+    if method == Method::POST && !body.is_empty() && headers.contains_key(axum::http::header::CONTENT_ENCODING) {
+        if let Some(decoded) = crate::session_filter::decode_inbound_body(&headers, &body) {
+            body = decoded;
+            headers.remove(axum::http::header::CONTENT_ENCODING);
+            headers.remove(axum::http::header::CONTENT_LENGTH);
+        }
+    }
     let path = subpath.trim_matches('/').to_string();
     let query = uri.query().map(str::to_string).unwrap_or_default();
 

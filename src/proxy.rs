@@ -428,6 +428,10 @@ pub struct AppState {
     pub total_errors: AtomicU64,
     pub luna_blocks: AtomicU64,
     pub model_upgrades: AtomicU64,
+    pub turns_folded: AtomicU64,
+    pub decrypt_repairs: AtomicU64,
+    pub session_rotations: AtomicU64,
+    pub auto_compactions: AtomicU64,
     pub secrets_redacted: AtomicU64,
     pub total_input_tokens: AtomicU64,
     pub total_output_tokens: AtomicU64,
@@ -509,6 +513,10 @@ impl AppState {
             total_errors: AtomicU64::new(0),
             luna_blocks: AtomicU64::new(persisted.luna_blocks),
             model_upgrades: AtomicU64::new(0),
+            turns_folded: AtomicU64::new(0),
+            decrypt_repairs: AtomicU64::new(0),
+            session_rotations: AtomicU64::new(0),
+            auto_compactions: AtomicU64::new(0),
             secrets_redacted: AtomicU64::new(persisted.secrets_redacted),
             total_input_tokens: AtomicU64::new(persisted.total_input_tokens),
             total_output_tokens: AtomicU64::new(persisted.total_output_tokens),
@@ -786,6 +794,10 @@ impl AppState {
         self.failed_requests.store(0, Ordering::Relaxed);
         self.luna_blocks.store(0, Ordering::Relaxed);
         self.model_upgrades.store(0, Ordering::Relaxed);
+        self.turns_folded.store(0, Ordering::Relaxed);
+        self.decrypt_repairs.store(0, Ordering::Relaxed);
+        self.session_rotations.store(0, Ordering::Relaxed);
+        self.auto_compactions.store(0, Ordering::Relaxed);
         self.secrets_redacted.store(0, Ordering::Relaxed);
         self.total_input_tokens.store(0, Ordering::Relaxed);
         self.total_output_tokens.store(0, Ordering::Relaxed);
@@ -812,6 +824,10 @@ impl AppState {
                 "failed_requests": 0,
                 "luna_blocks": 0,
                 "model_upgrades": 0,
+                "turns_folded": 0,
+                "decrypt_repairs": 0,
+                "session_rotations": 0,
+                "auto_compactions": 0,
                 "secrets_redacted": 0,
                 "total_input_tokens": 0,
                 "total_output_tokens": 0,
@@ -832,6 +848,10 @@ impl AppState {
                 "failed_requests": self.failed_requests.load(Ordering::Relaxed),
                 "luna_blocks": self.luna_blocks.load(Ordering::Relaxed),
                 "model_upgrades": self.model_upgrades.load(Ordering::Relaxed),
+                "turns_folded": self.turns_folded.load(Ordering::Relaxed),
+                "decrypt_repairs": self.decrypt_repairs.load(Ordering::Relaxed),
+                "session_rotations": self.session_rotations.load(Ordering::Relaxed),
+                "auto_compactions": self.auto_compactions.load(Ordering::Relaxed),
                 "secrets_redacted": self.secrets_redacted.load(Ordering::Relaxed),
                 "total_input_tokens": self.total_input_tokens.load(Ordering::Relaxed),
                 "total_output_tokens": self.total_output_tokens.load(Ordering::Relaxed),
@@ -1464,80 +1484,272 @@ fn strip_stateless_responses_fields(body: &Bytes, strip_prev_id: bool) -> (Bytes
     (body.clone(), false)
 }
 
-fn is_orphan_tool_output(item: &Value) -> bool {
-    let t = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let r = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    if matches!(t, "function_call_output" | "custom_tool_call_output") || r == "tool" {
-        return true;
+#[derive(Default)]
+struct RescueGuards {
+    decrypt: bool,
+    folded: bool,
+    compact: bool,
+    rotated: bool,
+    preflight_folded: bool,
+}
+
+fn rebridge_body(bridge_mode: BridgeMode, base_body: &Bytes, sent_model: &str) -> Bytes {
+    match bridge_mode {
+        BridgeMode::Chat => {
+            responses_to_chat_completions(base_body).unwrap_or_else(|| base_body.clone())
+        }
+        BridgeMode::Anthropic => {
+            responses_to_anthropic_messages(base_body).unwrap_or_else(|| base_body.clone())
+        }
+        BridgeMode::Gemini => {
+            gemini::from_responses(base_body, sent_model).unwrap_or_else(|| base_body.clone())
+        }
+        BridgeMode::None => base_body.clone(),
     }
-    // Anthropic Messages API sends tool results as user messages containing tool_result content blocks.
-    if r == "user" {
-        if let Some(arr) = item.get("content").and_then(|v| v.as_array()) {
-            if arr
-                .iter()
-                .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+}
+
+#[derive(Default)]
+struct SsePeekInspect {
+    has_err: bool,
+    has_err_payload: bool,
+    has_real_output: bool,
+    has_done: bool,
+}
+
+fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
+    let mut out = SsePeekInspect::default();
+    let mut current_event = String::new();
+    let mut err_data_seen = false;
+    for raw_line in peek_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if err_data_seen {
+                out.has_err_payload = true;
+            }
+            current_event.clear();
+            continue;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            let ev_t = ev.trim();
+            current_event = ev_t.to_string();
+            if ev_t == "error" || ev_t == "response.failed" {
+                out.has_err = true;
+            }
+            continue;
+        }
+        if let Some(d) = line.strip_prefix("data:") {
+            let payload = d.trim();
+            if payload == "[DONE]" {
+                out.has_done = true;
+                out.has_real_output = true;
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
+                if typ == "error"
+                    || typ == "response.failed"
+                    || current_event == "error"
+                    || current_event == "response.failed"
+                {
+                    out.has_err = true;
+                    out.has_err_payload = true;
+                    err_data_seen = true;
+                } else if typ == "response.completed" || typ == "response.done" {
+                    out.has_done = true;
+                    out.has_real_output = true;
+                } else if typ == "response.output_text.delta"
+                    || typ == "response.function_call_arguments.delta"
+                    || typ == "response.custom_tool_call_input.delta"
+                    || typ == "response.refusal.delta"
+                    || typ == "response.audio.delta"
+                    || typ == "response.audio_transcript.delta"
+                {
+                    out.has_real_output = true;
+                } else if typ == "response.output_item.added" || typ == "response.output_item.done"
+                {
+                    let item_type = v
+                        .pointer("/item/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !item_type.is_empty() && item_type != "reasoning" {
+                        out.has_real_output = true;
+                    }
+                }
+            } else if current_event == "error" || current_event == "response.failed" {
+                err_data_seen = true;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_reactive_session_rescue(
+    state: &Arc<AppState>,
+    http_client: &reqwest::Client,
+    cfg_snap: &ProxyConfig,
+    sf_mode: crate::session_filter::FilterMode,
+    sf_session_key: Option<&str>,
+    cand_pid: &str,
+    base_url: &str,
+    clean_sub: &str,
+    bridge_mode: BridgeMode,
+    sent_model: &str,
+    up_headers: &reqwest::header::HeaderMap,
+    status_u16: u16,
+    err_lower: &str,
+    guards: &mut RescueGuards,
+    raw_unfolded_body: &mut Bytes,
+    base_body: &mut Bytes,
+    req_body: &mut Bytes,
+    active_session_alias: &mut Option<String>,
+) -> bool {
+    use crate::session_filter::{
+        apply_alias_to_body_if_present, fold_body_reactive, is_decrypt_error,
+        is_session_request_limit_error, is_turn_or_history_limit_error, mark_decrypt_sticky,
+        mark_fold_sticky, measure_body_dual, rotate_session_alias, strip_undecryptable_content,
+        try_compact_escalation, FilterMode,
+    };
+
+    if sf_mode == FilterMode::Off {
+        return false;
+    }
+
+    // 1. Mid-thread encrypted content decode failure (e.g. switched provider mid-chat)
+    if !guards.decrypt && is_decrypt_error(status_u16, err_lower) {
+        let (repaired_raw, changed_raw) = strip_undecryptable_content(raw_unfolded_body);
+        if changed_raw {
+            *raw_unfolded_body = repaired_raw;
+        }
+        let (repaired, changed) = strip_undecryptable_content(base_body);
+        if changed || changed_raw {
+            guards.decrypt = true;
+            mark_decrypt_sticky(sf_session_key);
+            if changed {
+                *base_body = repaired;
+            }
+            *req_body = rebridge_body(bridge_mode, base_body, sent_model);
+            state.decrypt_repairs.fetch_add(1, Ordering::Relaxed);
+            state.emit_usage_snapshot();
+            trace_line(&format!(
+                "DECRYPT_REPAIR  | pid={:<11} | stripped undecryptable encrypted_content and retrying",
+                cand_pid
+            ));
+            return true;
+        }
+    }
+
+    // 2. 100-turn limit / too-many-items / context-overflow rescue
+    // Always fold/compact from `raw_unfolded_body` so we NEVER double-fold or nest archives!
+    if is_turn_or_history_limit_error(status_u16, err_lower) {
+        if !guards.folded {
+            let base_keep = if cfg_snap.turn_limit_keep_recent > 0 {
+                cfg_snap.turn_limit_keep_recent
+            } else {
+                20
+            };
+            let target_keep = if guards.preflight_folded {
+                (base_keep / 2).clamp(4, 10)
+            } else {
+                base_keep.min(24)
+            };
+            let fold = fold_body_reactive(raw_unfolded_body, sf_session_key, target_keep);
+            if fold.changed {
+                guards.folded = true;
+                mark_fold_sticky(
+                    sf_session_key,
+                    target_keep,
+                    fold.dual_before,
+                    fold.new_boundary,
+                );
+                *base_body = fold.body;
+                *req_body = rebridge_body(bridge_mode, base_body, sent_model);
+                state.turns_folded.fetch_add(1, Ordering::Relaxed);
+                state.emit_usage_snapshot();
+                trace_line(&format!(
+                    "SILENT_COMPACT  | pid={:<11} | reactive fold {} -> {} items (dual {} -> {}, keep={})",
+                    cand_pid,
+                    fold.orig_items,
+                    fold.new_items,
+                    fold.dual_before,
+                    fold.dual_after,
+                    target_keep
+                ));
+                return true;
+            }
+        }
+        if !guards.compact {
+            guards.compact = true;
+            if cfg_snap.session_compact_fallback
+                && bridge_mode == BridgeMode::None
+                && clean_sub
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case("responses")
             {
+                let dual_before = measure_body_dual(raw_unfolded_body);
+                if let Some(compacted) = try_compact_escalation(
+                    http_client,
+                    base_url,
+                    up_headers,
+                    raw_unfolded_body,
+                    sf_session_key,
+                )
+                .await
+                {
+                    mark_fold_sticky(sf_session_key, 12, dual_before, 0);
+                    *base_body = compacted;
+                    *req_body = base_body.clone();
+                    state.auto_compactions.fetch_add(1, Ordering::Relaxed);
+                    state.emit_usage_snapshot();
+                    trace_line(&format!(
+                        "AUTO_COMPACT    | pid={:<11} | compacted via /responses/compact and retrying",
+                        cand_pid
+                    ));
+                    return true;
+                }
+            }
+            // Fallback when provider lacks /responses/compact or escalation is off: tighter lossless fold (keep=6)
+            let tight = fold_body_reactive(raw_unfolded_body, sf_session_key, 6);
+            if tight.changed {
+                mark_fold_sticky(
+                    sf_session_key,
+                    6,
+                    tight.dual_before,
+                    tight.new_boundary,
+                );
+                *base_body = tight.body;
+                *req_body = rebridge_body(bridge_mode, base_body, sent_model);
+                state.turns_folded.fetch_add(1, Ordering::Relaxed);
+                state.emit_usage_snapshot();
+                trace_line(&format!(
+                    "SILENT_COMPACT  | pid={:<11} | tight fold {} -> {} items (dual {} -> {}, keep=6)",
+                    cand_pid, tight.orig_items, tight.new_items, tight.dual_before, tight.dual_after
+                ));
                 return true;
             }
         }
     }
-    false
-}
 
-fn turbo_shape_body(body: Bytes, turn_limit_max: usize, keep_recent: usize) -> Bytes {
-    // Disabled by default (0): Codex handles native auto-compaction without losing task context or breaking prompt cache.
-    if turn_limit_max == 0 || keep_recent == 0 || body.len() < 64_000 {
-        return body;
-    }
-    let Ok(mut obj) = serde_json::from_slice::<Value>(&body) else {
-        return body;
-    };
-    let Some(map) = obj.as_object_mut() else {
-        return body;
-    };
-    let mut changed = false;
-    for key in ["input", "messages"] {
-        if let Some(arr) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
-            if arr.len() > turn_limit_max {
-                let orig_len = arr.len();
-                // Keep leading system/developer items + first user prompt so the model never forgets the task
-                let mut head_end = 0usize;
-                for (i, item) in arr.iter().enumerate() {
-                    head_end = i + 1;
-                    let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                    if role == "user" {
-                        break;
-                    }
-                    if head_end >= 4 {
-                        break;
-                    }
-                }
-                let mut skip = orig_len.saturating_sub(keep_recent).max(head_end);
-                // Never start the tail on an orphaned tool output (keeps tool_call/output pairs intact)
-                while skip < orig_len && is_orphan_tool_output(&arr[skip]) {
-                    skip += 1;
-                }
-                if skip > head_end && skip < orig_len {
-                    let mut trimmed = Vec::with_capacity(head_end + (orig_len - skip));
-                    trimmed.extend(arr.iter().take(head_end).cloned());
-                    trimmed.extend(arr.iter().skip(skip).cloned());
-                    *arr = trimmed;
-                    changed = true;
-                    trace_line(&format!(
-                        "TURBO_SHAPE     | trimmed {}: {} -> {}",
-                        key,
-                        orig_len,
-                        arr.len()
-                    ));
-                }
-            }
+    // 3. Per-session request-limit rescue (rotate epoch alias cleanly)
+    if !guards.rotated && is_session_request_limit_error(status_u16, err_lower) {
+        if let Some((alias, rotated_body)) = rotate_session_alias(sf_session_key, base_body) {
+            guards.rotated = true;
+            *active_session_alias = Some(alias.clone());
+            *raw_unfolded_body =
+                apply_alias_to_body_if_present(raw_unfolded_body.clone(), &alias, true);
+            *base_body = rotated_body;
+            *req_body = rebridge_body(bridge_mode, base_body, sent_model);
+            state.session_rotations.fetch_add(1, Ordering::Relaxed);
+            state.emit_usage_snapshot();
+            trace_line(&format!(
+                "SESSION_ROTATE  | pid={:<11} | rotated session alias -> {} and retrying",
+                cand_pid, alias
+            ));
+            return true;
         }
     }
-    if changed {
-        serde_json::to_vec(&obj).map(Bytes::from).unwrap_or(body)
-    } else {
-        body
-    }
+
+    false
 }
 
 pub fn apply_provider_headers(
@@ -2437,6 +2649,11 @@ async fn forward(
         }
     }
 
+    let pre_decacher_body = if cfg_snap.decacher_enabled {
+        Some(body_bytes.clone())
+    } else {
+        None
+    };
     if cfg_snap.decacher_enabled
         && track_inference
         && clean_sub
@@ -2477,20 +2694,7 @@ async fn forward(
     } else {
         2
     };
-    let primary_stealth = cfg_snap
-        .providers
-        .get(&primary_pid)
-        .map(|p| p.stealth_mode)
-        .unwrap_or(false);
-    let shaped_raw = if primary_stealth {
-        body_bytes
-    } else {
-        turbo_shape_body(
-            body_bytes,
-            cfg_snap.turn_limit_max,
-            cfg_snap.turn_limit_keep_recent,
-        )
-    };
+    let shaped_raw = body_bytes;
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::POST);
 
@@ -2545,6 +2749,82 @@ async fn forward(
             (selected_model.clone(), shaped_raw.clone())
         };
         let mut base_body = req_body.clone();
+        let mut raw_unfolded_body = base_body.clone();
+        let sf_mode = crate::session_filter::FilterMode::resolve(
+            &cfg_snap.session_filter_mode,
+            &entry.session_filter_mode,
+        );
+        let sf_session_key = if track_inference && sf_mode != crate::session_filter::FilterMode::Off
+        {
+            crate::session_filter::extract_session_key(
+                &headers,
+                pre_decacher_body.as_ref().unwrap_or(&base_body),
+                cand_pid,
+            )
+        } else {
+            None
+        };
+        let mut rescue_guards = RescueGuards::default();
+        let mut active_session_alias: Option<String> = None;
+        if track_inference && sf_mode != crate::session_filter::FilterMode::Off {
+            let pf = crate::session_filter::preflight(
+                base_body,
+                sf_session_key.as_deref(),
+                sf_mode,
+                cfg_snap.turn_limit_max,
+                cfg_snap.turn_limit_keep_recent,
+                cfg_snap.session_rotate_after,
+                cfg_snap.decacher_enabled,
+            );
+            base_body = pf.body;
+            req_body = base_body.clone();
+            active_session_alias = pf.session_alias;
+            if pf.decrypt_repaired {
+                let (rep, ch) = crate::session_filter::strip_undecryptable_content(&raw_unfolded_body);
+                if ch {
+                    raw_unfolded_body = rep;
+                }
+            }
+            if let Some(ref alias) = active_session_alias {
+                raw_unfolded_body = crate::session_filter::apply_alias_to_body_if_present(
+                    raw_unfolded_body,
+                    alias,
+                    !cfg_snap.decacher_enabled,
+                );
+            }
+            if pf.folded {
+                rescue_guards.preflight_folded = true;
+                state.turns_folded.fetch_add(1, Ordering::Relaxed);
+                state.emit_usage_snapshot();
+                trace_line(&format!(
+                    "SILENT_COMPACT  | pid={:<11} | folded {} -> {} items (dual {} -> {}, mode={})",
+                    cand_pid,
+                    pf.folded_from_items,
+                    pf.folded_to_items,
+                    pf.dual_before,
+                    pf.dual_after,
+                    sf_mode.as_str()
+                ));
+            }
+            if pf.decrypt_repaired {
+                rescue_guards.decrypt = true;
+                state.decrypt_repairs.fetch_add(1, Ordering::Relaxed);
+                state.emit_usage_snapshot();
+                trace_line(&format!(
+                    "DECRYPT_REPAIR  | pid={:<11} | sticky pre-flight encrypted_content strip",
+                    cand_pid
+                ));
+            }
+            if pf.rotated_epoch {
+                state.session_rotations.fetch_add(1, Ordering::Relaxed);
+                state.emit_usage_snapshot();
+                trace_line(&format!(
+                    "SESSION_ROTATE  | pid={:<11} | proactive epoch alias -> {}",
+                    cand_pid,
+                    active_session_alias.as_deref().unwrap_or("-")
+                ));
+            }
+        }
 
         let is_gemini_provider = crate::wire::native_path("models", entry);
         let mut bridge_mode = if track_inference
@@ -2740,6 +3020,19 @@ async fn forward(
                 }
                 apply_provider_headers(&mut up_headers, entry, &base_url);
             }
+            if let Some(ref alias) = active_session_alias {
+                crate::session_filter::apply_session_alias_to_headers(&mut up_headers, alias);
+            }
+            if rescue_guards.preflight_folded
+                || rescue_guards.folded
+                || rescue_guards.decrypt
+                || rescue_guards.compact
+                || rescue_guards.rotated
+                || bridge_mode != BridgeMode::None
+            {
+                up_headers.remove(reqwest::header::CONTENT_ENCODING);
+                up_headers.remove(reqwest::header::CONTENT_LENGTH);
+            }
 
             if let Some(id) = rec_id {
                 state.record_attempt(id, &sent_model);
@@ -2756,7 +3049,7 @@ async fn forward(
 
                 let resp_res = client
                     .request(req_method.clone(), &target_url)
-                    .headers(up_headers)
+                    .headers(up_headers.clone())
                     .body(req_body.clone())
                     .send()
                     .await;
@@ -2887,6 +3180,34 @@ async fn forward(
                                     continue;
                                 }
                             }
+                            if try_reactive_session_rescue(
+                                &state,
+                                if session.is_some() {
+                                    &state.session_client
+                                } else {
+                                    &state.client
+                                },
+                                &cfg_snap,
+                                sf_mode,
+                                sf_session_key.as_deref(),
+                                cand_pid,
+                                &base_url,
+                                clean_sub,
+                                bridge_mode,
+                                &sent_model,
+                                &up_headers,
+                                status_u16,
+                                &err_lower,
+                                &mut rescue_guards,
+                                &mut raw_unfolded_body,
+                                &mut base_body,
+                                &mut req_body,
+                                &mut active_session_alias,
+                            )
+                            .await
+                            {
+                                continue;
+                            }
                             if !fallback_model.is_empty()
                                 && !used_fallback
                                 && !(cfg_snap.strict_model_failover
@@ -2906,20 +3227,17 @@ async fn forward(
                                     rewritten,
                                 );
                                 sent_model = mapped_m;
-                                req_body = match bridge_mode {
-                                    BridgeMode::Chat => {
-                                        responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b)
-                                    }
-                                    BridgeMode::Anthropic => {
-                                        responses_to_anthropic_messages(&mapped_b)
-                                            .unwrap_or(mapped_b)
-                                    }
-                                    BridgeMode::Gemini => {
-                                        gemini::from_responses(&mapped_b, &sent_model)
-                                            .unwrap_or(mapped_b)
-                                    }
-                                    BridgeMode::None => mapped_b,
-                                };
+                                base_body = mapped_b.clone();
+                                let raw_rewritten =
+                                    rewrite_request_model(&raw_unfolded_body, &fallback_model);
+                                let (_, raw_mapped) = maybe_append_free_suffix(
+                                    &base_url,
+                                    entry,
+                                    &fallback_model,
+                                    raw_rewritten,
+                                );
+                                raw_unfolded_body = raw_mapped;
+                                req_body = rebridge_body(bridge_mode, &mapped_b, &sent_model);
                                 continue;
                             }
                             if matches!(status_u16, 401 | 403) {
@@ -3392,12 +3710,39 @@ async fn forward(
                         let mut stream_tok = TokenUsage::default();
                         let mut broke_early = false;
                         let mut peek_err = false;
+                        let mut saw_visible_delta = false;
+                        let mut peek_accum = String::new();
+                        let mut peek_runaway: Option<Bytes> = None;
+                        let mut peek_deadline: Option<tokio::time::Instant> = None;
 
-                        while let Some(chunk_res) = stream.next().await {
+                        loop {
+                            let next_chunk = if let Some(dl) = peek_deadline {
+                                match tokio::time::timeout_at(dl, stream.next()).await {
+                                    Ok(item) => item,
+                                    Err(_) => {
+                                        // Upstream is actively thinking (e.g. silent reasoning phase);
+                                        // flush buffered events immediately so TTFT & headers stay live.
+                                        broke_early = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                stream.next().await
+                            };
+                            let Some(chunk_res) = next_chunk else {
+                                break;
+                            };
                             match chunk_res {
                                 Ok(chunk) => {
+                                    // Once chunk 1 arrives, wait at most 2s for fast SSE errors / EOF
+                                    // so long silent reasoning models never stall waiting for output!
+                                    peek_deadline.get_or_insert_with(|| {
+                                        tokio::time::Instant::now()
+                                            + std::time::Duration::from_secs(2)
+                                    });
                                     total_peek += chunk.len();
                                     let txt = String::from_utf8_lossy(&chunk);
+                                    peek_accum.push_str(&txt);
                                     feed_sse_token_buffer(&mut tok_buf, &txt, &mut stream_tok);
                                     let scan = if carry.is_empty() {
                                         scan_sse_lines(&txt, &cfg_snap.blocked_models)
@@ -3421,18 +3766,29 @@ async fn forward(
                                             detected_model = dm;
                                         }
                                     }
+                                    if scan.saw_delta {
+                                        saw_visible_delta = true;
+                                    }
                                     // Check before the short/empty-stream retry decision. A
                                     // whole stuck stream can fit in a single HTTP body chunk.
                                     if let Some(end) = runaway.as_mut().and_then(|g| g.end_event(&chunk)) {
-                                        state.finish_request_usage(rec_id, 502, &detected_model, stream_tok);
-                                        return (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/event-stream"),
-                                            (axum::http::header::CACHE_CONTROL,"no-cache")], end).into_response();
+                                        peek_runaway = Some(end);
+                                        break;
                                     }
                                     buffered.push(chunk);
-                                    if scan.saw_model
+                                    let insp = inspect_sse_peek(&peek_accum);
+                                    if insp.has_err {
+                                        // Only break once the error's JSON `data:` payload has arrived
+                                        // (so split `event: error\n` + `data: {...}` frames are never missed).
+                                        if insp.has_err_payload || total_peek >= 65_536 {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if insp.has_real_output
                                         || scan.saw_delta
-                                        || buffered.len() >= 12
-                                        || total_peek >= 32768
+                                        || buffered.len() >= 20
+                                        || total_peek >= 65_536
                                     {
                                         broke_early = true;
                                         break;
@@ -3445,41 +3801,169 @@ async fn forward(
                             }
                         }
 
-                        let peek_text: String = buffered
-                            .iter()
-                            .map(|b| String::from_utf8_lossy(b))
-                            .collect();
-                        let has_done = peek_text.contains("response.completed")
-                            || peek_text.contains("response.done")
-                            || peek_text.contains("response.failed")
-                            || peek_text.contains("event: error")
-                            || peek_text.contains("data: [DONE]");
+                        if let Some(end) = peek_runaway {
+                            if sf_mode != crate::session_filter::FilterMode::Off
+                                && !rescue_guards.folded
+                            {
+                                let fold = crate::session_filter::fold_body_reactive(
+                                    &raw_unfolded_body,
+                                    sf_session_key.as_deref(),
+                                    12,
+                                );
+                                if fold.changed {
+                                    rescue_guards.folded = true;
+                                    crate::session_filter::mark_fold_sticky(
+                                        sf_session_key.as_deref(),
+                                        12,
+                                        fold.dual_before,
+                                        fold.new_boundary,
+                                    );
+                                    base_body = fold.body;
+                                    req_body = rebridge_body(bridge_mode, &base_body, &sent_model);
+                                    state.turns_folded.fetch_add(1, Ordering::Relaxed);
+                                    state.emit_usage_snapshot();
+                                    trace_line(&format!(
+                                        "SILENT_COMPACT  | pid={:<11} | reasoning-loop rescue {} -> {} items (dual {} -> {})",
+                                        cand_pid,
+                                        fold.orig_items,
+                                        fold.new_items,
+                                        fold.dual_before,
+                                        fold.dual_after
+                                    ));
+                                    drop(seat);
+                                    continue;
+                                }
+                            }
+                            if sf_mode != crate::session_filter::FilterMode::Off {
+                                crate::session_filter::mark_fold_sticky(
+                                    sf_session_key.as_deref(),
+                                    16,
+                                    crate::session_filter::measure_body_dual(&raw_unfolded_body),
+                                    0,
+                                );
+                            }
+                            state.finish_request_usage(rec_id, 502, &detected_model, stream_tok);
+                            return (
+                                StatusCode::OK,
+                                [
+                                    (axum::http::header::CONTENT_TYPE, "text/event-stream"),
+                                    (axum::http::header::CACHE_CONTROL, "no-cache"),
+                                ],
+                                end,
+                            )
+                                .into_response();
+                        }
+
+                        let peek_insp = inspect_sse_peek(&peek_accum);
+                        if peek_insp.has_err && !saw_visible_delta {
+                            let err_lower = peek_accum.to_lowercase();
+                            if try_reactive_session_rescue(
+                                &state,
+                                if session.is_some() {
+                                    &state.session_client
+                                } else {
+                                    &state.client
+                                },
+                                &cfg_snap,
+                                sf_mode,
+                                sf_session_key.as_deref(),
+                                cand_pid,
+                                &base_url,
+                                clean_sub,
+                                bridge_mode,
+                                &sent_model,
+                                &up_headers,
+                                200,
+                                &err_lower,
+                                &mut rescue_guards,
+                                &mut raw_unfolded_body,
+                                &mut base_body,
+                                &mut req_body,
+                                &mut active_session_alias,
+                            )
+                            .await
+                            {
+                                drop(seat);
+                                continue;
+                            }
+                        }
+
                         if clean_sub
                             .trim_end_matches('/')
                             .eq_ignore_ascii_case("responses")
-                            && (peek_err || (!broke_early && !has_done))
-                            && attempt < max_retries
+                            && (peek_err
+                                || (!broke_early && !peek_insp.has_done && !peek_insp.has_err))
                         {
-                            drop(seat);
-                            provider_failed = true;
-                            state.total_errors.fetch_add(1, Ordering::Relaxed);
-                            last_status = StatusCode::BAD_GATEWAY;
-                            last_body = Bytes::from_static(
-                                br#"{"error":{"message":"Upstream closed SSE stream before completion","type":"proxy_error"}}"#,
-                            );
-                            last_ct = "application/json".to_string();
-                            trace_line(&format!(
-                                "EMPTY_SSE_RETRY | pid={:<11} | bytes={} | retrying upstream",
-                                cand_pid, total_peek
-                            ));
-                            tokio::time::sleep(retry_delay(attempt)).await;
-                            attempt += 1;
-                            continue;
+                            if sf_mode != crate::session_filter::FilterMode::Off
+                                && !rescue_guards.folded
+                                && crate::session_filter::measure_body_dual(&raw_unfolded_body)
+                                    >= 35
+                            {
+                                let keep = if cfg_snap.turn_limit_keep_recent > 0 {
+                                    cfg_snap.turn_limit_keep_recent.min(16)
+                                } else {
+                                    16
+                                };
+                                let fold = crate::session_filter::fold_body_reactive(
+                                    &raw_unfolded_body,
+                                    sf_session_key.as_deref(),
+                                    keep,
+                                );
+                                if fold.changed {
+                                    rescue_guards.folded = true;
+                                    crate::session_filter::mark_fold_sticky(
+                                        sf_session_key.as_deref(),
+                                        keep,
+                                        fold.dual_before,
+                                        fold.new_boundary,
+                                    );
+                                    base_body = fold.body;
+                                    req_body = rebridge_body(bridge_mode, &base_body, &sent_model);
+                                    state.turns_folded.fetch_add(1, Ordering::Relaxed);
+                                    state.emit_usage_snapshot();
+                                    trace_line(&format!(
+                                        "SILENT_COMPACT  | pid={:<11} | premature-EOF rescue {} -> {} items (dual {} -> {}, bytes={})",
+                                        cand_pid,
+                                        fold.orig_items,
+                                        fold.new_items,
+                                        fold.dual_before,
+                                        fold.dual_after,
+                                        total_peek
+                                    ));
+                                    drop(seat);
+                                    continue;
+                                }
+                            }
+                            if attempt < max_retries {
+                                drop(seat);
+                                provider_failed = true;
+                                state.total_errors.fetch_add(1, Ordering::Relaxed);
+                                last_status = StatusCode::BAD_GATEWAY;
+                                last_body = Bytes::from_static(
+                                    br#"{"error":{"message":"Upstream closed SSE stream before completion","type":"proxy_error"}}"#,
+                                );
+                                last_ct = "application/json".to_string();
+                                trace_line(&format!(
+                                    "EMPTY_SSE_RETRY | pid={:<11} | bytes={} | retrying upstream",
+                                    cand_pid, total_peek
+                                ));
+                                tokio::time::sleep(retry_delay(attempt)).await;
+                                attempt += 1;
+                                continue;
+                            }
                         }
 
                         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
                         let state_bg = state.clone();
                         let pid_bg = cand_pid.clone();
+                        let sf_key_bg = sf_session_key.clone();
+                        let pre_dual_bg = if sf_mode != crate::session_filter::FilterMode::Off
+                            && sf_key_bg.is_some()
+                        {
+                            crate::session_filter::measure_body_dual(&raw_unfolded_body)
+                        } else {
+                            0
+                        };
 
                         let cfg_snap = cfg_snap.clone();
                         tokio::spawn(async move {
@@ -3513,6 +3997,14 @@ async fn forward(
                                         if let Some(end) =
                                             runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
                                         {
+                                            if sf_mode != crate::session_filter::FilterMode::Off {
+                                                crate::session_filter::mark_fold_sticky(
+                                                    sf_key_bg.as_deref(),
+                                                    16,
+                                                    pre_dual_bg,
+                                                    0,
+                                                );
+                                            }
                                             final_status = 502;
                                             let _ = tx.send(Ok(end)).await;
                                             break;
@@ -3627,7 +4119,7 @@ async fn forward(
                 }
                 client
                     .request(req_method.clone(), &target_url)
-                    .headers(up_headers)
+                    .headers(up_headers.clone())
                     .body(req_body.clone())
                     .send()
                     .await
@@ -3635,7 +4127,7 @@ async fn forward(
                 state
                     .client
                     .request(req_method.clone(), &target_url)
-                    .headers(up_headers)
+                    .headers(up_headers.clone())
                     .body(req_body.clone())
                     .send()
                     .await
@@ -3706,6 +4198,14 @@ async fn forward(
                                 .eq_ignore_ascii_case("responses")
                             && matches!(bridge_mode, BridgeMode::None))
                         .then(ReasoningLoopGuard::default);
+                        let sf_key_bg = sf_session_key.clone();
+                        let pre_dual_bg = if sf_mode != crate::session_filter::FilterMode::Off
+                            && sf_key_bg.is_some()
+                        {
+                            crate::session_filter::measure_body_dual(&raw_unfolded_body)
+                        } else {
+                            0
+                        };
                         let cfg_snap = cfg_snap.clone();
                         tokio::spawn(async move {
                             let mut late_carry = String::new();
@@ -3720,6 +4220,14 @@ async fn forward(
                                         if let Some(end) =
                                             runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
                                         {
+                                            if sf_mode != crate::session_filter::FilterMode::Off {
+                                                crate::session_filter::mark_fold_sticky(
+                                                    sf_key_bg.as_deref(),
+                                                    16,
+                                                    pre_dual_bg,
+                                                    0,
+                                                );
+                                            }
                                             final_status = 502;
                                             let _ = tx.send(Ok(end)).await;
                                             break;
@@ -3990,6 +4498,35 @@ async fn forward(
                         }
                     }
                     if track_inference
+                        && try_reactive_session_rescue(
+                            &state,
+                            if session.is_some() {
+                                &state.session_client
+                            } else {
+                                &state.client
+                            },
+                            &cfg_snap,
+                            sf_mode,
+                            sf_session_key.as_deref(),
+                            cand_pid,
+                            &base_url,
+                            clean_sub,
+                            bridge_mode,
+                            &sent_model,
+                            &up_headers,
+                            status_u16,
+                            &err_lower,
+                            &mut rescue_guards,
+                            &mut raw_unfolded_body,
+                            &mut base_body,
+                            &mut req_body,
+                            &mut active_session_alias,
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+                    if track_inference
                         && !fallback_model.is_empty()
                         && !used_fallback
                         && !(cfg_snap.strict_model_failover && cand_idx + 1 < candidates.len())
@@ -4004,18 +4541,17 @@ async fn forward(
                         let (mapped_m, mapped_b) =
                             maybe_append_free_suffix(&base_url, entry, &fallback_model, rewritten);
                         sent_model = mapped_m;
-                        req_body = match bridge_mode {
-                            BridgeMode::Chat => {
-                                responses_to_chat_completions(&mapped_b).unwrap_or(mapped_b)
-                            }
-                            BridgeMode::Anthropic => {
-                                responses_to_anthropic_messages(&mapped_b).unwrap_or(mapped_b)
-                            }
-                            BridgeMode::Gemini => {
-                                gemini::from_responses(&mapped_b, &sent_model).unwrap_or(mapped_b)
-                            }
-                            BridgeMode::None => mapped_b,
-                        };
+                        base_body = mapped_b.clone();
+                        let raw_rewritten =
+                            rewrite_request_model(&raw_unfolded_body, &fallback_model);
+                        let (_, raw_mapped) = maybe_append_free_suffix(
+                            &base_url,
+                            entry,
+                            &fallback_model,
+                            raw_rewritten,
+                        );
+                        raw_unfolded_body = raw_mapped;
+                        req_body = rebridge_body(bridge_mode, &mapped_b, &sent_model);
                         continue;
                     }
 

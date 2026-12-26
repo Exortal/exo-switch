@@ -472,12 +472,14 @@ dependencies = [
 
 [[package]]
 name = "exo-switch"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "axum",
+ "brotli-decompressor",
  "bytes",
  "chrono",
  "dirs",
+ "flate2",
  "futures-util",
  "ksni",
  "lmfpd",
@@ -485,6 +487,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "ruzstd",
  "serde",
  "serde_json",
  "tokio",

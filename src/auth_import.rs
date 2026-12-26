@@ -182,6 +182,7 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
                     mirror_urls: Vec::new(),
                     user_agent: String::new(),
                     stealth_mode: true,
+                    session_filter_mode: String::new(),
                 });
             if !compatible(pid, entry) {
                 return Err("Session provider conflicts with an existing provider. No credentials were imported.");

@@ -156,6 +156,7 @@ async fn exercise() {
         "no transparent replay of the stopped stream"
     );
     server.abort();
+    check_session_filter_e2e().await;
 }
 
 // Temp profile from round_trip, never the user's CC Switch store.
@@ -199,4 +200,247 @@ fn check_migration() {
     );
     assert_eq!(cfg.providers["one"].keys, ["fixture-only"]);
     assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+async fn check_session_filter_e2e() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+
+    let seen_folded_prefixes = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sse_fail_hits = Arc::new(AtomicUsize::new(0));
+    let eof_hits = Arc::new(AtomicUsize::new(0));
+    let seen_rotated_hdrs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let mock = Router::new().fallback({
+        let seen_folded_prefixes = seen_folded_prefixes.clone();
+        let sse_fail_hits = sse_fail_hits.clone();
+        let eof_hits = eof_hits.clone();
+        let seen_rotated_hdrs = seen_rotated_hdrs.clone();
+        move |OriginalUri(uri): OriginalUri, h: HeaderMap, body: Bytes| {
+            let seen_folded_prefixes = seen_folded_prefixes.clone();
+            let sse_fail_hits = sse_fail_hits.clone();
+            let eof_hits = eof_hits.clone();
+            let seen_rotated_hdrs = seen_rotated_hdrs.clone();
+            async move {
+                if uri.path() != "/v1/responses" {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let key = v
+                    .get("prompt_cache_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+
+                // 1. Pirten cumulative session cap on original key -> must rotate valid UUIDv7 in BOTH body and headers
+                if key == "capped_session_orig" {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error":{"message":"本会话累计调用已达 100 次上限"}})),
+                    )
+                        .into_response();
+                }
+                if let Some(sid) = h.get("x-codex-session-id").and_then(|x| x.to_str().ok()) {
+                    if sid != "capped_session_orig" && key == sid {
+                        seen_rotated_hdrs.lock().unwrap().push(sid.to_string());
+                    }
+                }
+
+                // 2. Reject any undecryptable encrypted_content (including real amsg_* hydration error)
+                let raw_txt = String::from_utf8_lossy(&body);
+                if raw_txt.contains("encrypted_content") {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message":"The encrypted content for item amsg_123 could not be verified. Reason: encrypted content hydration failed"}})),
+                    )
+                        .into_response();
+                }
+
+                // 3. Record any compacted archive prefixes
+                if let Some(arr) = v.get("input").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(txt) = item.pointer("/content/0/text").and_then(Value::as_str) {
+                            if txt.contains("<compacted_conversation_history") {
+                                seen_folded_prefixes.lock().unwrap().push(txt.to_string());
+                            }
+                        }
+                    }
+
+                    // Case B: HTTP 200 SSE response.failed ("当前会话模型已回复 100 轮") after response.created
+                    if key == "sess_sse_200_fail" && arr.len() > 80 {
+                        sse_fail_hits.fetch_add(1, AOrd::Relaxed);
+                        let sse_err = concat!(
+                            "event: response.created\n",
+                            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\"}}\n\n",
+                            "event: response.failed\n",
+                            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"session_turn_limit_exceeded\",\"message\":\"当前会话模型已回复 100 轮，达到上限\"}}}\n\n"
+                        );
+                        return ([(header::CONTENT_TYPE, "text/event-stream")], sse_err).into_response();
+                    }
+
+                    // Case C: Premature SSE EOF after response.created on a 60-step session
+                    if key == "sess_premature_eof" && arr.len() > 80 {
+                        eof_hits.fetch_add(1, AOrd::Relaxed);
+                        let sse_cut = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\",\"model\":\"gpt-6.3-astra\",\"status\":\"in_progress\"}}\n\n";
+                        return ([(header::CONTENT_TYPE, "text/event-stream")], sse_cut).into_response();
+                    }
+
+                    // Case A: Strict 100-turn upstream ceiling (measured via dual turns)
+                    let m = crate::session_filter::count_turn_metrics(arr);
+                    if m.dual > 100 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{"message":"Conversation exceeded the 100 turn limit"}})),
+                        )
+                            .into_response();
+                    }
+                }
+
+                // Succeed with a valid Responses SSE stream or JSON depending on stream flag
+                if v.get("stream").and_then(Value::as_bool) == Some(true) {
+                    let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n";
+                    ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                } else {
+                    Json(json!({"id":"resp_ok","model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}})).into_response()
+                }
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let cfg = serde_json::from_value(json!({
+        "default_provider": "strict100",
+        "session_filter_mode": "auto",
+        "providers": {
+            "strict100": {
+                "name": "Strict100",
+                "base_url": format!("http://{addr}/v1"),
+                "protocol": "responses",
+                "keys": ["fixture-key"],
+                "stealth_mode": true
+            }
+        }
+    }))
+    .unwrap();
+    let state = AppState::new(cfg);
+
+    let send_raw = |headers: HeaderMap, body: Bytes| {
+        wire::serve(
+            state.clone(),
+            Some("strict100".into()),
+            "responses".into(),
+            Method::POST,
+            "/p/strict100/v1/responses".parse().unwrap(),
+            headers,
+            body,
+        )
+    };
+    let send = |body: Value| send_raw(HeaderMap::new(), Bytes::from(body.to_string()));
+
+    let make_autonomous_codex = |key: &str, steps: usize| {
+        let mut input = vec![
+            json!({"role":"developer","content":"Be concise"}),
+            json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":"Build the racing game"},
+                {"type":"input_image","image_url":"data:image/png;base64,BBBB"}
+            ]}),
+        ];
+        for i in 0..steps {
+            if i % 15 == 0 {
+                input.push(json!({"role":"developer","content":"<current_time_reminder>now</current_time_reminder>"}));
+            }
+            input.push(json!({"type":"custom_tool_call","call_id":format!("c{i}"),"name":"apply_patch","input":"*** Begin Patch"}));
+            input.push(json!({"type":"custom_tool_call_output","call_id":format!("c{i}"),"output":"patched ok"}));
+        }
+        json!({"model":"gpt-6.3-astra","stream":true,"prompt_cache_key":key,"input":input})
+    };
+
+    // Case A: Gzip-compressed 120-step autonomous Codex request (single user prompt + 120 custom_tool_calls!)
+    // Must decompress at wire::serve, proactively compact below 100 turns, and return HTTP 200!
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(make_autonomous_codex("sess_120_gz", 120).to_string().as_bytes())
+        .unwrap();
+    let gz_body = Bytes::from(enc.finish().unwrap());
+    let mut gz_hdrs = HeaderMap::new();
+    gz_hdrs.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    let res1 = send_raw(gz_hdrs, gz_body).await;
+    assert_eq!(res1.status(), StatusCode::OK, "gzip 120-step Codex session must silently compact to HTTP 200");
+    let body1 = to_bytes(res1.into_body(), 1 << 18).await.unwrap();
+    assert!(String::from_utf8_lossy(&body1).contains("response.completed"));
+    assert!(state.turns_folded.load(Ordering::Relaxed) >= 1);
+
+    // Step 121 on same session: pinned watermark must emit BYTE-IDENTICAL compacted prefix for >95% prompt caching!
+    let res2 = send(make_autonomous_codex("sess_120_gz", 121)).await;
+    assert_eq!(res2.status(), StatusCode::OK);
+    {
+        let prefixes = seen_folded_prefixes.lock().unwrap();
+        assert!(prefixes.len() >= 2, "expected 2 compacted prefixes");
+        assert_eq!(
+            prefixes[0], prefixes[1],
+            "consecutive turns must share byte-identical pinned watermark prefix for prompt cache"
+        );
+    }
+
+    // Case B: HTTP 200 SSE `response.failed` ("当前会话模型已回复 100 轮") after `response.created`
+    // Must be intercepted in SSE peek BEFORE flushing headers, silently compacted, and retried to HTTP 200!
+    let res_sse_fail = send(make_autonomous_codex("sess_sse_200_fail", 60)).await;
+    assert_eq!(res_sse_fail.status(), StatusCode::OK);
+    let body_sse_fail = to_bytes(res_sse_fail.into_body(), 1 << 18).await.unwrap();
+    let txt_sse_fail = String::from_utf8_lossy(&body_sse_fail);
+    assert!(
+        txt_sse_fail.contains("response.completed") && !txt_sse_fail.contains("response.failed"),
+        "HTTP 200 SSE response.failed must be rescued transparently: {txt_sse_fail}"
+    );
+    assert_eq!(sse_fail_hits.load(AOrd::Relaxed), 1);
+
+    // Case C: Premature SSE EOF (`response.created` then stream closed before `response.completed`)
+    // Must self-heal via Silent Compaction on long sessions instead of surfacing stream disconnected!
+    let res_eof = send(make_autonomous_codex("sess_premature_eof", 60)).await;
+    assert_eq!(res_eof.status(), StatusCode::OK);
+    let body_eof = to_bytes(res_eof.into_body(), 1 << 18).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&body_eof).contains("response.completed"),
+        "premature SSE EOF on long thread must self-heal via Silent Compaction"
+    );
+    assert_eq!(eof_hits.load(AOrd::Relaxed), 1);
+
+    // Case D: Real `amsg_*` encrypted content hydration failure -> reactive decrypt repair -> HTTP 200!
+    let enc_req = json!({
+        "model": "gpt-6.3-astra",
+        "stream": false,
+        "prompt_cache_key": "sess_decrypt",
+        "input": [
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]},
+            {"type":"reasoning","id":"rs_foreign","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"foreign_blob"},
+            {"type":"agent_message","id":"amsg_123","encrypted_content":"foreign_amsg"},
+            {"type":"function_call","call_id":"fc1","name":"shell","arguments":"{}"},
+            {"type":"function_call_output","call_id":"fc1","output":"ok","encrypted_content":"foreign_out"}
+        ]
+    });
+    let res_dec = send(enc_req).await;
+    assert_eq!(res_dec.status(), StatusCode::OK, "undecryptable amsg/reasoning encrypted_content must auto-repair");
+    assert!(state.decrypt_repairs.load(Ordering::Relaxed) >= 1);
+
+    // Case E: Pirten cumulative session cap -> valid RFC 9562 UUIDv7 rotation across body + headers -> HTTP 200!
+    let cap_req = json!({
+        "model": "gpt-6.3-astra",
+        "stream": false,
+        "prompt_cache_key": "capped_session_orig",
+        "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]
+    });
+    let mut cap_hdrs = HeaderMap::new();
+    cap_hdrs.insert("x-codex-session-id", "capped_session_orig".parse().unwrap());
+    let res_rot = send_raw(cap_hdrs, Bytes::from(cap_req.to_string())).await;
+    assert_eq!(res_rot.status(), StatusCode::OK, "capped session must auto-rotate UUIDv7 alias");
+    assert!(state.session_rotations.load(Ordering::Relaxed) >= 1);
+    {
+        let hdrs = seen_rotated_hdrs.lock().unwrap();
+        assert_eq!(hdrs.len(), 1, "x-codex-session-id must rotate in sync with prompt_cache_key");
+        assert_eq!(hdrs[0].len(), 36, "rotated alias must be valid 36-char UUIDv7");
+        assert_eq!(hdrs[0].as_bytes()[14], b'7', "rotated alias must be RFC 9562 UUIDv7");
+    }
+
+    server.abort();
 }

@@ -317,6 +317,7 @@
   .toggle-pill {
     display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-2);
     cursor: pointer; user-select: none;
+    background: none; border: 0; padding: 0; font-family: inherit;
   }
   .toggle-pill:hover { color: var(--text); }
   .switch {
@@ -1716,6 +1717,58 @@
           </div>
         </div>
 
+        <!-- Silent Compaction -->
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h3>Silent Compaction</h3>
+              <span class="panel-sub">Lossless prefix-cached history folding, mid-chat decrypt repair, UUIDv7 session rotation &amp; compact fallback</span>
+            </div>
+            <div class="panel-head-right">
+              <span class="tag t-online" id="sfModeBadge">Auto · Silent</span>
+              <span class="tag t-muted" id="sfStatsBadge">0 folded · 0 repairs · 0 rotated</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;padding:12px 18px 0">
+            <button type="button" class="btn btn-sm" onclick="applySessionPreset('auto', 0, 20, 0)">Smart Auto (Zero-Touch)</button>
+            <button type="button" class="btn btn-sm" onclick="applySessionPreset('auto', 85, 20, 0)">Long-Thread Safe (Fold @ 85)</button>
+            <button type="button" class="btn btn-sm" onclick="applySessionPreset('windowed', 45, 12, 80)">Tight Window (Fold @ 45)</button>
+          </div>
+          <div class="settings-grid">
+            <div class="field">
+              <label for="setSfMode">Silent Compaction Mode</label>
+              <select id="setSfMode" class="limit-select">
+                <option value="auto">Auto · Zero-Touch + Reactive Compaction (Recommended)</option>
+                <option value="windowed">Windowed · Bucketed Prefix Fold (Cache-Safe)</option>
+                <option value="maximal">Maximal · Fold All Completed Prior Turns</option>
+                <option value="off">Off (Disabled)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="setTurnMax">Proactive Fold Threshold (model turns, 0 = auto @ 86)</label>
+              <input id="setTurnMax" type="number" min="0" max="500" />
+            </div>
+            <div class="field">
+              <label for="setTurnKeep">Keep Recent Native Turns</label>
+              <input id="setTurnKeep" type="number" min="0" max="200" />
+            </div>
+            <div class="field">
+              <label for="setSessionRotate">Proactive Session Rotation (requests, 0 = reactive)</label>
+              <input id="setSessionRotate" type="number" min="0" max="1000" />
+            </div>
+          </div>
+          <div class="sys-row" style="border-top:1px solid var(--line);margin-top:4px">
+            <div class="sys-info">
+              <div class="sys-title">Auto-Compact Escalation (<code>/v1/responses/compact</code>)</div>
+              <div class="sys-desc">Only if lossless folding still hits a hard context or turn ceiling, call upstream compaction (cached per prefix) and retry once.</div>
+            </div>
+            <button class="toggle-pill" type="button" role="switch" aria-label="Auto-Compact Escalation" aria-checked="true" onclick="toggleBoolSetting('session_compact_fallback')">
+              <span class="switch on" id="swSfCompact"></span>
+              <span id="lblSfCompact">On</span>
+            </button>
+          </div>
+        </div>
+
         <!-- Proxy Engine Settings -->
         <div class="panel">
           <div class="panel-head">
@@ -1735,8 +1788,6 @@
               <small>Luna remains blocked. Turn off block notifications in Notices for silent enforcement.</small></div>
             <div class="field"><label>Key Cooldown (seconds)</label><input id="setCooldown" type="number" min="5" max="600" /></div>
             <div class="field"><label>Max Retries</label><input id="setRetries" type="number" min="1" max="50" /></div>
-            <div class="field"><label>History limit in turns (0 is off, recommended)</label><input id="setTurnMax" type="number" min="0" max="500" /></div>
-            <div class="field"><label>Turns to Keep Recent</label><input id="setTurnKeep" type="number" min="0" max="200" /></div>
           </div>
           <div style="padding:0 15px 15px;display:flex;justify-content:flex-end">
             <button class="btn btn-primary" onclick="saveSettings()">Save All Engine Settings</button>
@@ -2029,6 +2080,16 @@
         </label>
         <div style="font-size:11.5px;opacity:.75;margin-top:4px;line-height:1.4">On by default. In Auto mode, keep the incoming protocol; pin the first key, limit retries and skip synthetic activation probes. Selecting an explicit protocol opts into that adapter. Stealth does not redact prompts; enable Privacy Guard separately.</div>
       </div>
+      <div class="field">
+        <label for="fSessionFilter">Silent Compaction Override</label>
+        <select id="fSessionFilter">
+          <option value="">Inherit Global Setting</option>
+          <option value="auto">Auto (Zero-Touch + Reactive Compaction)</option>
+          <option value="windowed">Windowed (Bucketed Prefix Fold)</option>
+          <option value="maximal">Maximal (Fold All Prior Turns)</option>
+          <option value="off">Off (Disable for This Provider)</option>
+        </select>
+      </div>
       <div class="field"><label>Mirror Base URLs (optional, one per line for Speedtest)</label><textarea id="fMirrors" rows="2" placeholder="https://mirror1.example.com/v1&#10;https://mirror2.example.com/v1"></textarea></div>
       <div class="field"><label for="fUserAgent">Upstream User-Agent (optional)</label><input id="fUserAgent" maxlength="256" placeholder="Leave blank for the normal client header" /><small>Use a value supported by your provider. This does not upgrade the harness or add protocol capabilities.</small></div>
       <div class="field"><label>Extra Headers (one per line as Header: Value)</label><textarea id="fHeaders" rows="3" placeholder="X-ExosAI-Client: codex"></textarea></div>
@@ -2158,7 +2219,8 @@ let S = {
   default_provider: '', codex_active_provider: '',
   wire_via_proxy: true, restart_codex_on_switch: true,
   settings: {
-    cooldown_seconds: 60, turn_limit_max: 0, turn_limit_keep_recent: 0, max_retries: 10,
+    cooldown_seconds: 60, turn_limit_max: 0, turn_limit_keep_recent: 20, max_retries: 10,
+    session_filter_mode: 'auto', session_rotate_after: 0, session_compact_fallback: true,
     auto_failover: true, strict_model_failover: true, failover_queue: [],
     circuit_failure_threshold: 3, circuit_cooldown_seconds: 90, privacy_filter_enabled: false, decacher_enabled: false, blocked_models: [], hide_mascot: false, update_repo: ''
   },
@@ -3101,8 +3163,31 @@ function renderSettings() {
   setVal('setRetries', st.max_retries);
   setVal('setTurnMax', st.turn_limit_max);
   setVal('setTurnKeep', st.turn_limit_keep_recent);
+  setVal('setSfMode', st.session_filter_mode || 'auto');
+  setVal('setSessionRotate', st.session_rotate_after ?? 0);
   setVal('setBreakerThreshold', st.circuit_failure_threshold);
   setVal('setBreakerCooldown', st.circuit_cooldown_seconds);
+
+  const sfMode = st.session_filter_mode || 'auto';
+  const sfBadge = document.getElementById('sfModeBadge');
+  if (sfBadge) {
+    const labels = { auto: 'Auto · Silent', windowed: 'Windowed Fold', maximal: 'Maximal Fold', off: 'Off' };
+    sfBadge.textContent = labels[sfMode] || 'Auto · Silent';
+    sfBadge.className = 'tag ' + (sfMode === 'off' ? 't-muted' : 't-online');
+  }
+  const sfStats = document.getElementById('sfStatsBadge');
+  if (sfStats) {
+    const f = S.turns_folded || 0, d = S.decrypt_repairs || 0, r = S.session_rotations || 0, c = S.auto_compactions || 0;
+    sfStats.textContent = `${f} folded · ${d} repairs · ${r} rotated` + (c > 0 ? ` · ${c} compacted` : '');
+  }
+  const swCompact = document.getElementById('swSfCompact');
+  if (swCompact) {
+    const on = st.session_compact_fallback !== false;
+    swCompact.classList.toggle('on', on);
+    swCompact.parentElement.setAttribute('aria-checked', String(on));
+    const lbl = document.getElementById('lblSfCompact');
+    if (lbl) lbl.textContent = on ? 'On' : 'Off';
+  }
 
   document.getElementById('swAutoFailover').classList.toggle('on', !!st.auto_failover);
   document.getElementById('lblAutoFailover').textContent = st.auto_failover ? 'Enabled' : 'Off';
@@ -3493,6 +3578,14 @@ async function wireClient(kind, viaProxy = true) {
   });
 }
 
+async function applySessionPreset(mode, turnMax, keepRecent, rotateAfter) {
+  document.getElementById('setSfMode').value = mode;
+  document.getElementById('setTurnMax').value = turnMax;
+  document.getElementById('setTurnKeep').value = keepRecent;
+  document.getElementById('setSessionRotate').value = rotateAfter;
+  await saveSettings();
+}
+
 async function saveSettings() {
   const payload = {
     blocked_models: byId('setBlockedModels').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
@@ -3500,17 +3593,20 @@ async function saveSettings() {
     max_retries: Number(document.getElementById('setRetries').value) || 10,
     turn_limit_max: Number(document.getElementById('setTurnMax').value) || 0,
     turn_limit_keep_recent: Number(document.getElementById('setTurnKeep').value) || 0,
+    session_filter_mode: document.getElementById('setSfMode')?.value || 'auto',
+    session_rotate_after: Number(document.getElementById('setSessionRotate')?.value) || 0,
     circuit_failure_threshold: Number(document.getElementById('setBreakerThreshold').value) || 3,
     circuit_cooldown_seconds: Number(document.getElementById('setBreakerCooldown').value) || 90,
   };
   const saved = await (await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) })).json();
   if (!saved.ok) return toast(saved.message || 'Settings were not saved');
-  toast('Engine & circuit breaker settings saved');
+  toast('Engine & Silent Compaction settings saved');
   fetchState();
 }
 
 async function toggleBoolSetting(key) {
-  const next = !S.settings[key];
+  const cur = key === 'session_compact_fallback' ? S.settings[key] !== false : !!S.settings[key];
+  const next = !cur;
   S.settings[key] = next;
   renderSettings();
   await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ [key]: next }) });
@@ -3520,6 +3616,7 @@ async function toggleBoolSetting(key) {
     privacy_filter_enabled: next ? 'Privacy Guard enabled' : 'Privacy Guard off',
     decacher_enabled: next ? 'Decacher enabled' : 'Decacher off',
     model_upgrader_enabled: next ? 'Smart Model Upgrader enabled' : 'Smart Model Upgrader paused',
+    session_compact_fallback: next ? 'Auto-Compact Escalation enabled' : 'Auto-Compact Escalation off',
   };
   toast(labels[key] || 'Setting updated');
 }
@@ -4332,6 +4429,7 @@ function openDrawer() {
   ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders','fUserAgent'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('fProtocol').value = 'auto';
   document.getElementById('fStealth').checked = true;
+  document.getElementById('fSessionFilter').value = '';
   drawerAccent = '#E86A33'; renderSwatches();
   document.body.classList.add('modal-open');
   document.getElementById('drawerBg').classList.add('open');
@@ -4353,6 +4451,7 @@ async function editSelected() {
   byId('fUserAgent').value = p.user_agent || '';
   document.getElementById('fProtocol').value = p.protocol || 'auto';
   document.getElementById('fStealth').checked = p.stealth_mode !== false;
+  document.getElementById('fSessionFilter').value = p.session_filter_mode || '';
   document.getElementById('fMirrors').value = (p.mirror_urls || []).join('\n');
   const hdrs = p.extra_headers || {};
   document.getElementById('fHeaders').value = Object.entries(hdrs).map(([k,v]) => `${k}: ${v}`).join('\n');
@@ -4386,6 +4485,7 @@ async function saveProvider() {
     protocol: document.getElementById('fProtocol').value || 'auto',
     user_agent: byId('fUserAgent').value.trim(),
     stealth_mode: !!document.getElementById('fStealth').checked,
+    session_filter_mode: document.getElementById('fSessionFilter').value || '',
     mirror_urls: document.getElementById('fMirrors').value,
     extra_headers,
   };
@@ -4474,6 +4574,17 @@ function connectSSE() {
         S.failed_requests = msg.data.failed_requests;
         S.luna_blocks = msg.data.luna_blocks;
       if (typeof msg.data.model_upgrades === 'number') { S.model_upgrades = msg.data.model_upgrades; renderUpgrader(); }
+        if (typeof msg.data.turns_folded === 'number') S.turns_folded = msg.data.turns_folded;
+        if (typeof msg.data.decrypt_repairs === 'number') S.decrypt_repairs = msg.data.decrypt_repairs;
+        if (typeof msg.data.session_rotations === 'number') S.session_rotations = msg.data.session_rotations;
+        if (typeof msg.data.auto_compactions === 'number') S.auto_compactions = msg.data.auto_compactions;
+        if (document.body.dataset.tab === 'wiring') {
+          const sfStats = document.getElementById('sfStatsBadge');
+          if (sfStats) {
+            const f = S.turns_folded || 0, d = S.decrypt_repairs || 0, r = S.session_rotations || 0, c = S.auto_compactions || 0;
+            sfStats.textContent = `${f} folded · ${d} repairs · ${r} rotated` + (c > 0 ? ` · ${c} compacted` : '');
+          }
+        }
         if (msg.data.secrets_redacted !== undefined) S.secrets_redacted = msg.data.secrets_redacted;
         if (msg.data.total_input_tokens !== undefined) S.total_input_tokens = msg.data.total_input_tokens;
         if (msg.data.total_output_tokens !== undefined) S.total_output_tokens = msg.data.total_output_tokens;

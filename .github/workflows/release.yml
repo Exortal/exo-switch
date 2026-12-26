@@ -128,10 +128,10 @@ jobs:
           Copy-Item $exeSrc "dist\exo-switch.exe" -Force
 
           $stage = "dist\stage\exo-switch-$ver-windows-x64"
-          New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage" | Out-Null
           Copy-Item $exeSrc "$stage\exo-switch.exe" -Force
           Copy-Item $uiSrc "$stage\exo-switch-ui.exe" -Force
-          if (Test-Path "assets\icon.ico") { Copy-Item "assets\icon.ico" "$stage\assets\icon.ico" -Force }
+          if (Test-Path "assets\icon.ico") { Copy-Item "assets\icon.ico" "$stage\icon.ico" -Force }
           Copy-Item "install-shortcuts.bat" "$stage\" -Force
           Copy-Item ".env.example" "$stage\" -Force
           Copy-Item "proxy_config.example.json" "$stage\" -Force

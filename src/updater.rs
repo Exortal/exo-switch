@@ -162,6 +162,7 @@ fn is_allowed_github_download_host(url: &reqwest::Url) -> bool {
     )
 }
 
+#[cfg(test)]
 fn is_allowed_github_download_url(raw: &str) -> bool {
     reqwest::Url::parse(raw.trim())
         .map(|u| is_allowed_github_download_host(&u))
@@ -1130,39 +1131,49 @@ fn swap_script(
                del /F /Q \"%MARKER%\" \"%TARGET%.new\" \"%STAGED%\" >NUL 2>&1\r\n\
              )\r\n"
         ),
-        WindowsUpdateKind::ZipBundle => format!(
-            "set \"EXTDIR=%TEMP%\\exo-upd-{pid}\"\r\n\
-             if exist \"%EXTDIR%\" rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
-             mkdir \"%EXTDIR%\" >NUL 2>&1\r\n\
-             tar.exe -xf \"%STAGED%\" -C \"%EXTDIR%\" >NUL 2>&1\r\n\
-             if errorlevel 1 powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Expand-Archive -LiteralPath $env:STAGED -DestinationPath $env:EXTDIR -Force\" >NUL 2>&1\r\n\
-             taskkill /F /IM exo-switch-ui.exe >NUL 2>&1\r\n\
-             for /L %%w in (1,1,15) do (\r\n\
-               tasklist /FI \"IMAGENAME eq exo-switch-ui.exe\" /NH /FO CSV 2>NUL | find /I \"exo-switch-ui.exe\" >NUL\r\n\
-               if errorlevel 1 goto copyzip\r\n\
-               ping -n 2 -w 200 127.0.0.1 >NUL\r\n\
-             )\r\n\
-             :copyzip\r\n\
-             for /R \"%EXTDIR%\" %%F in (exo-switch.exe) do set \"NEW_EXE=%%~fF\"\r\n\
-             for /R \"%EXTDIR%\" %%F in (exo-switch-ui.exe) do set \"NEW_UI=%%~fF\"\r\n\
-             if defined NEW_EXE (\r\n\
-               for /L %%r in (1,1,10) do (\r\n\
-                 move /Y \"%NEW_EXE%\" \"%TARGET%\" >NUL 2>&1 && goto swapped_exe\r\n\
-                 ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
-               )\r\n\
-             )\r\n\
-             :swapped_exe\r\n\
-             if defined NEW_UI (\r\n\
-               for /L %%r in (1,1,10) do (\r\n\
-                 move /Y \"%NEW_UI%\" \"%DIR%\\exo-switch-ui.exe\" >NUL 2>&1 && goto swapped_ui\r\n\
-                 ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
-               )\r\n\
-             )\r\n\
-             :swapped_ui\r\n\
-             rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
-             del /F /Q \"%STAGED%\" \"%MARKER%\" \"%TARGET%.new\" >NUL 2>&1\r\n\
-             if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n"
-        ),
+        WindowsUpdateKind::ZipBundle => {
+            let reopen_ui = if headless {
+                "if \"%UI_WAS_UP%\"==\"1\" if exist \"%DIR%\\exo-switch-ui.exe\" start \"\" \"%DIR%\\exo-switch-ui.exe\"\r\n"
+            } else {
+                ""
+            };
+            format!(
+                "set \"EXTDIR=%TEMP%\\exo-upd-{pid}\"\r\n\
+                 set \"UI_WAS_UP=0\"\r\n\
+                 tasklist /FI \"IMAGENAME eq exo-switch-ui.exe\" /NH /FO CSV 2>NUL | find /I \"exo-switch-ui.exe\" >NUL && set \"UI_WAS_UP=1\"\r\n\
+                 if exist \"%EXTDIR%\" rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
+                 mkdir \"%EXTDIR%\" >NUL 2>&1\r\n\
+                 tar.exe -xf \"%STAGED%\" -C \"%EXTDIR%\" >NUL 2>&1\r\n\
+                 if errorlevel 1 powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Expand-Archive -LiteralPath $env:STAGED -DestinationPath $env:EXTDIR -Force\" >NUL 2>&1\r\n\
+                 taskkill /F /IM exo-switch-ui.exe >NUL 2>&1\r\n\
+                 for /L %%w in (1,1,15) do (\r\n\
+                   tasklist /FI \"IMAGENAME eq exo-switch-ui.exe\" /NH /FO CSV 2>NUL | find /I \"exo-switch-ui.exe\" >NUL\r\n\
+                   if errorlevel 1 goto copyzip\r\n\
+                   ping -n 2 -w 200 127.0.0.1 >NUL\r\n\
+                 )\r\n\
+                 :copyzip\r\n\
+                 for /R \"%EXTDIR%\" %%F in (exo-switch.exe) do if exist \"%%~fF\" set \"NEW_EXE=%%~fF\"\r\n\
+                 for /R \"%EXTDIR%\" %%F in (exo-switch-ui.exe) do if exist \"%%~fF\" set \"NEW_UI=%%~fF\"\r\n\
+                 if defined NEW_EXE (\r\n\
+                   for /L %%r in (1,1,10) do (\r\n\
+                     move /Y \"%NEW_EXE%\" \"%TARGET%\" >NUL 2>&1 && goto swapped_exe\r\n\
+                     ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
+                   )\r\n\
+                 )\r\n\
+                 :swapped_exe\r\n\
+                 if defined NEW_UI (\r\n\
+                   for /L %%r in (1,1,10) do (\r\n\
+                     move /Y \"%NEW_UI%\" \"%DIR%\\exo-switch-ui.exe\" >NUL 2>&1 && goto swapped_ui\r\n\
+                     ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
+                   )\r\n\
+                 )\r\n\
+                 :swapped_ui\r\n\
+                 rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
+                 del /F /Q \"%STAGED%\" \"%MARKER%\" \"%TARGET%.new\" >NUL 2>&1\r\n\
+                 if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n\
+                 {reopen_ui}"
+            )
+        }
         WindowsUpdateKind::StandaloneExe => format!(
             "for /L %%r in (1,1,10) do (\r\n\
                move /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1 && goto moved\r\n\
@@ -1620,8 +1631,20 @@ mod tests {
             false,
         );
         assert!(zip_s.contains("tar.exe -xf \"%STAGED%\""));
-        assert!(zip_s.contains("exo-switch-ui.exe"));
+        assert!(zip_s.contains("if exist \"%%~fF\" set \"NEW_EXE=%%~fF\""));
+        assert!(zip_s.contains("if exist \"%%~fF\" set \"NEW_UI=%%~fF\""));
         assert!(zip_s.contains("move /Y \"%NEW_UI%\" \"%DIR%\\exo-switch-ui.exe\""));
+        assert!(!zip_s.contains("if \"%UI_WAS_UP%\"==\"1\""));
+
+        let zip_headless = swap_script(
+            Path::new(r"C:\Portable\exo-switch.exe"),
+            Path::new(r"C:\T\bundle.zip"),
+            WindowsUpdateKind::ZipBundle,
+            42,
+            true,
+        );
+        assert!(zip_headless.contains("set \"UI_WAS_UP=1\""));
+        assert!(zip_headless.contains("if \"%UI_WAS_UP%\"==\"1\" if exist \"%DIR%\\exo-switch-ui.exe\" start \"\" \"%DIR%\\exo-switch-ui.exe\""));
     }
 
     #[test]

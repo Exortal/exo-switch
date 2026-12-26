@@ -77,6 +77,7 @@ pub fn obj_has_protocol_model(obj: &Value) -> bool {
 
 pub struct SseScanResult {
     pub bad_luna: Option<String>,
+    #[allow(dead_code)]
     pub saw_model: bool,
     pub saw_delta: bool,
     pub detected_model: Option<String>,

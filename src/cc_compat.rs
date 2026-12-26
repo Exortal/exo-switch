@@ -551,6 +551,7 @@ fn upsert_provider(
                 mirror_urls: clean_mirrors,
                 user_agent: String::new(),
                 stealth_mode: true,
+                session_filter_mode: String::new(),
             },
         );
         summary.imported_providers += 1;
@@ -1378,6 +1379,7 @@ mod tests {
                     mirror_urls: Vec::new(),
                     user_agent: String::new(),
                     stealth_mode: true,
+                    session_filter_mode: String::new(),
                 },
             );
         }

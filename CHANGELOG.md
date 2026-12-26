@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.0.4 | 2026-12-26 | Silent Compaction & Long-Session Reliability
+
+Keeps long Codex coding sessions running past upstream 100-turn limits, encrypted-history errors, and sudden stream drops automatically—without breaking prompt caching or slowing down normal turns.
+
+### New
+- **Silent Compaction (On by Default in Auto Mode)**: Automatically protects long coding sessions from hitting upstream 100-turn ceilings. Normal sessions under 86 model turns stay 100% untouched for full Stealth parity and maximum prompt-cache speed. Once a session grows past 86 model turns, Exo silently folds older completed steps into a single compact history block behind a fixed watermark so consecutive turns keep a >95% prompt-cache hit rate—preserving all facts, tool outcomes, dynamic tool declarations (`additional_tools`), and native image attachments
+- **Inbound Compressed Request Support (`zstd`, `gzip`, `deflate`, `br`)**: Automatically decodes compressed requests sent by Codex CLI and Codex Desktop (including multi-frame `zstd` and multi-member `gzip`) so Silent Compaction, live context meters, Privacy Guard, and stream recovery work reliably on every request
+- **Mid-Chat Encrypted History Repair**: Automatically recovers from `encrypted_content` / `amsg_*` / `rs_*` decryption errors when switching providers mid-thread—stripping only undecryptable blobs while keeping visible reasoning summaries, messages, and tool outputs intact
+- **Automatic Session Rotation & Compact Fallback**: Rotates valid RFC 9562 UUIDv7 session IDs across all headers and body fields when a relay hits a per-session call cap, and can escalate to `/v1/responses/compact` with turn-aligned slicing when needed
+- **Per-Provider & Global Silent Compaction Controls**: Configure Silent Compaction modes (`Auto`, `Windowed`, `Maximal`, or `Off`), quick presets, fold thresholds, and live counters in **Wiring & Engine → Silent Compaction** or override per provider in **Edit Provider**
+
+### Improved
+- **Faster First-Token Response on Long Reasoning Turns**: Added a 2-second SSE peek deadline so long silent reasoning phases flush immediately to Codex with full native headers instead of waiting for visible output text
+- **Smarter Tool & Parallel-Burst Handling**: Recognizes all modern Codex item types (`custom_tool_call`, `local_shell_call`, `shell_call`, `apply_patch_call`, `computer_call`, `mcp_approval_request`, `agent_message`), removes repetitive `<current_time_reminder>` clutter from compacted archives, keeps parallel tool bursts well below turn ceilings, and automatically resets watermarks after Codex's own auto-compact or thread rewind
+- **Cleaner Engine Toggles & Layout**: Removed default browser button borders around switch toggles (`Auto-Compact Escalation`, `Privacy Guard`, `Decacher`), aligned Silent Compaction preset spacing, and fixed initial default-on toggle state
+
+### Fixed
+- Fixed Windows Portable `.zip` in-app auto-updates (guards `for /R` lookup with `if exist`, flattens `icon.ico` in the release archive so `v2.0.3` portable installs upgrade cleanly, and reopens `exo-switch-ui.exe` automatically when restarting headless)
+- Fixed sudden `stream disconnected before completion: stream closed before response.completed` errors on long sessions by intercepting HTTP 200 SSE `response.failed`, split-chunk `event: error`, and premature stream closes before headers flush, then compacting and retrying cleanly
+- Fixed reactive retries and tight fallbacks from ever re-folding an already-compacted archive or clamping session limits too low
+- Fixed `Decacher` session-key extraction order and synced session headers with body metadata when both Decacher and session rotation are active
+- Fixed false-positive folding on schema `400` errors and false-positive session rotation on standard per-minute `429` rate limits
+- Fixed fallback model retries reverting to the failed model if a second rescue retry triggered
+
 ## v2.0.3 | 2026-12-26 | Bulletproof Auto-Update, Security & Full-Stack Polish
 
 Delivers a completely rebuilt SHA-256 verified auto-update pipeline for Windows (Installer & Portable) and Linux x64, along with comprehensive proxy, wire-adapter, CC Switch, Dubias, Linux, and UI hardening.

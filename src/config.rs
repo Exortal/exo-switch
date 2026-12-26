@@ -223,6 +223,9 @@ pub struct ProviderEntry {
     /// Stealth / Strict Passthrough mode (ON by default for all providers: no auto cross-protocol bridging, no multi-key polling, no synthetic activation probes).
     #[serde(default = "default_true")]
     pub stealth_mode: bool,
+    /// Per-provider Silent Compaction override: "" (inherit global), "auto", "windowed", "maximal", or "off".
+    #[serde(default)]
+    pub session_filter_mode: String,
 }
 
 fn default_accent() -> String {
@@ -250,6 +253,15 @@ pub struct ProxyConfig {
     pub turn_limit_max: usize,
     #[serde(default = "default_turn_limit_keep")]
     pub turn_limit_keep_recent: usize,
+    /// Silent Compaction mode: "auto" (zero-touch until threshold or reactive rescue), "windowed", "maximal", or "off".
+    #[serde(default = "default_session_filter_mode")]
+    pub session_filter_mode: String,
+    /// Proactive session alias rotation every N requests (0 = reactive only on session-limit errors).
+    #[serde(default)]
+    pub session_rotate_after: u64,
+    /// Escalate to `/v1/responses/compact` if lossless folding still hits a context/turn limit.
+    #[serde(default = "default_true")]
+    pub session_compact_fallback: bool,
     #[serde(default = "default_max_retries")]
     pub max_retries: usize,
     #[serde(default = "default_wire_via_proxy")]
@@ -314,7 +326,10 @@ fn default_turn_limit_max() -> usize {
     0
 }
 fn default_turn_limit_keep() -> usize {
-    0
+    20
+}
+fn default_session_filter_mode() -> String {
+    "auto".to_string()
 }
 fn default_max_retries() -> usize {
     10
@@ -350,6 +365,9 @@ impl Default for ProxyConfig {
             cooldown_seconds: default_cooldown(),
             turn_limit_max: default_turn_limit_max(),
             turn_limit_keep_recent: default_turn_limit_keep(),
+            session_filter_mode: default_session_filter_mode(),
+            session_rotate_after: 0,
+            session_compact_fallback: true,
             max_retries: default_max_retries(),
             wire_via_proxy: true,
             restart_codex_on_switch: true,
