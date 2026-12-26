@@ -31,6 +31,7 @@ const server = http.createServer(async (req, res) => {
         const data = raw ? JSON.parse(raw) : null;
         posts.push({p, data});
         if (p === '/_api/onboarding/seen') { state.onboarding_seen = true; state.settings.hide_mascot = data.hide_mascot; }
+        if (p === '/_api/import/router') return json({ok:true, imported:1, keys:1, skipped:0, unmatched:0});
         if (p === '/_api/settings') Object.assign(state.settings, data);
         return json({ok:true, id:'mock', message:'Fixture import complete.'});
       }
@@ -95,7 +96,7 @@ try {
   }
   async function until(expr) {
     for (let i=0;i<100;i++) { if (await evaluate(expr)) return; await sleep(60); }
-    const diag = await evaluate("JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText.slice(0,100),guide:typeof openGuide,state:typeof S,ready:document.readyState})");
+    const diag = await evaluate("JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText.slice(0,100),toolStatus:document.querySelector('#toolStatus')?.textContent,guide:typeof openGuide,state:typeof S,ready:document.readyState})");
     throw Error('Dashboard did not reach: '+expr+'; '+diag+'; '+problems.join('; '));
   }
   await send('Runtime.enable'); await send('Page.enable'); await send('Page.navigate',{url:state.local_url});
@@ -107,8 +108,26 @@ try {
   await evaluate("byId('guideDb').click()");
   await until("byId('guideCcResult').textContent.includes('complete')");
   assert.deepEqual(posts.find(x=>x.p.endsWith('import-db')).data,{import_usage:false});
+  await evaluate(`(async () => {
+    const data = {providerNodes:[{id:'custom',apiType:'responses',type:'openai-compatible',baseUrl:'https://fixture.invalid/v1'}],
+      providerConnections:[{provider:'custom',authType:'apikey',apiKey:'fixture-key',refreshToken:'excluded'}],apiKeys:[{key:'excluded'}]};
+    const input = byId('guideRouter'), dt = new DataTransfer();
+    dt.items.add(new File([JSON.stringify(data)], 'backup.json'));
+    input.files = dt.files;
+    window.confirm = () => false;
+    await importRouterFile(input);
+    if (!byId('guideCcResult').textContent.includes('1 new providers')) throw Error('Missing preview');
+    const retry = new DataTransfer();
+    retry.items.add(new File([JSON.stringify(data)], 'backup.json'));
+    input.files = retry.files;
+    window.confirm = () => true;
+    await importRouterFile(input);
+  })()`);
+  const imports = posts.filter(x => x.p === '/_api/import/router');
+  assert.deepEqual(imports.map(x => !!x.data.apply), [false,false,true]);
+  assert.ok(imports.every(x => !JSON.stringify(x.data).includes('excluded')));
   await evaluate("byId('guideNext').click();byId('guideAuth').click();byId('toolSave').click()");
-  await until("byId('toolStatus').textContent.includes('Choose a JSON file')");
+  await until("byId('toolStatus').textContent.includes('Choose a JSON file') && !byId('toolSave').disabled");
   assert.equal(posts.filter(x=>x.p.endsWith('import/oauth')).length,0);
   await evaluate("(()=>{const dt=new DataTransfer();dt.items.add(new File([JSON.stringify({tokens:{access_token:'fixture-access',account_id:'fixture',refresh_token:'ignored'}})],'fixture.json'));byId('authFiles').files=dt.files;byId('authRotate').click();byId('toolSave').click()})()");
   await until("byId('toolStatus').textContent.includes('complete')");
@@ -125,6 +144,14 @@ try {
   assert.equal(await evaluate("byId('fProtocol').value"),'gemini');
   await evaluate("byId('fUserAgent').value='fixture-harness/2';saveProvider()");
   assert.equal(posts.find(x=>x.p === '/_api/provider').data.user_agent,'fixture-harness/2');
+  await evaluate("Batch.enter();Batch.pickListed()");
+  assert.deepEqual(await evaluate("Batch.ids()"), ['mock']);
+  await evaluate("Batch.leave();openDrawer();applyProviderPreset('sub2api')");
+  assert.equal(await evaluate("byId('fUrl').value"),'http://127.0.0.1:8080/v1');
+  await evaluate("closeDrawer();selectedPid='mock';selectedModel='local-model';editModelAgents()");
+  await until("byId('modelAgentsBg').classList.contains('open')");
+  await evaluate("byId('modelAgentsText').value='test note';saveModelAgents(false)");
+  assert.deepEqual(posts.find(x => x.p.endsWith('/agents-md')).data, {model:'local-model',text:'test note'});
   assert.deepEqual(problems,[]);
   console.log('PASS: neutral first paint, opt-in CC migration and session import, no refresh tokens, persisted preferences, protocol and UA editing.');
 } finally {

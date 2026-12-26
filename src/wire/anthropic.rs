@@ -148,14 +148,23 @@ pub fn to_responses(body: &[u8]) -> Option<Bytes> {
     if let Some(effort) = effort {
         out.insert("reasoning".into(), json!({"effort":effort}));
     }
-    // Anthropic keeps tool calls serial unless asked otherwise; Responses does not.
-    out.insert(
-        "parallel_tool_calls".to_string(),
-        json!(src
-            .get("parallel_tool_calls")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)),
-    );
+    if let Some(disabled) = req
+        .pointer("/tool_choice/disable_parallel_tool_use")
+        .and_then(Value::as_bool)
+    {
+        out.insert("parallel_tool_calls".into(), json!(!disabled));
+    } else if let Some(parallel) = src.get("parallel_tool_calls").and_then(Value::as_bool) {
+        out.insert("parallel_tool_calls".into(), json!(parallel));
+    }
+    if let Some(schema) = req
+        .pointer("/output_config/format/schema")
+        .filter(|s| s.is_object())
+    {
+        out.insert(
+            "text".into(),
+            json!({"format":{"type":"json_schema","name":"response","schema":schema}}),
+        );
+    }
     if let Some(system) = system_text(src.get("system")) {
         out.insert("instructions".to_string(), json!(system));
     }
@@ -865,10 +874,7 @@ pub(crate) mod tests {
         assert_eq!(out["temperature"], 0.1);
         assert_eq!(out["metadata"], json!({ "user_id": "user_1" }));
         assert_eq!(out["instructions"], "You are Claude Code.\n\nBe brief.");
-        assert_eq!(
-            out["parallel_tool_calls"], false,
-            "Anthropic keeps calls serial unless told"
-        );
+        assert!(out.get("parallel_tool_calls").is_none());
 
         let input = out["input"].as_array().unwrap();
         assert_eq!(input.len(), 4, "thinking has no counterpart and is dropped");
@@ -909,6 +915,29 @@ pub(crate) mod tests {
             out.get("tool_choice").is_none(),
             "auto is the default on both sides"
         );
+    }
+
+    #[test]
+    fn schema_and_named_serial_tool_survive_all_adapters() {
+        let mut request = messages_request();
+        request["tool_choice"] =
+            json!({"type":"tool","name":"lookup","disable_parallel_tool_use":true});
+        let schema = json!({"type":"object","properties":{"value":{"type":"string"}}});
+        request["output_config"] = json!({"format":{"type":"json_schema","schema":schema}});
+        let responses = translate(&request);
+        assert_eq!(responses["parallel_tool_calls"], false);
+        let body = responses.to_string();
+        let decode = |b: bytes::Bytes| serde_json::from_slice::<Value>(&b).unwrap();
+        let anthropic =
+            decode(crate::features::responses_to_anthropic_messages(body.as_bytes()).unwrap());
+        assert_eq!(anthropic["tool_choice"], request["tool_choice"]);
+        assert_eq!(anthropic["output_config"]["format"]["schema"], schema);
+        let chat = decode(crate::features::responses_to_chat_completions(body.as_bytes()).unwrap());
+        assert_eq!(chat["response_format"]["json_schema"]["schema"], schema);
+        assert_eq!(chat["tool_choice"]["function"]["name"], "lookup");
+        let gemini =
+            decode(crate::wire::gemini::from_responses(body.as_bytes(), "gemini-2.5-pro").unwrap());
+        assert_eq!(gemini["generationConfig"]["responseJsonSchema"], schema);
     }
 
     #[test]

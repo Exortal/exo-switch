@@ -1,4 +1,4 @@
-//! Explicit, session-only OpenAI imports. Neither disk config nor the provider
+//! Explicit, session-only OpenAI and Anthropic imports. Neither disk config nor the provider
 //! editor, exports, probes or environment wiring should receive bearer tokens.
 use crate::{
     config::{ProviderEntry, ProxyConfig},
@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 
 pub const CODEX: &str = "codex-session";
+pub const ANTHROPIC: &str = "anthropic-session";
 const API: &str = "openai-session";
 pub const CODEX_BASE: &str = "https://chatgpt.com/backend-api/codex";
 const API_BASE: &str = "https://api.openai.com/v1";
@@ -52,7 +53,7 @@ impl Sessions {
     pub fn slots(&self, pid: &str, entry: &ProviderEntry) -> Option<Vec<String>> {
         let pool = self.0.get(pid)?;
         // Never reuse credentials if a provider was edited or replaced.
-        if !matches!(pid, CODEX | API) || !compatible(pid, entry) {
+        if !matches!(pid, CODEX | API | ANTHROPIC) || !compatible(pid, entry) {
             return None;
         }
         Some(pool.credentials.iter().map(|c| c.slot.clone()).collect())
@@ -73,6 +74,27 @@ impl Sessions {
         headers.remove("x-api-key");
         headers.remove("chatgpt-account-id");
         headers.insert(header::AUTHORIZATION, c.token.clone());
+        headers.remove("x-goog-api-key");
+        if pid == ANTHROPIC {
+            headers
+                .entry("anthropic-version")
+                .or_insert(HeaderValue::from_static("2023-06-01"));
+            // Only the official OAuth endpoint receives this bearer credential.
+            let mut betas = headers
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            if !betas.contains(&"oauth-2025-04-20") {
+                betas.push("oauth-2025-04-20");
+            }
+            if let Ok(value) = HeaderValue::from_str(&betas.join(",")) {
+                headers.insert("anthropic-beta", value);
+            }
+        }
         if let Some(id) = &c.account {
             headers.insert("chatgpt-account-id", id.clone());
         }
@@ -81,7 +103,9 @@ impl Sessions {
 }
 
 fn base(pid: &str) -> &'static str {
-    if pid == CODEX {
+    if pid == ANTHROPIC {
+        "https://api.anthropic.com/v1"
+    } else if pid == CODEX {
         CODEX_BASE
     } else {
         API_BASE
@@ -92,7 +116,12 @@ fn compatible(pid: &str, entry: &ProviderEntry) -> bool {
         && entry.keys.is_empty()
         && entry.mirror_urls.is_empty()
         && entry.extra_headers.is_empty()
-        && entry.protocol == "responses"
+        && entry.protocol
+            == if pid == ANTHROPIC {
+                "anthropic"
+            } else {
+                "responses"
+            }
 }
 
 #[derive(Deserialize)]
@@ -124,6 +153,7 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
     for file in req.files {
         let tokens = file.get("tokens").unwrap_or(&file);
         for (pid, raw) in [
+            (ANTHROPIC, &file["claudeAiOauth"]["accessToken"]),
             (CODEX, &tokens["access_token"]),
             (API, file.get("OPENAI_API_KEY").unwrap_or(&file["api_key"])),
         ] {
@@ -164,7 +194,9 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
                 .providers
                 .entry(pid.into())
                 .or_insert_with(|| ProviderEntry {
-                    name: if pid == CODEX {
+                    name: if pid == ANTHROPIC {
+                        "Anthropic OAuth"
+                    } else if pid == CODEX {
                         "Codex OAuth"
                     } else {
                         "OpenAI API"
@@ -178,10 +210,19 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
                     default_model: String::new(),
                     fallback_model: String::new(),
                     extra_headers: Default::default(),
-                    protocol: "responses".into(),
+                    protocol: if pid == ANTHROPIC {
+                        "anthropic"
+                    } else {
+                        "responses"
+                    }
+                    .into(),
                     mirror_urls: Vec::new(),
+                    agents_md: Default::default(),
+                    model_agents_md: Default::default(),
                     user_agent: String::new(),
                     stealth_mode: true,
+                    stealth_pin_key: true,
+                    stealth_skip_probes: true,
                 });
             if !compatible(pid, entry) {
                 return Err("Session provider conflicts with an existing provider. No credentials were imported.");
@@ -220,7 +261,7 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
 pub async fn import(State(state): State<Arc<AppState>>, Json(req): Json<Import>) -> Json<Value> {
     Json(match state.update_config(|cfg| add(cfg, req)) {
         Ok(n) => {
-            json!({"ok":true,"imported":n,"message":format!("Added {n} credentials for this session. Select Codex OAuth or OpenAI API in Providers.")})
+            json!({"ok":true,"imported":n,"message":format!("Added {n} credentials for this session. Select the imported account in Providers.")})
         }
         Err(message) => json!({"ok":false,"message":message}),
     })
@@ -240,6 +281,23 @@ mod tests {
             ],
         }
     }
+    #[test]
+    fn claude_file_binds_bearer_to_official_messages() {
+        let mut cfg = ProxyConfig::default();
+        let req = serde_json::from_value(json!({"files":[{"claudeAiOauth":{"accessToken":"synthetic-local-fixture","refreshToken":"ignored"}}]})).unwrap();
+        assert_eq!(add(&mut cfg, req), Ok(1));
+        let entry = cfg.providers.get_mut(ANTHROPIC).unwrap();
+        let slots = cfg.sessions.slots(ANTHROPIC, entry).unwrap();
+        let mut h = HeaderMap::new();
+        assert!(cfg.sessions.authorize(ANTHROPIC, &slots[0], &mut h));
+        assert_eq!(h["authorization"], "Bearer synthetic-local-fixture");
+        entry.mirror_urls.push("https://invalid.example/v1".into());
+        assert!(cfg.sessions.slots(ANTHROPIC, entry).is_none());
+        assert!(!serde_json::to_string(&cfg)
+            .unwrap()
+            .contains("synthetic-local-fixture"));
+    }
+
     #[test]
     fn rotation_keeps_account_pairs_and_never_exports_tokens() {
         let mut cfg = ProxyConfig::default();

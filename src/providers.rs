@@ -272,8 +272,12 @@ pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
                     extra_headers,
                     protocol: "auto".to_string(),
                     mirror_urls: Vec::new(),
+                    agents_md: Default::default(),
+                    model_agents_md: Default::default(),
                     user_agent: String::new(),
                     stealth_mode: true,
+                    stealth_pin_key: true,
+                    stealth_skip_probes: true,
                 },
             );
         }

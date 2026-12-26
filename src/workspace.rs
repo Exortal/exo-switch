@@ -1,4 +1,4 @@
-//! Only the Codex user configuration and named skill manifests are editable.
+//! Edit allowlisted harness instructions, MCP sections and named skill manifests.
 //! Never accept a root path or return the rest of config.toml to the browser.
 use axum::{http::header, Json};
 use serde::Deserialize;
@@ -23,10 +23,33 @@ enum Kind {
     Mcp,
     Skill,
     SharedSkill,
+    ClaudeInstructions,
+    ClaudeSkill,
+    ClaudeMcp,
+    GeminiInstructions,
+    GeminiSkill,
+    GeminiMcp,
+    OpenCodeInstructions,
+    OpenCodeSkill,
+    OpenCodeMcp,
+    OpenClawInstructions,
+    OpenClawSkill,
+    HermesSkill,
+    PiInstructions,
+    PiSkill,
+    OmpInstructions,
+    OmpSkill,
+    CopilotInstructions,
+    CopilotSkill,
+    CopilotMcp,
+    DetectedAgents,
+    DetectedMcp,
+    DetectedSkill,
 }
 #[derive(Deserialize)]
 pub struct Request {
     kind: Kind,
+    harness: Option<String>,
     name: Option<String>,
     content: Option<String>,
     original: Option<String>,
@@ -171,22 +194,117 @@ fn save(path: &Path, before: &str, after: &str) -> Result<Option<PathBuf>, Strin
     result.map(|_| backup)
 }
 
+// For less standardized harnesses, offer only conventional files already present.
+fn discovery_roots() -> Vec<(String, PathBuf)> {
+    use crate::harnesses as h;
+    let mut roots = Vec::new();
+    for (id, config) in [
+        ("Grok", h::grok_config_path()),
+        ("Kimi", h::kimi_config_path()),
+        ("MCode", h::mcode_config_path()),
+        ("Antigravity", h::agy_config_path()),
+        ("ZCode", h::zcode_provider_config_path()),
+        ("DeepSeek", crate::config::deepseek_config_path()),
+    ] {
+        if let Some(dir) = config.parent() {
+            roots.push((id.to_owned(), dir.to_owned()));
+        }
+    }
+    roots.push(("CodeBuddy".into(), h::codebuddy_dir()));
+    for (id, dirs) in [
+        ("Qoder", h::qoder_dirs()),
+        ("WorkBuddy", h::workbuddy_dirs()),
+    ] {
+        for (index, dir) in dirs.into_iter().enumerate() {
+            roots.push((format!("{id}-{}", index + 1), dir));
+        }
+    }
+    roots
+}
+
 fn handle(codex: &Path, shared: &Path, req: Request) -> Result<Value, String> {
     let _lock = WRITER.lock().map_err(|_| "Editor unavailable")?;
     let kind = req.kind;
-    let root = if kind == Kind::SharedSkill {
-        shared
-    } else {
-        codex
+    let home = crate::config::home_dir();
+    let root = match kind {
+        Kind::DetectedAgents | Kind::DetectedMcp | Kind::DetectedSkill => {
+            discovery_roots()
+                .into_iter()
+                .find(|(id, _)| Some(id.as_str()) == req.harness.as_deref())
+                .ok_or("Unknown harness.")?
+                .1
+        }
+        Kind::SharedSkill => shared.to_owned(),
+        Kind::ClaudeInstructions | Kind::ClaudeSkill => home.join(".claude"),
+        Kind::ClaudeMcp => home,
+        Kind::GeminiInstructions | Kind::GeminiSkill | Kind::GeminiMcp => home.join(".gemini"),
+        Kind::OpenCodeInstructions | Kind::OpenCodeSkill | Kind::OpenCodeMcp => {
+            crate::config::opencode_config_path()
+                .parent()
+                .unwrap()
+                .to_owned()
+        }
+        Kind::OpenClawInstructions | Kind::OpenClawSkill => {
+            let parent = home.join(".openclaw");
+            regular(&parent)?;
+            parent.join("workspace")
+        }
+        Kind::HermesSkill => crate::harnesses::hermes_config_path()
+            .parent()
+            .unwrap()
+            .to_owned(),
+        Kind::PiInstructions | Kind::PiSkill => crate::harnesses::pi_agent_dir(),
+        Kind::OmpInstructions | Kind::OmpSkill => crate::harnesses::omp_agent_dir(),
+        Kind::CopilotInstructions | Kind::CopilotSkill | Kind::CopilotMcp => {
+            crate::harnesses::copilot_dir()
+        }
+        _ => codex.to_owned(),
     };
-    regular(root)?;
+    regular(&root)?;
+    let json_section = match kind {
+        Kind::ClaudeMcp | Kind::GeminiMcp | Kind::CopilotMcp | Kind::DetectedMcp => {
+            Some("mcpServers")
+        }
+        Kind::OpenCodeMcp => Some("mcp"),
+        _ => None,
+    };
+    let skill = matches!(
+        kind,
+        Kind::SharedSkill
+            | Kind::Skill
+            | Kind::ClaudeSkill
+            | Kind::GeminiSkill
+            | Kind::OpenCodeSkill
+            | Kind::PiSkill
+            | Kind::OmpSkill
+            | Kind::CopilotSkill
+            | Kind::OpenClawSkill
+            | Kind::HermesSkill
+            | Kind::DetectedSkill
+    );
     let path = match kind {
-        Kind::Agents => root.join("AGENTS.md"),
+        Kind::Agents
+        | Kind::DetectedAgents
+        | Kind::OpenClawInstructions
+        | Kind::OpenCodeInstructions
+        | Kind::PiInstructions
+        | Kind::OmpInstructions => root.join("AGENTS.md"),
+        Kind::ClaudeInstructions => root.join("CLAUDE.md"),
+        Kind::GeminiInstructions => root.join("GEMINI.md"),
+        Kind::CopilotInstructions => root.join("copilot-instructions.md"),
+        Kind::ClaudeMcp => root.join(".claude.json"),
+        Kind::CopilotMcp => root.join("mcp-config.json"),
+        Kind::DetectedMcp => root.join("mcp.json"),
+        Kind::GeminiMcp => root.join("settings.json"),
+        Kind::OpenCodeMcp => crate::config::opencode_config_path(),
         Kind::Override => root.join("AGENTS.override.md"),
         Kind::Mcp => root.join("config.toml"),
-        Kind::SharedSkill | Kind::Skill => {
+        _ => {
             let dir = root.join("skills");
             let exists = regular(&dir)?;
+            if kind == Kind::DetectedSkill && !exists {
+                return Err("No skills directory in this harness.".into());
+            }
             let Some(name) = req.name else {
                 let mut names = vec![];
                 if exists {
@@ -211,8 +329,26 @@ fn handle(codex: &Path, shared: &Path, req: Request) -> Result<Value, String> {
             dir.join(name).join("SKILL.md")
         }
     };
+    if matches!(kind, Kind::DetectedAgents | Kind::DetectedMcp) && !regular(&path)? {
+        return Err("File no longer exists.".into());
+    }
     let before = load(&path)?;
-    let visible = if kind == Kind::Mcp {
+    // Expose only the editable MCP object. Other settings may contain credentials.
+    let mut json_doc = if json_section.is_some() && !before.trim().is_empty() {
+        serde_json::from_str::<Value>(before.trim_start_matches('\u{feff}'))
+            .map_err(|_| "Expected strict JSON. Edit commented configurations in the harness.")?
+    } else {
+        json!({})
+    };
+    if kind == Kind::DetectedMcp && !json_doc["mcpServers"].is_object() {
+        return Err("This MCP format is unsupported.".into());
+    }
+    let visible = if let Some(key) = json_section {
+        if !json_doc.is_object() {
+            return Err("Expected a JSON object.".into());
+        }
+        serde_json::to_string_pretty(json_doc.get(key).unwrap_or(&json!({}))).unwrap()
+    } else if kind == Kind::Mcp {
         mcp_only(&document(&before)?).to_string()
     } else {
         before.clone()
@@ -223,7 +359,7 @@ fn handle(codex: &Path, shared: &Path, req: Request) -> Result<Value, String> {
     if req.original.as_deref() != Some(visible.as_str()) {
         return Err("File changed. Reload before saving.".into());
     }
-    if matches!(kind, Kind::Skill | Kind::SharedSkill) {
+    if skill {
         let normalized = content.replace("\r\n", "\n");
         let meta = normalized
             .strip_prefix("---\n")
@@ -237,13 +373,26 @@ fn handle(codex: &Path, shared: &Path, req: Request) -> Result<Value, String> {
             return Err("Skill front matter needs a name and description.".into());
         }
     }
-    let after = if kind == Kind::Mcp {
+    let after = if let Some(key) = json_section {
+        let servers: Value =
+            serde_json::from_str(&content).map_err(|_| "Enter a JSON object of MCP servers.")?;
+        if !servers
+            .as_object()
+            .is_some_and(|s| s.values().all(Value::is_object))
+        {
+            return Err("Each MCP server must be a JSON object.".into());
+        }
+        json_doc[key] = servers;
+        format!("{}\n", serde_json::to_string_pretty(&json_doc).unwrap())
+    } else if kind == Kind::Mcp {
         merge_mcp(&before, &content)?
     } else {
         content
     };
     let backup = save(&path, &before, &after)?;
-    let visible = if kind == Kind::Mcp {
+    let visible = if let Some(key) = json_section {
+        serde_json::to_string_pretty(&json_doc[key]).unwrap()
+    } else if kind == Kind::Mcp {
         mcp_only(&document(&after)?).to_string()
     } else {
         after
@@ -313,7 +462,17 @@ pub async fn manifest() -> Json<Value> {
         scan_root(&codex, &mut entries, &mut skills, &mut agents, &mut mcp);
         scan_root(&shared, &mut entries, &mut skills, &mut agents, &mut mcp);
         entries.sort();
-        json!({"ok":true,"agents_md":agents,"mcp_configs":mcp,"skills_directories":skills,"entries":entries})
+        let mut detected = Vec::new();
+        for (id, dir) in discovery_roots() {
+            if regular(&dir) != Ok(true) { continue; }
+            for (name,kind) in [("AGENTS.md","detected_agents"),("mcp.json","detected_mcp"),("skills","detected_skill")] {
+                let path = dir.join(name);
+                if regular(&path) == Ok(true) && (if kind == "detected_skill" { path.is_dir() } else { path.is_file() }) {
+                    detected.push(json!({"harness":id,"kind":kind,"name":name}));
+                }
+            }
+        }
+        json!({"detected":detected,"ok":true,"agents_md":agents,"mcp_configs":mcp,"skills_directories":skills,"entries":entries})
     }).await;
     Json(result.unwrap_or_else(|_| json!({"ok":false,"message":"Workspace scan failed."})))
 }
@@ -346,6 +505,7 @@ mod tests {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let request = |value: &str, original: &str| Request {
             kind: Kind::Agents,
+            harness: None,
             name: None,
             content: Some(value.into()),
             original: Some(original.into()),

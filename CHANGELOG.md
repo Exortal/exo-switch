@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Restore provider and model instructions and provider multi-select actions from PR #4.
+- Preview custom provider imports from 9Router and OmniRoute and import Claude Code session credentials.
+- Edit additional harness workspaces, resolve local marketplace entries, and configure a local sub2api gateway.
+- Configure redaction categories, tool handling, Stealth key pinning and activation probes.
+- Carry JSON output schemas, tool choices and supported image parts across protocol bridges.
+
 ## v2.0.3 | 2026-12-26 | Bulletproof Auto-Update, Security & Full-Stack Polish
 
 Delivers a completely rebuilt SHA-256 verified auto-update pipeline for Windows (Installer & Portable) and Linux x64, along with comprehensive proxy, wire-adapter, CC Switch, Dubias, Linux, and UI hardening.

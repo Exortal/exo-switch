@@ -2335,10 +2335,8 @@ async fn forward(
         &state.client
     };
     if session.is_some()
-        && (!matches!(
-            clean_sub.trim_end_matches('/'),
-            "responses" | "chat/completions"
-        ) || (primary_pid == crate::auth_import::CODEX
+        && (!(matches!(clean_sub.trim_end_matches('/'), "responses" | "chat/completions")
+            || (primary_pid == crate::auth_import::ANTHROPIC && clean_sub == "messages")) || (primary_pid == crate::auth_import::CODEX
             && (!is_stream || clean_sub.trim_end_matches('/') != "responses")))
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Session imports are for inference only. Codex OAuth requires streaming Responses."}}))).into_response();
@@ -2544,6 +2542,21 @@ async fn forward(
         } else {
             (selected_model.clone(), shaped_raw.clone())
         };
+        let mut unnoted_body = req_body.clone();
+        let with_notes = |body: Bytes, requested: &str, sent: &str| {
+            if track_inference {
+                if let Some(notes) = crate::agents_md::compose(entry, requested, sent) {
+                    let text =
+                        crate::privacy::Guard::from_config(&cfg_snap).protect_note(notes.text);
+                    let format = crate::agents_md::WireFormat::from_subpath(clean_sub);
+                    if let Some(updated) = crate::agents_md::inject(&body, format, &text) {
+                        return updated;
+                    }
+                }
+            }
+            body
+        };
+        req_body = with_notes(req_body, &selected_model, &sent_model);
         let mut base_body = req_body.clone();
 
         let is_gemini_provider = crate::wire::native_path("models", entry);
@@ -2613,10 +2626,14 @@ async fn forward(
 
         // Session consent changes credential selection, not protocol negotiation,
         // probes, request shaping or any other strict-mode behavior.
-        let pin_key = if session.is_some() { !cfg_snap.sessions.rotates(cand_pid) } else { entry.stealth_mode };
+        let pin_key = if session.is_some() {
+            !cfg_snap.sessions.rotates(cand_pid)
+        } else {
+            entry.stealth_mode && entry.stealth_pin_key
+        };
         let max_retries = if is_failover {
             0
-        } else if session.is_some() && !pin_key {
+        } else if !pin_key && (session.is_some() || entry.stealth_mode) {
             base_max_retries.min(keys.len().saturating_sub(1).max(1))
         } else if entry.stealth_mode {
             1
@@ -2632,7 +2649,7 @@ async fn forward(
         let mut provider_failed = false;
         let max_429_hits: u32 = if is_failover {
             0
-        } else if session.is_some() && !pin_key {
+        } else if !pin_key && (session.is_some() || entry.stealth_mode) {
             max_retries as u32
         } else if entry.stealth_mode {
             1
@@ -2879,6 +2896,9 @@ async fn forward(
                                 if changed {
                                     stripped_compat = true;
                                     req_body = cleaned.clone();
+                                    unnoted_body =
+                                        strip_stateless_responses_fields(&unnoted_body, strip_prev)
+                                            .0;
                                     base_body = cleaned;
                                     trace_line(&format!(
                                         "COMPAT_STRIP    | pid={:<11} | stripped stateless-unsupported fields and retrying",
@@ -2898,13 +2918,16 @@ async fn forward(
                                     || err_lower.contains("paused"))
                             {
                                 used_fallback = true;
-                                let rewritten = rewrite_request_model(&base_body, &fallback_model);
+                                let rewritten =
+                                    rewrite_request_model(&unnoted_body, &fallback_model);
                                 let (mapped_m, mapped_b) = maybe_append_free_suffix(
                                     &base_url,
                                     entry,
                                     &fallback_model,
                                     rewritten,
                                 );
+                                let mapped_b = with_notes(mapped_b, &fallback_model, &mapped_m);
+                                base_body = mapped_b.clone();
                                 sent_model = mapped_m;
                                 req_body = match bridge_mode {
                                     BridgeMode::Chat => {
@@ -3985,6 +4008,8 @@ async fn forward(
                         if changed {
                             stripped_compat = true;
                             req_body = cleaned.clone();
+                            unnoted_body =
+                                strip_stateless_responses_fields(&unnoted_body, strip_prev).0;
                             base_body = cleaned;
                             continue;
                         }
@@ -4000,9 +4025,11 @@ async fn forward(
                             || err_lower.contains("paused"))
                     {
                         used_fallback = true;
-                        let rewritten = rewrite_request_model(&base_body, &fallback_model);
+                        let rewritten = rewrite_request_model(&unnoted_body, &fallback_model);
                         let (mapped_m, mapped_b) =
                             maybe_append_free_suffix(&base_url, entry, &fallback_model, rewritten);
+                        let mapped_b = with_notes(mapped_b, &fallback_model, &mapped_m);
+                        base_body = mapped_b.clone();
                         sent_model = mapped_m;
                         req_body = match bridge_mode {
                             BridgeMode::Chat => {
