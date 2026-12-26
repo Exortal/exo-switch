@@ -549,8 +549,12 @@ fn upsert_provider(
                 extra_headers: extracted.extra_headers,
                 protocol: extracted.protocol,
                 mirror_urls: clean_mirrors,
+                agents_md: Default::default(),
+                model_agents_md: Default::default(),
                 user_agent: String::new(),
                 stealth_mode: true,
+                stealth_pin_key: true,
+                stealth_skip_probes: true,
             },
         );
         summary.imported_providers += 1;
@@ -1008,6 +1012,81 @@ pub fn import_from_cc_switch_json(
     Ok(summary)
 }
 
+/// Native 9Router Settings/Database and OmniRoute legacy JSON exports.
+pub fn import_from_router_json(cfg: &mut ProxyConfig, payload: &Value) -> Result<Value, String> {
+    let nodes = payload["providerNodes"]
+        .as_array()
+        .ok_or("Expected a providerNodes array.")?;
+    let connections = payload["providerConnections"]
+        .as_array()
+        .ok_or("Expected a providerConnections array.")?;
+    if nodes.len() > 1000 || connections.len() > 10000 {
+        return Err("Router export is too large.".into());
+    }
+    let mut imported = 0;
+    let mut skipped = 0;
+    let mut keys_added = 0;
+    let mut unmatched = connections.len();
+    let mut ids = HashSet::new();
+    for node in nodes {
+        let Some(raw_id) = node["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+            skipped += 1;
+            continue;
+        };
+        if !ids.insert(raw_id) {
+            return Err("Duplicate provider node ID. Nothing imported.".into());
+        }
+        let Some(base) = node["baseUrl"].as_str().and_then(import_base) else {
+            skipped += 1;
+            continue;
+        };
+        let protocol = match (node["type"].as_str(), node["apiType"].as_str()) {
+            (Some("openai-compatible"), Some("chat")) => "chat_completions",
+            (Some("openai-compatible"), Some("responses")) => "responses",
+            (Some("anthropic-compatible"), _) => "anthropic",
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let id = format!("router-{}", sanitize_pid(raw_id));
+        if cfg.providers.contains_key(&id) {
+            skipped += 1;
+            continue;
+        }
+        let mut keys = Vec::new();
+        for conn in connections
+            .iter()
+            .filter(|c| c["provider"].as_str() == Some(raw_id))
+        {
+            if conn["isActive"] == false || conn["authType"] != "apikey" {
+                continue;
+            }
+            if let Some(key) = conn["apiKey"]
+                .as_str()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                if !keys.iter().any(|k| k == key) {
+                    keys.push(key.to_owned());
+                }
+                unmatched -= 1;
+            }
+        }
+        keys_added += keys.len();
+        let entry = serde_json::from_value(json!({
+            "name":node["name"].as_str().unwrap_or(raw_id), "base_url":base,
+            "protocol":protocol, "keys":keys, "sub":"Router JSON import"
+        }))
+        .map_err(|_| "Invalid provider node.")?;
+        cfg.providers.insert(id, entry);
+        imported += 1;
+    }
+    Ok(
+        json!({"ok":true,"imported":imported,"skipped":skipped,"keys":keys_added,"unmatched":unmatched}),
+    )
+}
+
 pub fn export_cc_switch_json(cfg: &ProxyConfig, include_keys: bool) -> Value {
     let failover_set: HashSet<&str> = cfg.failover_queue.iter().map(|s| s.as_str()).collect();
     let mut ids: Vec<&String> = cfg.providers.keys().collect();
@@ -1260,6 +1339,27 @@ mod tests {
     }
 
     #[test]
+    fn router_backup_joins_only_explicit_active_api_connections() {
+        let mut cfg = ProxyConfig::default();
+        let data = json!({"providerNodes":[{"id":"custom","type":"openai-compatible","apiType":"responses","baseUrl":"https://example.test/relay","name":"Example"}],
+            "providerConnections":[{"provider":"custom","authType":"apikey","apiKey":"fixture-only"},{"provider":"other","authType":"apikey","apiKey":"other-key"},{"provider":"custom","authType":"oauth","accessToken":"private-session"}],
+            "apiKeys":[{"key":"downstream-only"}]});
+        let report = import_from_router_json(&mut cfg, &data).unwrap();
+        assert_eq!(
+            (report["imported"].as_u64(), report["unmatched"].as_u64()),
+            (Some(1), Some(2))
+        );
+        let entry = &cfg.providers["router-custom"];
+        assert_eq!(entry.keys, ["fixture-only"]);
+        assert_eq!(entry.base_url, "https://example.test/relay");
+        assert_eq!(entry.protocol, "responses");
+        assert_eq!(
+            import_from_router_json(&mut cfg, &data).unwrap()["imported"],
+            0
+        );
+    }
+
+    #[test]
     fn a_shared_id_never_mixes_keys() {
         let mut cfg = ProxyConfig::default();
         cfg.providers.clear();
@@ -1376,8 +1476,12 @@ mod tests {
                     extra_headers: BTreeMap::new(),
                     protocol: proto.to_string(),
                     mirror_urls: Vec::new(),
+                    agents_md: Default::default(),
+                    model_agents_md: Default::default(),
                     user_agent: String::new(),
                     stealth_mode: true,
+                    stealth_pin_key: true,
+                    stealth_skip_probes: true,
                 },
             );
         }

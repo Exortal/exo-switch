@@ -384,7 +384,11 @@ pub fn to_responses(body: &[u8], model: &str, stream: bool) -> Option<Bytes> {
         }
         // A schema the answer has to fit.
         let json_wanted = s(cfg.get("responseMimeType")).is_some_and(|m| m.contains("json"));
-        match cfg.get("responseSchema").filter(|v| v.is_object()) {
+        match cfg
+            .get("responseJsonSchema")
+            .or_else(|| cfg.get("responseSchema"))
+            .filter(|v| v.is_object())
+        {
             Some(schema) => {
                 out.insert(
                     "text".to_string(),
@@ -621,6 +625,18 @@ pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
                 .cloned()
                 .unwrap_or_default(),
         );
+    }
+    match req.pointer("/text/format/type").and_then(Value::as_str) {
+        Some("json_schema") => {
+            if let Some(schema) = req.pointer("/text/format/schema").filter(|s| s.is_object()) {
+                generation.insert("responseMimeType".into(), json!("application/json"));
+                generation.insert("responseJsonSchema".into(), schema.clone());
+            }
+        }
+        Some("json_object") => {
+            generation.insert("responseMimeType".into(), json!("application/json"));
+        }
+        _ => {}
     }
     if !generation.is_empty() {
         out.insert("generationConfig".to_string(), Value::Object(generation));

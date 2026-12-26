@@ -216,6 +216,10 @@ pub struct ProviderEntry {
     /// Optional mirror base URLs for multi-mirror speedtest
     #[serde(default)]
     pub mirror_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agents_md: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_agents_md: BTreeMap<String, String>,
     /// Optional User-Agent override sent to this provider. Blank preserves the
     /// client UA when available and otherwise uses a harness-compatible default.
     #[serde(default)]
@@ -223,6 +227,10 @@ pub struct ProviderEntry {
     /// Stealth / Strict Passthrough mode (ON by default for all providers: no auto cross-protocol bridging, no multi-key polling, no synthetic activation probes).
     #[serde(default = "default_true")]
     pub stealth_mode: bool,
+    #[serde(default = "default_true")]
+    pub stealth_pin_key: bool,
+    #[serde(default = "default_true")]
+    pub stealth_skip_probes: bool,
 }
 
 fn default_accent() -> String {
@@ -271,6 +279,8 @@ pub struct ProxyConfig {
     /// Optional outbound secret/API-key redaction before sending prompts to third-party relays.
     #[serde(default)]
     pub privacy_filter_enabled: bool,
+    #[serde(default)]
+    pub privacy_policy: crate::privacy::Policy,
     /// Rotate prompt cache affinity on Responses requests (best effort).
     #[serde(default)]
     pub decacher_enabled: bool,
@@ -359,6 +369,7 @@ impl Default for ProxyConfig {
             circuit_failure_threshold: default_circuit_threshold(),
             circuit_cooldown_seconds: default_circuit_cooldown(),
             privacy_filter_enabled: false,
+            privacy_policy: Default::default(),
             decacher_enabled: false,
             update_repo: String::new(),
             blocked_models: Vec::new(),

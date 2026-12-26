@@ -35,6 +35,7 @@ const ICON = {
   bolt: '<path d="M13 3 5 13.500h6L10.500 21 19 10.500h-6z"/>',
   retry: '<path d="M19.500 12a7.500 7.500 0 1 1-2.300-5.400M19.500 3.500v4h-4"/>',
   chevron: '<path d="m7 10 5 5 5-5"/>',
+  select: '<path d="m3.500 6.200 1.600 1.600 2.600-2.600"/><path d="m3.500 15.700 1.600 1.600 2.600-2.600"/><path d="M11.500 6.500h9M11.500 16h9"/>',
 };
 const icon = (name, size = 16) =>
   `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name]}</svg>`;
@@ -238,6 +239,94 @@ const BranchedMenu = (() => {
   }
   return { render, select, toggle };
 })();
+
+/* ---------- Batch: scan, test or remove several providers at once ---------- */
+const Batch = {
+  on: false,
+  picked: new Set(),
+  // What is ticked and still exists, in the order it was ticked.
+  ids() { return [...this.picked].filter((pid) => S.providers.some((p) => p.id === pid)); },
+  has(pid) { return this.picked.has(pid); },
+  toggle() { if (this.on) this.leave(); else this.enter(); },
+  enter() {
+    this.on = true;
+    document.querySelector('.sidebar').classList.add('picking');
+    byId('btnSelect').setAttribute('aria-pressed', 'true');
+    renderProviderList();
+    this.sync();
+    toast('Tick providers, then scan, test or remove them together');
+  },
+  leave() {
+    if (!this.on) return;
+    this.on = false;
+    this.picked.clear();
+    document.querySelector('.sidebar').classList.remove('picking');
+    byId('btnSelect').setAttribute('aria-pressed', 'false');
+    renderProviderList();
+  },
+  // Lets go of providers that are gone, then recounts what is ticked.
+  sync() {
+    for (const pid of this.picked) if (!S.providers.some((p) => p.id === pid)) this.picked.delete(pid);
+    const n = this.ids().length;
+    setText(byId('batchCount'), n === 0 ? 'Nothing ticked' : n === 1 ? '1 provider' : `${n} providers`);
+    for (const id of ['btnBatchScan', 'btnBatchTest', 'btnBatchRemove']) byId(id).disabled = n === 0;
+    const listed = [...document.querySelectorAll('#providerList .prow')];
+    setText(byId('btnBatchAll'), listed.length && listed.every((row) => this.picked.has(row.dataset.pid)) ? 'Clear' : 'All listed');
+    byId('btnBatchAll').disabled = !listed.length;
+  },
+  flip(pid) {
+    if (!pid) return;
+    if (!this.picked.delete(pid)) this.picked.add(pid);
+    const on = this.picked.has(pid);
+    const row = document.querySelector(`#providerList .prow[data-pid="${CSS.escape(pid)}"]`);
+    if (row) { row.classList.toggle('picked', on); row.setAttribute('aria-checked', on); }
+    this.sync();
+  },
+  // Ticks what the search and filter leave in the list; unticks when all of it is ticked.
+  pickListed() {
+    const listed = [...document.querySelectorAll('#providerList .prow')];
+    const clear = listed.length && listed.every((row) => this.picked.has(row.dataset.pid));
+    for (const row of listed) {
+      if (clear) this.picked.delete(row.dataset.pid); else this.picked.add(row.dataset.pid);
+    }
+    renderProviderList();
+  },
+  async scan() {
+    const n = (await this.each((pid) => fetch('/_api/scan/' + encodeURIComponent(pid), { method: 'POST' }))).length;
+    if (n) toast(`Scanning ${n} ${n === 1 ? 'catalog' : 'catalogs'}...`);
+  },
+  // Each provider's own switch: one that is being tested is stopped instead.
+  async test() {
+    const flips = await this.each(async (pid) => {
+      const r = await fetch('/_api/test-provider/' + encodeURIComponent(pid), { method: 'POST' });
+      return !!(await r.json().catch(() => ({}))).testing;
+    });
+    const n = flips.length;
+    if (!n) return;
+    const started = flips.filter(Boolean).length;
+    toast(`Live test ${started ? `started on ${started} of ${n}` : `stopped on ${n}`} ${n === 1 ? 'provider' : 'providers'}`);
+  },
+  async remove() {
+    const chosen = this.ids();
+    const names = chosen.map((pid) => (S.providers.find((p) => p.id === pid) || {}).name || pid);
+    if (!names.length) return;
+    const shown = names.slice(0, 4).join(', ') + (names.length > 4 ? ', …' : '');
+    const what = names.length === 1 ? `provider '${shown}'` : `these ${names.length} providers: ${shown}`;
+    if (!confirm(`Remove ${what}? You can restore presets anytime in Wiring & Engine.`)) return;
+    const gone = await this.each(async (pid) => (await fetch('/_api/provider/' + encodeURIComponent(pid), { method: 'DELETE' })).ok);
+    const n = gone.filter(Boolean).length;
+    if (chosen.includes(selectedPid)) { selectedPid = ''; hideToolResult(); }
+    this.leave();
+    toast(n ? `Removed ${n} ${n === 1 ? 'provider' : 'providers'}` : 'Nothing was removed');
+    fetchState();
+  },
+  // Runs `act` on every ticked provider; one that fails does not hold up the others.
+  async each(act) {
+    return Promise.all(this.ids().map((pid) => act(pid).catch(() => false)));
+  },
+};
+byId('btnSelect').innerHTML = icon('select');
+byId('btnSelect').setAttribute('aria-label', 'Select providers');
 
 /* ---------- Key field: masked input, hold to reveal, copy ---------- */
 const KeyField = {

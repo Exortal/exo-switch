@@ -464,6 +464,29 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
                     _ => {
                         let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
                         let mapped_role = if role == "developer" { "system" } else { role };
+                        if role == "user" {
+                            if let Some(parts) = item["content"]
+                                .as_array()
+                                .filter(|parts| parts.iter().any(|p| p["type"] == "input_image"))
+                            {
+                                let parts: Vec<_> = parts
+                                    .iter()
+                                    .filter_map(|p| {
+                                        if p["type"] == "input_image" {
+                                            let mut image = json!({"url":p["image_url"].as_str()?});
+                                            if let Some(detail) = p["detail"].as_str() {
+                                                image["detail"] = json!(detail);
+                                            }
+                                            Some(json!({"type":"image_url","image_url":image}))
+                                        } else {
+                                            Some(json!({"type":"text","text":p["text"].as_str()?}))
+                                        }
+                                    })
+                                    .collect();
+                                messages.push(json!({"role":"user","content":parts}));
+                                continue;
+                            }
+                        }
                         let text = item
                             .get("content")
                             .map(flatten_content_to_text)
@@ -511,6 +534,22 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
             out.insert("temperature".into(), temp.clone());
         }
     }
+    if let Some(format) = parsed.pointer("/text/format") {
+        match format["type"].as_str() {
+            Some("json_schema") => {
+                let mut schema = format.as_object()?.clone();
+                schema.remove("type");
+                out.insert(
+                    "response_format".into(),
+                    json!({"type":"json_schema","json_schema":schema}),
+                );
+            }
+            Some("json_object" | "text") => {
+                out.insert("response_format".into(), format.clone());
+            }
+            _ => {}
+        }
+    }
     if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
         let mut chat_tools = Vec::new();
         for t in tools {
@@ -556,6 +595,19 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
         }
         if !chat_tools.is_empty() {
             out.insert("tools".into(), Value::Array(chat_tools));
+            if let Some(choice) = obj.get("tool_choice") {
+                if choice.is_string() {
+                    out.insert("tool_choice".into(), choice.clone());
+                } else if choice["type"] == "function" && choice["name"].is_string() {
+                    out.insert(
+                        "tool_choice".into(),
+                        json!({"type":"function","function":{"name":choice["name"]}}),
+                    );
+                }
+            }
+            if let Some(parallel) = obj.get("parallel_tool_calls").and_then(Value::as_bool) {
+                out.insert("parallel_tool_calls".into(), json!(parallel));
+            }
         }
     }
 
@@ -1094,6 +1146,33 @@ fn push_anthropic_block(messages: &mut Vec<Value>, role: &str, block: Value) {
     messages.push(json!({ "role": role, "content": [block] }));
 }
 
+fn anthropic_content_part(part: &Value) -> Option<Value> {
+    match part["type"].as_str()? {
+        "input_text" | "output_text" | "text" => {
+            Some(json!({"type":"text","text":part["text"].as_str()?}))
+        }
+        "input_image" | "input_file" => {
+            let image = part["type"] == "input_image";
+            let url = if image {
+                part["image_url"].as_str()?
+            } else {
+                part["file_data"]
+                    .as_str()
+                    .or_else(|| part["file_url"].as_str())?
+            };
+            let source = if let Some((mime, bytes)) = crate::wire::split_data_url(url) {
+                json!({"type":"base64","media_type":mime,"data":bytes})
+            } else if url.starts_with("https://") || url.starts_with("http://") {
+                json!({"type":"url","url":url})
+            } else {
+                return None;
+            };
+            Some(json!({"type":if image { "image" } else { "document" }, "source":source}))
+        }
+        _ => None,
+    }
+}
+
 pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
     let parsed: Value = serde_json::from_slice(body).ok()?;
     let obj = parsed.as_object()?;
@@ -1157,24 +1236,30 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
                             .get("call_id")
                             .and_then(|v| v.as_str())
                             .unwrap_or("toolu_0");
-                        let out_str = item
-                            .get("output")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| {
-                                item.get("output")
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_default()
-                            });
+                        let output = &item["output"];
+                        let content = match output.as_array() {
+                            Some(parts) => Value::Array(
+                                parts.iter().filter_map(anthropic_content_part).collect(),
+                            ),
+                            None => output.clone(),
+                        };
                         push_anthropic_block(
                             &mut messages,
                             "user",
-                            json!({ "type": "tool_result", "tool_use_id": call_id, "content": out_str }),
+                            json!({ "type": "tool_result", "tool_use_id": call_id, "content": content }),
                         );
                     }
                     "reasoning" => {}
                     _ => {
                         let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                        if role == "user" {
+                            if let Some(parts) = item["content"].as_array() {
+                                for block in parts.iter().filter_map(anthropic_content_part) {
+                                    push_anthropic_block(&mut messages, role, block);
+                                }
+                                continue;
+                            }
+                        }
                         let text = item
                             .get("content")
                             .map(flatten_content_to_text)
@@ -1324,9 +1409,39 @@ pub fn responses_to_anthropic_messages(body: &[u8]) -> Option<Bytes> {
         }
         if !anth_tools.is_empty() {
             out.insert("tools".into(), Value::Array(anth_tools));
+            let mut choice = match obj.get("tool_choice") {
+                Some(Value::String(mode)) if mode == "required" => json!({"type":"any"}),
+                Some(Value::String(mode)) if mode == "none" || mode == "auto" => {
+                    json!({"type":mode})
+                }
+                Some(c) if c["type"] == "function" && c["name"].is_string() => {
+                    json!({"type":"tool","name":c["name"]})
+                }
+                _ => Value::Null,
+            };
+            if let Some(parallel) = obj.get("parallel_tool_calls").and_then(Value::as_bool) {
+                if choice.is_null() {
+                    choice = json!({"type":"auto"});
+                }
+                if choice["type"] != "none" {
+                    choice["disable_parallel_tool_use"] = json!(!parallel);
+                }
+            }
+            if !choice.is_null() {
+                out.insert("tool_choice".into(), choice);
+            }
         }
     }
 
+    if parsed.pointer("/text/format/type").and_then(Value::as_str) == Some("json_schema") {
+        if let Some(schema) = parsed
+            .pointer("/text/format/schema")
+            .filter(|s| s.is_object())
+        {
+            out.entry("output_config").or_insert_with(|| json!({}))["format"] =
+                json!({"type":"json_schema","schema":schema});
+        }
+    }
     out.insert("messages".into(), Value::Array(messages));
     serde_json::to_vec(&Value::Object(out))
         .ok()

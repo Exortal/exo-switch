@@ -31,28 +31,40 @@ fn stable_marker(secret: &str) -> String {
     format!("{PREFIX}{}]]", &digest[..32])
 }
 
-/// Cheap pre-filter before running 9 regex engines on every JSON string.
-#[inline]
-fn may_contain_sensitive(text: &str) -> bool {
-    let b = text.as_bytes();
-    if b.len() < 6 {
-        return false;
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub credentials: bool,
+    pub email: bool,
+    pub ip: bool,
+    pub labeled_names: bool,
+    pub tool_results: bool,
+    pub tool_arguments: bool,
+    pub restore_display: bool,
+    pub restore_tool_arguments: bool,
+    pub restore_file_content: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            credentials: true,
+            email: true,
+            ip: true,
+            labeled_names: true,
+            tool_results: true,
+            tool_arguments: true,
+            restore_display: true,
+            restore_tool_arguments: false,
+            restore_file_content: true,
+        }
     }
-    b.contains(&b'@')
-        || text.contains("sk-")
-        || text.contains("gh")
-        || text.contains("github_pat_")
-        || text.contains("AIza")
-        || text.contains("AKIA")
-        || text.contains("xox")
-        || text.contains("eyJ")
-        || text.contains("PRIVATE KEY")
-        || b.windows(6).any(|w| w.eq_ignore_ascii_case(b"bearer"))
 }
 
 #[derive(Default)]
 pub struct Guard {
     enabled: bool,
+    policy: Policy,
     originals: HashMap<String, String>,
     markers: HashMap<String, String>,
     pub hits: usize,
@@ -63,8 +75,18 @@ impl Guard {
     pub fn from_config(cfg: &crate::config::ProxyConfig) -> Self {
         Self {
             enabled: cfg.privacy_filter_enabled,
+            policy: cfg.privacy_policy.clone(),
             ..Default::default()
         }
+    }
+
+    pub fn protect_note(&mut self, text: String) -> String {
+        if !self.enabled {
+            return text;
+        }
+        let mut value = Value::String(text);
+        self.mask(&mut value);
+        value.as_str().unwrap_or_default().to_owned()
     }
 
     fn mask(&mut self, v: &mut Value) {
@@ -75,6 +97,18 @@ impl Guard {
                 }
             }
             Value::Object(fields) => {
+                let kind = fields.get("type").and_then(Value::as_str).unwrap_or("");
+                let result = matches!(
+                    kind,
+                    "function_call_output" | "custom_tool_call_output" | "tool_result"
+                ) || fields.get("role").and_then(Value::as_str) == Some("tool");
+                if result && !self.policy.tool_results {
+                    return;
+                }
+                let call = matches!(
+                    kind,
+                    "function_call" | "custom_tool_call" | "tool_use" | "function"
+                );
                 let signed = ["thoughtSignature", "thought_signature", "signature"]
                     .iter()
                     .any(|k| fields.contains_key(*k));
@@ -86,8 +120,36 @@ impl Guard {
                         .is_some_and(|k| matches!(k, "base64" | "redacted_thinking"));
                 let before = self.hits;
                 for (key, value) in fields {
-                    if key == "data" && opaque_data {
+                    if (!self.policy.tool_results && key == "functionResponse")
+                        || (!self.policy.tool_arguments
+                            && (key == "functionCall"
+                                || key == "tool_calls"
+                                || (call && matches!(key.as_str(), "input" | "arguments"))))
+                        || (key == "data" && opaque_data)
+                    {
                         continue;
+                    }
+                    if let Value::String(raw) = value {
+                        let key_name = key.to_ascii_lowercase();
+                        let sensitive = (self.policy.credentials
+                            && matches!(
+                                key_name.as_str(),
+                                "password"
+                                    | "passwd"
+                                    | "api_key"
+                                    | "apikey"
+                                    | "access_token"
+                                    | "refresh_token"
+                            ))
+                            || (self.policy.labeled_names
+                                && matches!(
+                                    key_name.as_str(),
+                                    "full_name" | "fullname" | "first_name" | "last_name"
+                                ));
+                        if sensitive && !raw.is_empty() {
+                            *raw = self.remember(raw);
+                            continue;
+                        }
                     }
                     if !matches!(
                         key.as_str(),
@@ -113,7 +175,7 @@ impl Guard {
                 self.signed_conflict |= signed && self.hits != before;
             }
             Value::String(text) => {
-                if !may_contain_sensitive(text) {
+                if text.is_empty() {
                     return;
                 }
                 static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -128,25 +190,66 @@ impl Guard {
                     Regex::new(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+").unwrap(),
                     Regex::new(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,}").unwrap(),
                 ]);
-                for re in patterns {
+                for (index, re) in patterns.iter().enumerate() {
+                    if !(if index == 6 { self.policy.email } else { self.policy.credentials }) { continue; }
                     let result = re.replace_all(text, |caps: &regex::Captures| {
-                        self.hits += 1;
-                        let secret = &caps[0];
-                        if let Some(marker) = self.markers.get(secret) {
-                            return marker.clone();
-                        }
-                        let marker = stable_marker(secret);
-                        self.originals.insert(marker.clone(), secret.to_owned());
-                        self.markers.insert(secret.to_owned(), marker.clone());
-                        marker
+                        self.remember(&caps[0])
                     });
                     if let std::borrow::Cow::Owned(changed) = result {
                         *text = changed
                     }
                 }
+                static IP: OnceLock<Regex> = OnceLock::new();
+                if self.policy.ip && (text.contains('.') || text.contains(':')) {
+                    let ip = IP.get_or_init(|| Regex::new(r"[0-9A-Fa-f:.]+").unwrap());
+                    *text = ip
+                        .replace_all(text, |c: &regex::Captures| {
+                            let raw = &c[0];
+                            let candidate = raw.trim_end_matches('.');
+                            let candidate = match candidate.split_once(':') {
+                                Some((host, port)) if host.parse::<std::net::Ipv4Addr>().is_ok() && port.parse::<u16>().is_ok() => host,
+                                _ => candidate,
+                            };
+                            if candidate.parse::<std::net::IpAddr>().is_ok() {
+                                format!("{}{}", self.remember(candidate), &raw[candidate.len()..])
+                            } else {
+                                raw.to_owned()
+                            }
+                        })
+                        .into_owned();
+                }
+                if self.policy.credentials {
+                    static PASSWORD: OnceLock<Regex> = OnceLock::new();
+                    let re = PASSWORD.get_or_init(|| Regex::new(r#"(?i)\b((?:password|passwd|api[_-]?key|token)["']?\s*[:=]\s*["']?)([^\s"',;{}\[\]]+)"#).unwrap());
+                    *text = re
+                        .replace_all(text, |c: &regex::Captures| {
+                            format!("{}{}", &c[1], self.remember(&c[2]))
+                        })
+                        .into_owned();
+                }
+                if self.policy.labeled_names {
+                    static NAME: OnceLock<Regex> = OnceLock::new();
+                    let re = NAME.get_or_init(|| Regex::new(r#"(?i)\b((?:full[_ ]name|first[_ ]name|last[_ ]name)["']?\s*[:=]\s*["']?|my name is\s+)([\p{L}'-]+(?: [\p{L}'-]+){0,2})"#).unwrap());
+                    *text = re
+                        .replace_all(text, |c: &regex::Captures| {
+                            format!("{}{}", &c[1], self.remember(&c[2]))
+                        })
+                        .into_owned();
+                }
             }
             _ => {}
         }
+    }
+
+    fn remember(&mut self, secret: &str) -> String {
+        self.hits += 1;
+        if let Some(marker) = self.markers.get(secret) {
+            return marker.clone();
+        }
+        let marker = stable_marker(secret);
+        self.originals.insert(marker.clone(), secret.to_owned());
+        self.markers.insert(secret.to_owned(), marker.clone());
+        marker
     }
 
     pub fn protect(&mut self, body: Bytes) -> Result<Bytes, &'static str> {
@@ -202,7 +305,103 @@ impl Guard {
             .into_owned()
     }
 
+    fn file_fields(name: &str) -> &'static [&'static str] {
+        match name {
+            "Write" | "write_file" | "write" => &["content", "text"],
+            "Edit" | "edit_file" | "replace" => &["old_string", "new_string", "oldText", "newText"],
+            _ => &[],
+        }
+    }
+
+    // Only restore text payloads of recognized write/edit tools. Paths and shell commands stay masked.
+    fn file_content(&self, name: &str, args: &mut Value) {
+        if self.policy.restore_tool_arguments {
+            fn restore_values(guard: &Guard, v: &mut Value) {
+                match v {
+                    Value::Object(fields) => {
+                        fields.values_mut().for_each(|v| restore_values(guard, v))
+                    }
+                    Value::Array(values) => {
+                        values.iter_mut().for_each(|v| restore_values(guard, v))
+                    }
+                    Value::String(s) => *s = guard.restore(s),
+                    _ => {}
+                }
+            }
+            restore_values(self, args);
+            return;
+        }
+        if !self.policy.restore_file_content {
+            return;
+        }
+        if name == "apply_patch" {
+            if let Some(Value::String(s)) = args.get_mut("input") {
+                *s = self.restore_patch(s);
+            }
+            return;
+        }
+        for key in Self::file_fields(name) {
+            if let Some(Value::String(s)) = args.get_mut(*key) {
+                *s = self.restore(s);
+            }
+        }
+    }
+
+    fn restore_patch(&self, patch: &str) -> String {
+        patch
+            .split_inclusive('\n')
+            .map(|line| {
+                if line.starts_with(['+', '-', ' ']) {
+                    self.restore(line)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect()
+    }
+
+    fn restore_tool(&self, call: &mut Value) {
+        let name = call["name"].as_str().unwrap_or("").to_string();
+        for field in ["args", "input"] {
+            if let Some(args) = call.get_mut(field) {
+                self.file_content(&name, args);
+            }
+        }
+        if let Some(Value::String(raw)) = call.get_mut("arguments") {
+            if let Ok(mut args) = serde_json::from_str::<Value>(raw) {
+                let before = args.clone();
+                self.file_content(&name, &mut args);
+                if args != before {
+                    *raw = args.to_string();
+                }
+            }
+        }
+    }
+
     fn display(&self, value: &mut Value) {
+        if value["type"] == "custom_tool_call" && value["name"] == "apply_patch" {
+            if self.policy.restore_file_content {
+                if let Some(Value::String(patch)) = value.get_mut("input") {
+                    *patch = self.restore_patch(patch);
+                }
+            }
+            return;
+        }
+        if let Some(call) = value.get_mut("functionCall") {
+            self.restore_tool(call);
+            return;
+        }
+        if matches!(value["type"].as_str(), Some("function_call" | "tool_use")) {
+            self.restore_tool(value);
+            return;
+        }
+        if let Some(calls) = value.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for call in calls {
+                if let Some(f) = call.get_mut("function") {
+                    self.restore_tool(f);
+                }
+            }
+        }
         match value {
             Value::Array(items) => {
                 for item in items {
@@ -248,7 +447,9 @@ impl Guard {
                     }
                 }
             }
-            Value::String(text) if text.contains(PREFIX) => *text = self.restore(text),
+            Value::String(text) if self.policy.restore_display && text.contains(PREFIX) => {
+                *text = self.restore(text)
+            }
             _ => {}
         }
     }
@@ -340,6 +541,8 @@ impl Guard {
 // independently for each response item / content block / choice.
 #[derive(Default)]
 struct Events {
+    // A file edit's JSON string may cross SSE frames. Buffer only recognized calls.
+    file_args: HashMap<String, (String, String)>,
     line: Vec<u8>,
     partial: HashMap<String, (String, Value)>,
     event_header: Vec<u8>,
@@ -355,6 +558,9 @@ impl Events {
         path: &str,
         terminal: bool,
     ) {
+        if !guard.policy.restore_display {
+            return;
+        }
         let Value::String(text) = value else { return };
         let mut current = self.partial.remove(&id).map(|x| x.0).unwrap_or_default();
         current.push_str(text);
@@ -394,6 +600,16 @@ impl Events {
             if !id.starts_with(scope) {
                 return true;
             }
+            if let Some((_, data)) = self.file_args.remove(id) {
+                let pointer = match id.split('/').nth(1) {
+                    Some("a") => "/delta/partial_json",
+                    Some("r") => "/delta",
+                    _ => "/choices/0/delta/tool_calls/0/function/arguments",
+                };
+                if let Some(field) = v.pointer_mut(pointer) {
+                    *field = Value::String(data);
+                }
+            }
             out.push(v.take());
             false
         });
@@ -408,8 +624,149 @@ impl Events {
         }
     }
 
+    fn start_file(&mut self, guard: &Guard, id: String, name: Option<&str>) {
+        if let Some(name) = name.filter(|s| {
+            guard.policy.restore_tool_arguments
+                || *s == "apply_patch"
+                || !Guard::file_fields(s).is_empty()
+        }) {
+            if self.file_args.len() < 128 {
+                self.file_args
+                    .entry(id)
+                    .or_insert_with(|| (name.into(), String::new()));
+            }
+        }
+    }
+
+    fn file_delta(
+        &mut self,
+        guard: &Guard,
+        id: &str,
+        delta: &mut Value,
+        mut template: Value,
+        pointer: &str,
+    ) {
+        let buffered = self
+            .file_args
+            .values()
+            .map(|(_, raw)| raw.len())
+            .sum::<usize>();
+        let Some((name, pending)) = self.file_args.get_mut(id) else {
+            return;
+        };
+        let Some(piece) = delta.as_str() else { return };
+        pending.push_str(piece);
+        let complete = piece
+            .trim_end()
+            .ends_with('}')
+            .then(|| serde_json::from_str::<Value>(pending).ok())
+            .flatten();
+        if let Some(mut args) = complete {
+            guard.file_content(name, &mut args);
+            *delta = Value::String(args.to_string());
+            self.file_args.remove(id);
+            self.partial.remove(id);
+        } else if pending.len() > 1024 * 1024 || buffered > 4 * 1024 * 1024 {
+            *delta = Value::String(std::mem::take(pending));
+            self.file_args.remove(id);
+            self.partial.remove(id);
+        } else {
+            // Preserve partial or malformed arguments on EOF, in their original event shape.
+            *template.pointer_mut(pointer).unwrap() = Value::String(String::new());
+            self.partial.insert(id.into(), (String::new(), template));
+            *delta = Value::String(String::new());
+        }
+    }
+
+    fn file_event(&mut self, guard: &Guard, v: &mut Value, before: &mut Vec<Value>) {
+        match v["type"].as_str().unwrap_or("") {
+            "response.output_item.added" => self.start_file(
+                guard,
+                format!("file/r/{}/", v["output_index"]),
+                v["item"]["name"].as_str(),
+            ),
+            "response.function_call_arguments.delta" => {
+                let id = format!("file/r/{}/", v["output_index"]);
+                if self.file_args.contains_key(&id) {
+                    let template = v.clone();
+                    if let Some(delta) = v.get_mut("delta") {
+                        self.file_delta(guard, &id, delta, template, "/delta");
+                    }
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let id = format!("file/r/{}/", v["output_index"]);
+                self.flush(before, &id);
+                if let Some(name) = v["name"].as_str().map(str::to_owned) {
+                    let mut call = serde_json::json!({"name":name,"arguments":v["arguments"]});
+                    guard.restore_tool(&mut call);
+                    v["arguments"] = call["arguments"].take();
+                }
+            }
+            "content_block_start" => {
+                self.start_file(
+                    guard,
+                    format!("file/a/{}/", v["index"]),
+                    v["content_block"]["name"].as_str(),
+                );
+                if let Some(call) = v.get_mut("content_block") {
+                    guard.restore_tool(call);
+                }
+            }
+            "content_block_delta" => {
+                let id = format!("file/a/{}/", v["index"]);
+                if self.file_args.contains_key(&id) {
+                    let template = v.clone();
+                    if let Some(delta) = v.pointer_mut("/delta/partial_json") {
+                        self.file_delta(guard, &id, delta, template, "/delta/partial_json");
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let id = format!("file/a/{}/", v["index"]);
+                self.flush(before, &id);
+                self.file_args.remove(&id);
+            }
+            _ => {}
+        }
+        if let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) {
+            for choice in choices {
+                let idx = choice["index"].as_u64().unwrap_or(0);
+                if let Some(calls) = choice
+                    .pointer_mut("/delta/tool_calls")
+                    .and_then(Value::as_array_mut)
+                {
+                    for call in calls {
+                        let slot = call["index"].as_u64().unwrap_or(0);
+                        let id = format!("file/c/{idx}/{slot}/");
+                        self.start_file(guard, id.clone(), call["function"]["name"].as_str());
+                        if !self.file_args.contains_key(&id) {
+                            continue;
+                        }
+                        let template = serde_json::json!({"choices":[{"index":idx,"delta":{"tool_calls":[{"index":slot,"function":{"arguments":""}}]}}]});
+                        if let Some(delta) = call.pointer_mut("/function/arguments") {
+                            self.file_delta(
+                                guard,
+                                &id,
+                                delta,
+                                template,
+                                "/choices/0/delta/tool_calls/0/function/arguments",
+                            );
+                        }
+                    }
+                }
+                if !choice["finish_reason"].is_null() {
+                    self.flush(before, &format!("file/c/{idx}/"));
+                }
+            }
+        }
+    }
+
     fn event(&mut self, guard: &Guard, value: &mut Value, before: &mut Vec<Value>) {
         use serde_json::json;
+        if guard.policy.restore_file_content || guard.policy.restore_tool_arguments {
+            self.file_event(guard, value, before);
+        }
         let kind = value["type"].as_str().unwrap_or("").to_owned();
         let key = format!(
             "{}:{}:{}:{}:{}:",
@@ -471,6 +828,9 @@ impl Events {
                         .iter()
                         .rposition(|p| p["text"].is_string() && p["thought"] == true);
                     for (pos, part) in parts.iter_mut().enumerate() {
+                        if let Some(call) = part.get_mut("functionCall") {
+                            guard.restore_tool(call);
+                        }
                         let thought = part["thought"].as_bool().unwrap_or(false);
                         let Some(text) = part.get_mut("text") else {
                             continue;
@@ -628,6 +988,49 @@ mod tests {
         assert_eq!(guard.protect(safe.clone()).unwrap(), safe);
         let tool = Bytes::from_static(br#"{"input":[{"data":"owner@example.test"}]}"#);
         assert_ne!(guard.protect(tool.clone()).unwrap(), tool);
+    }
+
+    #[test]
+    fn file_edit_deltas_restore_contents_and_keep_paths_masked() {
+        let mut guard = enabled();
+        let source = Bytes::from_static(br#"{"input":"owner@example.test 2001:db8::1 192.0.2.5 password=example123 Full name: Test Person"}"#);
+        let body = guard.protect(source).unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        for raw in [
+            "owner@example.test",
+            "2001:db8::1",
+            "192.0.2.5",
+            "example123",
+            "Test Person",
+        ] {
+            assert!(!body.contains(raw), "unmasked fixture: {raw}");
+        }
+        let m = guard.markers["owner@example.test"].clone();
+        let mut stream = Events::default();
+        let mut before = vec![];
+        stream.event(&guard, &mut serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"Write"}}), &mut before);
+        let args = serde_json::json!({"file_path":m,"content":m}).to_string();
+        let mut result = String::new();
+        for chunk in args.as_bytes().chunks(7) {
+            let mut event = serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":std::str::from_utf8(chunk).unwrap()}});
+            stream.event(&guard, &mut event, &mut before);
+            result.push_str(
+                event
+                    .pointer("/delta/partial_json")
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+            );
+        }
+        assert!(before.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            serde_json::json!({"file_path":m,"content":"owner@example.test"})
+        );
+        guard.policy.restore_display = false;
+        let mut value = serde_json::json!({"text":m});
+        guard.display(&mut value);
+        assert_eq!(value["text"], m);
     }
 
     #[test]
