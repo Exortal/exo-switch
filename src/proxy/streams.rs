@@ -113,7 +113,7 @@ impl End {
 }
 
 #[derive(Default)]
-pub(super) struct Meter {
+pub(crate) struct Meter {
     pub usage: TokenUsage,
     carry: Vec<u8>,
     end: End,

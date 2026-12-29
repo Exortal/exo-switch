@@ -2,7 +2,6 @@ use crate::config::{normalize_base_url, ProviderEntry};
 use crate::proxy::{apply_provider_headers, AppState};
 use crate::wiring::read_codex_root_value;
 use chrono::Local;
-use futures_util::StreamExt;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -198,6 +197,7 @@ fn fallback_candidates(preferred: &str) -> Vec<String> {
 
 struct RelayRes {
     ok: bool,
+    unsupported_endpoint: bool,
     code: u16,
     body: String,
     ms: u64,
@@ -214,10 +214,8 @@ pub(crate) fn relay_headers(
     let mut hdrs = reqwest::header::HeaderMap::new();
     let bl = entry.base_url.to_ascii_lowercase();
     let ul = url.to_ascii_lowercase();
-    let is_anth = entry.protocol.eq_ignore_ascii_case("anthropic")
-        || ul.ends_with("/messages")
-        || bl.contains("anthropic.com")
-        || bl.contains("routixai");
+    let is_anth = ul.ends_with("/messages")
+        || (ul.ends_with("/models") && crate::wire::native_path("messages", entry));
 
     hdrs.insert(
         reqwest::header::ACCEPT,
@@ -317,37 +315,31 @@ async fn invoke_relay_request(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let ok = resp.status().is_success();
+                let mut unsupported_endpoint = false;
                 let body = if !ok {
-                    // Providers sometimes echo submitted credentials in errors.
-                    // Expose an actionable status, never the upstream error body.
+                    // Inspect the provider's explanation only for negotiation.
+                    // Error text may echo credentials; don't return or log it.
+                    let detail = if matches!(code, 400 | 403 | 404) {
+                        crate::reply::text(resp, 64 << 10).await.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    unsupported_endpoint =
+                        crate::proxy::unsupported_endpoint(code, &detail.to_ascii_lowercase());
                     Err(diagnostic(code))
-                } else if stream_mode {
-                    let mut acc = String::new();
-                    let mut stream = resp.bytes_stream();
-                    while let Some(chunk_res) = stream.next().await {
-                        if let Ok(chunk) = chunk_res {
-                            let end = chunk.len().min(32768usize.saturating_sub(acc.len()));
-                            acc.push_str(&String::from_utf8_lossy(&chunk[..end]));
-                            if acc.contains("response.output_text.delta")
-                                || acc.contains("response.completed")
-                                || acc.contains("response.done")
-                                || acc.contains("response.failed")
-                                || acc.contains("\"type\":\"error\"")
-                                || acc.contains("\"type\": \"error\"")
-                                || acc.contains("data: [DONE]")
-                                || acc.len() >= 32768
-                            {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    Ok(acc)
                 } else {
-                    crate::reply::text(resp, 4 << 20).await
+                    // A text delta isn't proof of completion. Probes request a
+                    // short answer, so read its terminal event within the same
+                    // timeout and byte budget, even if the server forces SSE.
+                    let limit = if body_json.is_some() {
+                        256 << 10
+                    } else {
+                        4 << 20
+                    };
+                    crate::reply::text(resp, limit).await
                 };
                 RelayRes {
+                    unsupported_endpoint,
                     ok: ok && body.is_ok(),
                     code,
                     error: body.as_ref().err().copied().unwrap_or("").into(),
@@ -357,6 +349,7 @@ async fn invoke_relay_request(
             }
             Err(e) => RelayRes {
                 ok: false,
+                unsupported_endpoint: false,
                 code: 0,
                 body: String::new(),
                 ms: t0.elapsed().as_millis() as u64,
@@ -372,6 +365,58 @@ async fn invoke_relay_request(
     }
 }
 
+/// A catalog or an HTTP 200 error is not a successful model probe. Model
+/// identity is optional, but there must be an actual inference result.
+fn probe_answer(body: &str) -> Result<Option<String>, &'static str> {
+    use crate::anti_luna::extract_model_from_value;
+    use crate::proxy::streams::{failed, Meter};
+    let is_answer = |v: &Value| {
+        ["choices", "candidates", "content", "output"]
+            .iter()
+            .any(|key| v[*key].as_array().is_some_and(|a| !a.is_empty()))
+            || v["output_text"].is_string()
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if failed(&v) {
+            return Err("The provider returned an API error.");
+        }
+        if !is_answer(&v) {
+            return Err("No inference result in the provider reply.");
+        }
+        return Ok(extract_model_from_value(&v));
+    }
+    let mut meter = Meter::default();
+    meter.push(body.as_bytes());
+    if meter.status(false) != 200 {
+        return Err("The provider stream failed or stopped before completion.");
+    }
+    let mut served = None;
+    let mut output = false;
+    for data in body
+        .lines()
+        .filter_map(crate::wire::data_of)
+        .filter(|s| *s != "[DONE]")
+    {
+        let value: Value = serde_json::from_str(data).map_err(|_| "Malformed provider event.")?;
+        if served.is_none() {
+            served = extract_model_from_value(&value);
+        }
+        output |= is_answer(&value)
+            || is_answer(&value["response"])
+            || matches!(
+                value["type"].as_str(),
+                Some(
+                    "response.output_text.delta"
+                        | "response.output_item.done"
+                        | "content_block_delta"
+                )
+            );
+    }
+    output
+        .then_some(served)
+        .ok_or("No inference result in the provider stream.")
+}
+
 pub async fn test_single_model_raw(
     client: &reqwest::Client,
     entry: &ProviderEntry,
@@ -381,16 +426,11 @@ pub async fn test_single_model_raw(
     let m = model_name.trim().to_string();
     let base = normalize_base_url(&entry.base_url);
     let base_clean = base.trim_end_matches('/');
-    let base_l = base_clean.to_ascii_lowercase();
     let m_l = m.to_ascii_lowercase();
-
-    let prefer_anthropic = entry.protocol.eq_ignore_ascii_case("anthropic")
-        || base_l.contains("anthropic.com")
-        || base_l.contains("routixai");
-    let prefer_chat = !prefer_anthropic
-        && (entry.protocol.eq_ignore_ascii_case("chat_completions")
-            || base_l.contains("deepseek.com"));
-
+    let prefer_anthropic = crate::wire::native_path("messages", entry);
+    let prefer_chat = entry.protocol == "chat_completions"
+        || (entry.protocol == "auto"
+            && crate::config::extract_host(&entry.base_url) == "api.deepseek.com");
     let anth_url = format!("{}/messages", base_clean);
     let anth_payload = json!({
         "model": m,
@@ -464,7 +504,7 @@ pub async fn test_single_model_raw(
         let mut res =
             invoke_relay_request(client, entry, &url, api_key, Some(codex_payload), true, 1).await;
 
-        if !res.ok && matches!(res.code, 400 | 422) {
+        if !res.ok && !res.unsupported_endpoint && matches!(res.code, 400 | 422) {
             let simple_payload = json!({
                 "model": m,
                 "input": "Reply with OK.",
@@ -480,11 +520,11 @@ pub async fn test_single_model_raw(
             }
         }
 
-        // Auto-fallback probe to /chat/completions (DeepSeek / OpenAI-compat relays)
+        // Only try a different format after an endpoint-specific rejection.
         if !res.ok
-            && !entry.stealth_mode
-            && !entry.protocol.eq_ignore_ascii_case("responses")
-            && matches!(res.code, 400 | 404 | 405 | 501)
+            && entry.protocol == "auto"
+            && (!entry.stealth_mode || entry.stealth_protocol_retry)
+            && res.unsupported_endpoint
         {
             let r_chat = invoke_relay_request(
                 client,
@@ -498,7 +538,7 @@ pub async fn test_single_model_raw(
             .await;
             if r_chat.ok {
                 res = r_chat;
-            } else if m_l.contains("claude") && matches!(r_chat.code, 400 | 404 | 405 | 501) {
+            } else if m_l.contains("claude") && r_chat.unsupported_endpoint {
                 let r_anth = invoke_relay_request(
                     client,
                     entry,
@@ -518,8 +558,7 @@ pub async fn test_single_model_raw(
     };
 
     let mut state = "fail".to_string();
-    #[allow(unused_assignments)]
-    let mut tag = "FAIL".to_string();
+    let tag: String;
     let mut served = String::new();
     let mut mismatch = false;
     let detail: String;
@@ -534,66 +573,38 @@ pub async fn test_single_model_raw(
             tag = "HTML".to_string();
             detail = "HTTP 200 returned an HTML page instead of API JSON/SSE.".to_string();
         } else {
-            let mut api_err = String::new();
-            if trimmed.contains("\"response.failed\"")
-                || trimmed.contains("\"type\":\"error\"")
-                || trimmed.contains("\"type\": \"error\"")
-                || trimmed.contains("\"status\":\"failed\"")
-            {
-                api_err = "Stream returned a failure event.".into();
-            } else if trimmed.starts_with('{') {
-                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                    if !v["error"].is_null() {
-                        api_err = "The provider returned an API error.".into();
-                    }
-                    if let Some(sm) = v
-                        .get("model")
-                        .or_else(|| v.get("modelVersion"))
-                        .and_then(|x| x.as_str())
-                    {
-                        served = sm.to_string();
-                    }
+            match probe_answer(trimmed) {
+                Err(reason) => {
+                    tag = "ERR".to_string();
+                    detail = reason.to_string();
                 }
-            }
-
-            if served.is_empty() {
-                static MODEL_RE: OnceLock<Regex> = OnceLock::new();
-                let re = MODEL_RE.get_or_init(|| Regex::new(r#""model"\s*:\s*"([^"]+)""#).unwrap());
-                if let Some(c) = re.captures(trimmed) {
-                    if let Some(mat) = c.get(1) {
-                        served = mat.as_str().to_string();
+                Ok(model) => {
+                    served = model.unwrap_or_default();
+                    if !served.is_empty() {
+                        let req_low = m.to_lowercase();
+                        let srv_low = served.to_lowercase();
+                        let req_norm = req_low.trim_end_matches(":free").replace('.', "-");
+                        let srv_norm = srv_low.trim_end_matches(":free").replace('.', "-");
+                        if srv_norm != req_norm
+                            && !srv_norm.starts_with(&format!("{}-", req_norm))
+                            && !srv_norm.ends_with(&format!("/{}", req_norm))
+                        {
+                            mismatch = true;
+                        }
                     }
-                }
-            }
-
-            if !api_err.is_empty() {
-                tag = "ERR".to_string();
-                detail = format!("API error in 200 stream/body: {}", api_err);
-            } else {
-                if !served.is_empty() {
-                    let req_low = m.to_lowercase();
-                    let srv_low = served.to_lowercase();
-                    let req_norm = req_low.trim_end_matches(":free").replace('.', "-");
-                    let srv_norm = srv_low.trim_end_matches(":free").replace('.', "-");
-                    if srv_norm != req_norm
-                        && !srv_norm.starts_with(&format!("{}-", req_norm))
-                        && !srv_norm.ends_with(&format!("/{}", req_norm))
-                    {
-                        mismatch = true;
+                    if mismatch {
+                        state = "mismatch".to_string();
+                        tag = "SWAP".to_string();
+                        detail = format!(
+                            "Responded in {}ms, but silently swapped '{}' -> '{}'.",
+                            r.ms, m, served
+                        );
+                    } else {
+                        state = "ok".to_string();
+                        tag = "OK".to_string();
+                        let srv_lbl = if served.is_empty() { &m } else { &served };
+                        detail = format!("LIVE OK in {}ms (serving: {}).", r.ms, srv_lbl);
                     }
-                }
-                if mismatch {
-                    state = "mismatch".to_string();
-                    tag = "SWAP".to_string();
-                    detail = format!(
-                        "Responded in {}ms, but silently swapped '{}' -> '{}'.",
-                        r.ms, m, served
-                    );
-                } else {
-                    state = "ok".to_string();
-                    tag = "OK".to_string();
-                    let srv_lbl = if served.is_empty() { &m } else { &served };
-                    detail = format!("LIVE OK in {}ms (serving: {}).", r.ms, srv_lbl);
                 }
             }
         }
@@ -1027,12 +1038,7 @@ pub async fn test_provider_models_for_harness(
                     ms: 0,
                     served: String::new(),
                     mismatch: false,
-                    detail: format!(
-                        "Probing {} ({}/{}) on POST /v1/responses...",
-                        m,
-                        idx + 1,
-                        total
-                    ),
+                    detail: format!("Probing {} ({}/{})...", m, idx + 1, total),
                 },
             );
         }
@@ -1100,5 +1106,33 @@ fn finish_batch_member(state: &AppState, run_id: u64) {
     if prev <= 1 {
         state.batch_running.store(false, Ordering::Relaxed);
         state.emit_event("batch_done", json!({ "run_id": run_id }));
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_real_replies_from_empty_or_interrupted_http_200() {
+        let prefix =
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.failed\"}\n";
+        assert!(probe_answer(prefix).is_err());
+        assert!(probe_answer(&format!(
+            "{prefix}data: {{\"type\":\"response.cancelled\"}}\n"
+        ))
+        .is_err());
+        assert!(
+            probe_answer(&format!("{prefix}event: error\ndata: {{}}\ndata: [DONE]\n")).is_err()
+        );
+        assert_eq!(probe_answer(&format!("{prefix}data: {{\"type\":\"response.completed\",\"response\":{{\"model\":\"m\"}}}}")).unwrap().as_deref(), Some("m"));
+        for invalid in [
+            "data: [DONE]",
+            "not-json",
+            r#"{"data":[]}"#,
+            r#"{"error":{},"model":"m"}"#,
+        ] {
+            assert!(probe_answer(invalid).is_err(), "{invalid}");
+        }
     }
 }

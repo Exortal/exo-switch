@@ -1,4 +1,5 @@
 mod protocol;
+pub(crate) use protocol::unsupported as unsupported_endpoint;
 pub(crate) mod streams;
 
 use crate::anti_luna::{

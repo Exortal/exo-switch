@@ -2158,7 +2158,7 @@ pub async fn verify_model_identity(
         .unwrap_or("")
         .to_string();
 
-    if !val.is_object() || !val["error"].is_null() || reported.trim().is_empty() {
+    if !val.is_object() || crate::proxy::streams::failed(&val) || reported.trim().is_empty() {
         return IdentityCheckResult {
             verdict: "unverified".into(),
             requested_model: model.into(),

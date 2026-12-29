@@ -445,19 +445,24 @@ struct Reply {
     plain: bool,
     reported: String,
     first_ms: u64,
+    // Chat usage may follow finish_reason but precede [DONE].
+    finished_choice: bool,
     done: bool,
 }
 
-/// Cache key for the last working API style: scoped per (provider, model) so
-/// testing Claude on a multi-model relay never poisons GPT requests (and vice versa).
-fn known_key(pid: &str, model: &str) -> String {
-    format!("{pid}\0{}", model.trim().to_ascii_lowercase())
+// A provider can be edited in place to point to a different service.
+fn known_key(pid: &str, entry: &ProviderEntry, model: &str) -> String {
+    format!(
+        "{pid}\0{}\0{}",
+        entry.base_url,
+        model.trim().to_ascii_lowercase()
+    )
 }
 
 /// The API styles to try, the one that worked last time for this (provider, model) first.
 fn styles(pid: &str, entry: &ProviderEntry, model: &str) -> Vec<Api> {
     let p = entry.protocol.to_ascii_lowercase();
-    let base = entry.base_url.to_ascii_lowercase();
+    let host = crate::config::extract_host(&entry.base_url);
     let m = model.trim().to_ascii_lowercase();
     let is_claude =
         m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku");
@@ -473,17 +478,21 @@ fn styles(pid: &str, entry: &ProviderEntry, model: &str) -> Vec<Api> {
         "chat_completions" => vec![Api::Chat],
         "anthropic" => vec![Api::Messages],
         _ if crate::wire::native_path("models", entry) => vec![Api::Gemini],
-        _ if base.contains("anthropic.com") || base.contains("routixai") => {
+        _ if crate::wire::native_path("messages", entry) => {
             vec![Api::Messages, Api::Chat, Api::Responses]
         }
-        _ if base.contains("deepseek.com") => vec![Api::Chat, Api::Responses],
+        _ if host == "api.deepseek.com" => vec![Api::Chat, Api::Responses],
         _ if is_claude => vec![Api::Messages, Api::Chat, Api::Responses],
         // Never fall back to /v1/messages for OpenAI models on Auto: relays often
         // reject /v1/messages with HTTP 403, hiding the real /v1/responses error.
         _ if is_openai => vec![Api::Responses, Api::Chat],
         _ => vec![Api::Responses, Api::Chat, Api::Messages],
     };
-    let kkey = known_key(pid, model);
+    if entry.stealth_mode && !entry.stealth_protocol_retry {
+        all.truncate(1);
+        return all;
+    }
+    let kkey = known_key(pid, entry, model);
     if let Some(a) = known().lock().ok().and_then(|k| k.get(&kkey).copied()) {
         if let Some(i) = all.iter().position(|x| *x == a) {
             all.swap(0, i);
@@ -500,6 +509,7 @@ fn known() -> &'static Mutex<HashMap<String, Api>> {
 enum Fail {
     /// Another API style may still work.
     Style(String),
+    Parameters(String),
     Final(String),
     Stopped,
 }
@@ -537,9 +547,7 @@ async fn ask(
         )
         .await;
         // Some relays refuse the extra fields: ask once more without them.
-        if extra.details
-            && matches!(&got, Err(Fail::Style(e)) if e.starts_with("HTTP 400") || e.starts_with("HTTP 422"))
-        {
+        if extra.details && matches!(&got, Err(Fail::Parameters(_))) {
             got = ask_as(
                 state,
                 api,
@@ -555,18 +563,15 @@ async fn ask(
         match got {
             Ok(r) => {
                 if let Ok(mut k) = known().lock() {
-                    k.insert(known_key(pid, model), api);
+                    if k.len() >= 512 {
+                        k.clear();
+                    }
+                    k.insert(known_key(pid, entry, model), api);
                 }
                 return Ok(r);
             }
             Err(Fail::Stopped) => return Err("Stopped.".into()),
-            Err(Fail::Final(e)) => {
-                // Never let a fallback style's 403 hide an earlier primary style error.
-                if !why.is_empty() && e.starts_with("HTTP 403") {
-                    continue;
-                }
-                return Err(clean(&e, key));
-            }
+            Err(Fail::Final(e) | Fail::Parameters(e)) => return Err(e),
             Err(Fail::Style(e)) => {
                 if why.is_empty() {
                     why = e;
@@ -574,17 +579,7 @@ async fn ask(
             }
         }
     }
-    Err(clean(&why, key))
-}
-
-fn clean(e: &str, key: &str) -> String {
-    let e = if key.len() >= 6 {
-        e.replace(key, "[key]")
-    } else {
-        e.to_string()
-    };
-    let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
-    e.chars().take(240).collect()
+    Err(why)
 }
 
 async fn ask_as(
@@ -662,7 +657,7 @@ async fn ask_as(
         _ = stop.changed() => return Err(Fail::Stopped),
         r = tokio::time::timeout(FIRST_BYTE, send) => match r {
             Err(_) => return Err(Fail::Final("The provider took too long to answer.".into())),
-            Ok(Err(e)) => return Err(Fail::Final(if e.is_connect() { "The provider could not be reached.".into() } else { e.to_string() })),
+            Ok(Err(e)) => return Err(Fail::Final(if e.is_connect() { "The provider could not be reached.".into() } else { "The provider request failed.".into() })),
             Ok(Ok(r)) => r,
         },
     };
@@ -674,33 +669,22 @@ async fn ask_as(
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-        let said = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| error_text(&v))
-            .unwrap_or_default();
-        let e = format!(
-            "HTTP {code}{}{said}",
-            if said.is_empty() { "" } else { ": " }
-        );
-        let said_low = said.to_ascii_lowercase();
-        let style_forbidden = code == 403
-            && (said_low.contains("/messages")
-                || said_low.contains("/responses")
-                || said_low.contains("/chat/completions")
-                || said_low.contains("dispatch")
-                || said_low.contains("endpoint")
-                || said_low.contains("protocol"));
-        // A key, limit or balance problem is the same in every style; endpoint-specific 403s are not.
+        // An upstream error can include the key or prompt. Never persist
+        // that text in the comparison history, or replay a generic denial.
+        let why = format!("HTTP {code} from the provider.");
         return Err(
-            if matches!(code, 401 | 402 | 429) || (code == 403 && !style_forbidden) {
-                Fail::Final(e)
+            if crate::proxy::unsupported_endpoint(code, &text.to_ascii_lowercase()) {
+                Fail::Style(why)
+            } else if matches!(code, 400 | 422) {
+                Fail::Parameters(why)
             } else {
-                Fail::Style(e)
+                Fail::Final(why)
             },
         );
     }
     let mut out = Reply::default();
     let mut stream = res.bytes_stream();
+    let mut received = 0usize;
     let (mut line, mut whole, mut sse) = (Vec::<u8>::new(), Vec::<u8>::new(), false);
     loop {
         let chunk = tokio::select! {
@@ -716,31 +700,25 @@ async fn ask_as(
             out.first_ms = began.elapsed().as_millis().max(1) as u64;
         }
         const MAX_REPLY: usize = 8 << 20;
+        received = received.saturating_add(chunk.len());
+        if received > MAX_REPLY {
+            return Err(Fail::Final("The comparison reply exceeded 8 MiB.".into()));
+        }
         if !sse {
-            if whole.len().saturating_add(chunk.len()) > MAX_REPLY {
-                return Err(Fail::Final("The comparison reply exceeded 8 MiB.".into()));
-            }
             whole.extend_from_slice(&chunk);
         }
         // Lines are cut as bytes, so a character split across chunks stays whole.
         let before = out.text.len() + out.thinking.len();
         for &b in chunk.iter() {
             if b != b'\n' {
-                if line.len() >= MAX_REPLY {
-                    return Err(Fail::Final("The comparison event exceeded 8 MiB.".into()));
-                }
                 line.push(b);
                 continue;
             }
             let text = String::from_utf8_lossy(&line).into_owned();
             line.clear();
-            if let Some(data) = text.trim_end().strip_prefix("data:") {
+            if comparison_line(api, &text, &mut out)? {
                 sse = true;
                 whole.clear();
-                event(api, data.trim(), &mut out).map_err(Fail::Style)?;
-                if out.text.len().saturating_add(out.thinking.len()) > MAX_REPLY {
-                    return Err(Fail::Final("The comparison reply exceeded 8 MiB.".into()));
-                }
             }
         }
         if out.text.len() + out.thinking.len() > before {
@@ -750,16 +728,18 @@ async fn ask_as(
             break;
         }
     }
-    if let Some(data) = String::from_utf8_lossy(&line).trim().strip_prefix("data:") {
-        sse = true;
-        event(api, data.trim(), &mut out).map_err(Fail::Style)?;
+    sse |= comparison_line(api, &String::from_utf8_lossy(&line), &mut out)?;
+    if sse && !out.done && !out.finished_choice {
+        return Err(Fail::Final(
+            "The comparison stream ended before completion.".into(),
+        ));
     }
     if !sse {
         // Some relays ignore `stream` and send the whole answer.
         let v: Value = serde_json::from_slice(&whole)
-            .map_err(|_| Fail::Style("The answer was not in a known format.".into()))?;
-        if let Some(e) = error_text(&v) {
-            return Err(Fail::Style(e));
+            .map_err(|_| Fail::Final("The answer was not in a known format.".into()))?;
+        if crate::proxy::streams::failed(&v) {
+            return Err(Fail::Final("The provider reported a failure.".into()));
         }
         if api == Api::Gemini {
             gemini_piece(&v, &mut out);
@@ -775,20 +755,20 @@ async fn ask_as(
         on_text(&out);
     }
     if out.text.trim().is_empty() {
-        return Err(Fail::Style("The model sent an empty answer.".into()));
+        return Err(Fail::Final("The model sent an empty answer.".into()));
     }
     Ok(out)
 }
 
-fn error_text(v: &Value) -> Option<String> {
-    let e = v.get("error").filter(|e| !e.is_null())?;
-    Some(
-        e["message"]
-            .as_str()
-            .or(e.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| e.to_string()),
-    )
+fn comparison_line(api: Api, line: &str, out: &mut Reply) -> Result<bool, Fail> {
+    if crate::proxy::streams::failure_event(line) {
+        return Err(Fail::Final("The provider reported a failure.".into()));
+    }
+    let Some(data) = crate::wire::data_of(line) else {
+        return Ok(false);
+    };
+    event(api, data, out).map_err(Fail::Final)?;
+    Ok(true)
 }
 
 fn whole_text(v: &Value) -> String {
@@ -845,8 +825,8 @@ fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
     let Ok(v) = serde_json::from_str::<Value>(data) else {
         return Ok(());
     };
-    if let Some(e) = error_text(&v).or_else(|| error_text(&v["response"])) {
-        return Err(e);
+    if crate::proxy::streams::failed(&v) {
+        return Err("The provider reported a failure.".into());
     }
     out.usage.read(&v["usage"]);
     out.usage.read(&v["response"]["usage"]);
@@ -879,7 +859,6 @@ fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
                     }
                     out.done = true;
                 }
-                "response.failed" => return Err("The provider reported a failure.".into()),
                 _ => {}
             }
         }
@@ -887,6 +866,7 @@ fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
             if let Some(m) = name(&v) {
                 out.reported = m;
             }
+            out.finished_choice |= v["choices"][0]["finish_reason"].is_string();
             let delta = &v["choices"][0]["delta"];
             out.text
                 .push_str(delta["content"].as_str().unwrap_or_default());
@@ -2015,6 +1995,15 @@ mod tests {
             ),
             want
         );
+        let mut failed = Reply::default();
+        assert!(comparison_line(Api::Chat, "event: error", &mut failed).is_err());
+        let private = event(
+            Api::Responses,
+            r#"{"type":"response.failed","response":{"error":{"message":"fixture-secret"}}}"#,
+            &mut failed,
+        )
+        .unwrap_err();
+        assert!(!private.contains("fixture-secret"));
         let mut gemini = Reply::default();
         for part in [
             r#"{"modelVersion":"m","candidates":[{"content":{"parts":[{"text":"note","thought":true},{"text":"1, "}]}}]}"#,
@@ -2066,12 +2055,17 @@ mod tests {
 
     #[test]
     fn styles_avoid_messages_for_openai_and_cache_per_model() {
-        let entry: ProviderEntry = serde_json::from_value(json!({
+        let mut entry: ProviderEntry = serde_json::from_value(json!({
             "name": "Omni",
             "base_url": "https://sub.omniai.cc/v1",
             "protocol": "auto"
         }))
         .unwrap();
+        assert_eq!(
+            styles("omni_test", &entry, "gpt-6.3-astra"),
+            vec![Api::Responses]
+        );
+        entry.stealth_protocol_retry = true;
         let gpt_styles = styles("omni_test", &entry, "gpt-6.3-astra");
         assert_eq!(gpt_styles, vec![Api::Responses, Api::Chat]);
         assert!(!gpt_styles.contains(&Api::Messages));
@@ -2080,10 +2074,18 @@ mod tests {
         assert_eq!(claude_styles[0], Api::Messages);
 
         if let Ok(mut k) = known().lock() {
-            k.insert(known_key("omni_test", "claude-opus-4-6"), Api::Messages);
-            k.insert(known_key("omni_test", "gpt-6.3-astra"), Api::Chat);
+            k.insert(
+                known_key("omni_test", &entry, "claude-opus-4-6"),
+                Api::Messages,
+            );
+            k.insert(known_key("omni_test", &entry, "gpt-6.3-astra"), Api::Chat);
         }
         assert_eq!(styles("omni_test", &entry, "gpt-6.3-astra")[0], Api::Chat);
+        entry.base_url = "https://new.example/v1".into();
+        assert_eq!(
+            styles("omni_test", &entry, "gpt-6.3-astra")[0],
+            Api::Responses
+        );
         assert_eq!(
             styles("omni_test", &entry, "claude-opus-4-6")[0],
             Api::Messages

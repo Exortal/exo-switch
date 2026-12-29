@@ -185,7 +185,7 @@ impl Plan {
     }
 }
 
-pub(super) fn unsupported(status: u16, detail: &str) -> bool {
+pub(crate) fn unsupported(status: u16, detail: &str) -> bool {
     if matches!(status, 405 | 415 | 501) {
         return true;
     }

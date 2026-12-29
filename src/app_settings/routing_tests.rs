@@ -1263,11 +1263,21 @@ fn identity_checks_respect_each_wire_and_do_not_invent_a_matching_model() {
                     let call = exo.calls.lock().unwrap().pop().unwrap();
                     assert_eq!(call.path, format!("/main/v1/{path}"));
                     assert_eq!(call.key, "key-main");
+                    let probe =
+                        crate::probe::test_single_model_raw(&exo.http, &entry, "key-main", "m")
+                            .await;
+                    assert_eq!(probe.state, "ok", "{protocol}: {}", probe.detail);
+                    let call = exo.calls.lock().unwrap().pop().unwrap();
+                    assert_eq!(call.path, format!("/main/v1/{path}"));
+                    assert_eq!(call.key, "key-main");
                 }
                 let empty = serve(Router::new().fallback(|| async { Json(json!({})) })).await;
                 entry.base_url = format!("{empty}/v1");
                 let got = crate::features::verify_model_identity(&exo.http, &entry, "m").await;
                 assert_eq!(got.verdict, "unverified");
+                let not_live =
+                    crate::probe::test_single_model_raw(&exo.http, &entry, "key-main", "m").await;
+                assert_eq!(not_live.state, "fail");
                 let denied = serve(Router::new().fallback(|| async {
                     (
                         StatusCode::UNAUTHORIZED,
