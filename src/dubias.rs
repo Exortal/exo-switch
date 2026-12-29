@@ -504,17 +504,23 @@ enum Fail {
     Stopped,
 }
 
+#[derive(Clone, Copy)]
+struct Question<'a> {
+    entry: &'a ProviderEntry,
+    model: &'a str,
+    prompt: &'a str,
+    max: u32,
+}
+
 async fn ask(
     state: &AppState,
     pid: &str,
-    entry: &ProviderEntry,
-    model: &str,
-    prompt: &str,
-    max: u32,
+    question: Question<'_>,
     extra: Extra,
     stop: watch::Receiver<u64>,
     mut on_text: impl FnMut(&Reply) + Send,
 ) -> Result<Reply, String> {
+    let Question { entry, model, .. } = question;
     let Some(key) = entry.relay_key() else {
         return Err("This provider needs a valid address and API key.".into());
     };
@@ -523,11 +529,8 @@ async fn ask(
         let mut got = ask_as(
             state,
             api,
-            entry,
+            question,
             key,
-            model,
-            prompt,
-            max,
             &extra,
             stop.clone(),
             &mut on_text,
@@ -540,11 +543,8 @@ async fn ask(
             got = ask_as(
                 state,
                 api,
-                entry,
+                question,
                 key,
-                model,
-                prompt,
-                max,
                 &Extra::default(),
                 stop.clone(),
                 &mut on_text,
@@ -587,19 +587,21 @@ fn clean(e: &str, key: &str) -> String {
     e.chars().take(240).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn ask_as(
     state: &AppState,
     api: Api,
-    entry: &ProviderEntry,
+    question: Question<'_>,
     key: &str,
-    model: &str,
-    prompt: &str,
-    max: u32,
     extra: &Extra,
     mut stop: watch::Receiver<u64>,
     on_text: &mut (impl FnMut(&Reply) + Send),
 ) -> Result<Reply, Fail> {
+    let Question {
+        entry,
+        model,
+        prompt,
+        max,
+    } = question;
     let base = normalize_base_url(&entry.base_url);
     let messages = json!([{ "role": "user", "content": prompt }]);
     let (path, mut body) = match api {
@@ -1253,10 +1255,12 @@ async fn gather(
             let got = ask(
                 state,
                 &pid,
-                entry,
-                &model,
-                &c.prompt,
-                8192,
+                Question {
+                    entry,
+                    model: &model,
+                    prompt: &c.prompt,
+                    max: 8192,
+                },
                 Extra::default(),
                 stop,
                 |reply| {
@@ -1650,7 +1654,13 @@ async fn answer(
         details: true,
         effort: r.effort.clone(),
     };
-    let got = ask(&state, &r.pid, &entry, &r.model, &r.prompt, 32000, extra, stop, |reply| {
+    let question = Question {
+        entry: &entry,
+        model: &r.model,
+        prompt: &r.prompt,
+        max: 32000,
+    };
+    let got = ask(&state, &r.pid, question, extra, stop, |reply| {
         if first == 0 && !reply.text.is_empty() {
             first = t0.elapsed().as_millis() as u64;
         }
@@ -1659,12 +1669,19 @@ async fn answer(
             text.clone_from(&reply.text);
             thinking.clone_from(&reply.thinking);
             if let Some(a) = hub().ask.as_mut() {
-                if let Some(a) = if side == 0 { Some(a) } else { a.rivals.get_mut(side - 1) } {
+                if let Some(a) = if side == 0 {
+                    Some(a)
+                } else {
+                    a.rivals.get_mut(side - 1)
+                } {
                     a.output.clone_from(&reply.text);
                     a.thinking.clone_from(&reply.thinking);
                 }
             }
-            state.emit_event("dubias_text", json!({ "id": id, "side": side, "text": reply.text, "thinking": reply.thinking }));
+            state.emit_event(
+                "dubias_text",
+                json!({ "id": id, "side": side, "text": reply.text, "thinking": reply.thinking }),
+            );
         }
     })
     .await;

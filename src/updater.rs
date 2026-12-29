@@ -502,8 +502,7 @@ fn asset_rank(name: &str) -> u8 {
     )
 }
 
-fn build_check_result(
-    repo_clean: &str,
+struct ReleaseDetails {
     latest_ver: String,
     release_name: String,
     release_url: String,
@@ -513,7 +512,20 @@ fn build_check_result(
     asset_url: String,
     asset_size: u64,
     checksum_url: String,
-) -> UpdateCheckResult {
+}
+
+fn build_check_result(repo_clean: &str, release: ReleaseDetails) -> UpdateCheckResult {
+    let ReleaseDetails {
+        latest_ver,
+        release_name,
+        release_url,
+        published_at,
+        notes_preview,
+        asset_name,
+        asset_url,
+        asset_size,
+        checksum_url,
+    } = release;
     let cur_sem = parse_semver(APP_VERSION);
     let lat_sem = parse_semver(&latest_ver);
     if latest_ver.is_empty() || lat_sem == (0, 0, 0) {
@@ -634,15 +646,17 @@ async fn check_latest_release_via_redirect(repo_clean: &str) -> Option<UpdateChe
 
     Some(build_check_result(
         repo_clean,
-        latest_ver,
-        format!("Exo Switch {tag}"),
-        format!("https://github.com/{repo_clean}/releases/tag/{tag}"),
-        String::new(),
-        String::new(),
-        asset_name,
-        asset_url,
-        0,
-        verified_checksum_url,
+        ReleaseDetails {
+            latest_ver,
+            release_name: format!("Exo Switch {tag}"),
+            release_url: format!("https://github.com/{repo_clean}/releases/tag/{tag}"),
+            published_at: String::new(),
+            notes_preview: String::new(),
+            asset_name,
+            asset_url,
+            asset_size: 0,
+            checksum_url: verified_checksum_url,
+        },
     ))
 }
 
@@ -815,15 +829,17 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
 
     build_check_result(
         repo_clean,
-        latest_ver,
-        release_name,
-        release_url,
-        published_at,
-        notes_preview,
-        asset_name,
-        asset_url,
-        asset_size,
-        checksum_url,
+        ReleaseDetails {
+            latest_ver,
+            release_name,
+            release_url,
+            published_at,
+            notes_preview,
+            asset_name,
+            asset_url,
+            asset_size,
+            checksum_url,
+        },
     )
 }
 

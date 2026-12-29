@@ -445,18 +445,30 @@ fn pick_pid(cfg: &ProxyConfig, raw_id: &str, app_type: &str, base_url: &str) -> 
         .find(|id| same(id).unwrap_or(true))
 }
 
+struct ProviderLabels<'a> {
+    raw_id: &'a str,
+    app_type: &'a str,
+    name: &'a str,
+    notes: &'a str,
+    accent: &'a str,
+    in_failover: bool,
+}
+
 fn upsert_provider(
     cfg: &mut ProxyConfig,
     summary: &mut CcImportSummary,
-    raw_id: &str,
-    app_type: &str,
-    name: &str,
-    notes: &str,
-    accent: &str,
-    in_failover: bool,
+    labels: ProviderLabels<'_>,
     extracted: ExtractedCcProvider,
     mirror_urls: Vec<String>,
 ) {
+    let ProviderLabels {
+        raw_id,
+        app_type,
+        name,
+        notes,
+        accent,
+        in_failover,
+    } = labels;
     let Some(pid) = pick_pid(cfg, raw_id, app_type, &extracted.base_url) else {
         summary.skipped_providers += 1;
         return;
@@ -773,12 +785,14 @@ pub fn import_from_cc_switch_db(
             upsert_provider(
                 cfg,
                 &mut summary,
-                &row.id,
-                &row.app_type,
-                &row.name,
-                &row.notes,
-                &row.icon_color,
-                row.in_failover,
+                ProviderLabels {
+                    raw_id: &row.id,
+                    app_type: &row.app_type,
+                    name: &row.name,
+                    notes: &row.notes,
+                    accent: &row.icon_color,
+                    in_failover: row.in_failover,
+                },
                 extracted,
                 mirrors,
             );
@@ -1064,12 +1078,14 @@ pub fn import_from_cc_switch_json(
             upsert_provider(
                 cfg,
                 &mut summary,
-                &raw_id,
-                &p.app_type,
-                &p.name,
-                &p.notes,
-                &p.icon_color,
-                p.in_failover_queue,
+                ProviderLabels {
+                    raw_id: &raw_id,
+                    app_type: &p.app_type,
+                    name: &p.name,
+                    notes: &p.notes,
+                    accent: &p.icon_color,
+                    in_failover: p.in_failover_queue,
+                },
                 extracted,
                 mirrors,
             );
@@ -1329,12 +1345,14 @@ mod tests {
         upsert_provider(
             cfg,
             &mut CcImportSummary::default(),
-            id,
-            app,
-            id,
-            "",
-            "",
-            false,
+            ProviderLabels {
+                raw_id: id,
+                app_type: app,
+                name: id,
+                notes: "",
+                accent: "",
+                in_failover: false,
+            },
             e,
             Vec::new(),
         );
@@ -1637,12 +1655,14 @@ mod tests {
             upsert_provider(
                 &mut round,
                 &mut summary,
-                &p.id,
-                &p.app_type,
-                &p.name,
-                &p.notes,
-                &p.icon_color,
-                p.in_failover_queue,
+                ProviderLabels {
+                    raw_id: &p.id,
+                    app_type: &p.app_type,
+                    name: &p.name,
+                    notes: &p.notes,
+                    accent: &p.icon_color,
+                    in_failover: p.in_failover_queue,
+                },
                 ex,
                 p.mirror_urls,
             );

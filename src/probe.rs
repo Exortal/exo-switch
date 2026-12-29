@@ -284,13 +284,18 @@ async fn invoke_relay_request(
     client: &reqwest::Client,
     entry: &ProviderEntry,
     url: &str,
-    method: reqwest::Method,
     api_key: &str,
     body_json: Option<String>,
-    timeout_secs: u64,
     stream_mode: bool,
     retries: usize,
 ) -> RelayRes {
+    // Only catalog requests have no body. Keep timeout and headers in
+    // sync with the request instead of supplying them at each call site.
+    let (method, timeout_secs) = if body_json.is_some() {
+        (reqwest::Method::POST, 15)
+    } else {
+        (reqwest::Method::GET, 8)
+    };
     let mut attempt = 0;
     loop {
         let t0 = Instant::now();
@@ -409,14 +414,12 @@ pub async fn test_single_model_raw(
             client,
             entry,
             &crate::wire::gemini::generate_url(base_clean, &m, false),
-            reqwest::Method::POST,
             api_key,
             Some(
                 json!({"contents":[{"parts":[{"text":"Reply with OK."}]}],
             "generationConfig":{"maxOutputTokens":16}})
                 .to_string(),
             ),
-            15,
             false,
             1,
         )
@@ -426,10 +429,8 @@ pub async fn test_single_model_raw(
             client,
             entry,
             &anth_url,
-            reqwest::Method::POST,
             api_key,
             Some(anth_payload.clone()),
-            15,
             false,
             1,
         )
@@ -439,10 +440,8 @@ pub async fn test_single_model_raw(
             client,
             entry,
             &chat_url,
-            reqwest::Method::POST,
             api_key,
             Some(chat_payload.clone()),
-            15,
             false,
             1,
         )
@@ -462,18 +461,8 @@ pub async fn test_single_model_raw(
         })
         .to_string();
 
-        let mut res = invoke_relay_request(
-            client,
-            entry,
-            &url,
-            reqwest::Method::POST,
-            api_key,
-            Some(codex_payload),
-            15,
-            true,
-            1,
-        )
-        .await;
+        let mut res =
+            invoke_relay_request(client, entry, &url, api_key, Some(codex_payload), true, 1).await;
 
         if !res.ok && matches!(res.code, 400 | 422) {
             let simple_payload = json!({
@@ -483,18 +472,9 @@ pub async fn test_single_model_raw(
                 "stream": false
             })
             .to_string();
-            let r2 = invoke_relay_request(
-                client,
-                entry,
-                &url,
-                reqwest::Method::POST,
-                api_key,
-                Some(simple_payload),
-                15,
-                false,
-                0,
-            )
-            .await;
+            let r2 =
+                invoke_relay_request(client, entry, &url, api_key, Some(simple_payload), false, 0)
+                    .await;
             if r2.ok || r2.code != res.code {
                 res = r2;
             }
@@ -510,10 +490,8 @@ pub async fn test_single_model_raw(
                 client,
                 entry,
                 &chat_url,
-                reqwest::Method::POST,
                 api_key,
                 Some(chat_payload.clone()),
-                15,
                 false,
                 0,
             )
@@ -525,10 +503,8 @@ pub async fn test_single_model_raw(
                     client,
                     entry,
                     &anth_url,
-                    reqwest::Method::POST,
                     api_key,
                     Some(anth_payload.clone()),
-                    15,
                     false,
                     0,
                 )
@@ -699,18 +675,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
 
     let base = normalize_base_url(&entry.base_url);
     let url = format!("{}/models", base.trim_end_matches('/'));
-    let m_res = invoke_relay_request(
-        &state.client,
-        &entry,
-        &url,
-        reqwest::Method::GET,
-        api_key,
-        None,
-        8,
-        false,
-        0,
-    )
-    .await;
+    let m_res = invoke_relay_request(&state.client, &entry, &url, api_key, None, false, 0).await;
 
     let mut is_html = false;
     if m_res.ok {
@@ -984,18 +949,8 @@ pub async fn test_provider_models_for_harness(
     if models_to_test.is_empty() {
         let base = normalize_base_url(&entry.base_url);
         let url = format!("{}/models", base.trim_end_matches('/'));
-        let m_res = invoke_relay_request(
-            &state.client,
-            &entry,
-            &url,
-            reqwest::Method::GET,
-            api_key,
-            None,
-            8,
-            false,
-            0,
-        )
-        .await;
+        let m_res =
+            invoke_relay_request(&state.client, &entry, &url, api_key, None, false, 0).await;
         if is_cancelled(&state, &pid, run_id) {
             mark_provider_done(&state, &pid, "Cancelled");
             finish_batch_member(&state, run_id);
