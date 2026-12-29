@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const state = {version:'test', enabled:true, onboarding_seen:false, default_provider:'mock',
   providers:[{id:'mock', name:'Fixture', base_url:'https://fixture.invalid/v1beta', route:'/p/mock/v1',
     key_count:1, protocol:'gemini', stealth_mode:true, probe:{models:['local-model'], model_results:{}}}],
-  settings:{hide_mascot:false, failover_queue:[], blocked_models:[], auto_check:{}, dubias:{enabled:false,hours:24,on_switch:true,watch:[]}},
+  settings:{hide_mascot:false, show_balances:true, history_sources:[], failover_queue:[], blocked_models:[], auto_check:{}, dubias:{enabled:false,hours:24,on_switch:true,watch:[]}},
   activity:[], model_usage:[], breakers:[], total_requests:0, total_input_tokens:0, total_output_tokens:0};
 let balanceReads = 0, balances = {mock:{ok:true, status:'ok', display:'$12.40', detail:'', low:false, checked_at:1800000000, plan:null, amounts:[{left:12.4, total:20, currency:'USD'}], windows:[]}};
 let refuse = '', skillCalls = 2, hold = null, brokenSkills = false, skillTime = 0, refuseSettings = '';
@@ -442,6 +442,10 @@ try {
   balances = {mock:{ok:false, status:'not_shared', display:'', detail:"This provider doesn't share what is left.", low:false, checked_at:1, plan:null, amounts:[], windows:[]}};
   await evaluate("Balance.load(true)");
   await until("!document.querySelector('.prow .bal') && byId('detBalance').textContent.includes(\"doesn't share\")");
+  await evaluate("byId('historySources').querySelector('input[value=codex]').click()");
+  await until("S.settings.history_sources?.join() === 'codex'");
+  await evaluate("byId('historySources').querySelector('input[value=codex]').click()");
+  await until("S.settings.history_sources?.length === 0");
   await evaluate("toggleBoolSetting('show_balances')");
   await until("S.settings.show_balances === false");
   console.log('PASS: neutral first paint, opt-in CC migration and session import, no refresh tokens, persisted preferences, protocol and UA editing, decacher/cache settings, provider presets and plugin action.');

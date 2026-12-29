@@ -19,7 +19,7 @@ pub fn env_or(var: &str, fallback: PathBuf) -> PathBuf {
         .map_or(fallback, PathBuf::from)
 }
 
-pub fn log_files() -> Vec<(PathBuf, Reader)> {
+pub fn log_files(sources: &BTreeSet<String>) -> Vec<(PathBuf, Reader)> {
     let home = home_dir();
     let mut out: Vec<(PathBuf, Reader)> = Vec::new();
     let mut add = |ext: &str, dir: PathBuf, wanted: fn(&str) -> bool, read: Reader| {
@@ -40,72 +40,94 @@ pub fn log_files() -> Vec<(PathBuf, Reader)> {
     };
     let any = |_: &str| true;
 
-    let codex = env_or("CODEX_HOME", home.join(".codex"));
-    for dir in ["sessions", "archived_sessions"] {
-        add("jsonl", codex.join(dir), any, |p, ts| {
-            Some(logs::codex(p, ts))
-        });
+    if sources.contains("codex") {
+        let codex = env_or("CODEX_HOME", home.join(".codex"));
+        for dir in ["sessions", "archived_sessions"] {
+            add("jsonl", codex.join(dir), any, |p, ts| {
+                Some(logs::codex(p, ts))
+            });
+        }
     }
-    let claude = env_or("CLAUDE_CONFIG_DIR", home.join(".claude"));
-    for dir in [claude, home.join(".config").join("claude")] {
-        add("jsonl", dir.join("projects"), any, |p, ts| {
-            Some(logs::claude(p, ts))
-        });
+    if sources.contains("claude") {
+        let claude = env_or("CLAUDE_CONFIG_DIR", home.join(".claude"));
+        for dir in [claude, home.join(".config").join("claude")] {
+            add("jsonl", dir.join("projects"), any, |p, ts| {
+                Some(logs::claude(p, ts))
+            });
+        }
     }
-    let gemini = home.join(".gemini").join("tmp");
-    add(
-        "json",
-        gemini,
-        |n| n.starts_with("session-"),
-        |p, ts| Some(logs::gemini(p, ts)),
-    );
-
-    let dsh = dsh_home_dir().join("sessions");
-    add(
-        "zstd",
-        dsh.clone(),
-        |n| n == "session.v4.jsonl.zstd",
-        deepseek,
-    );
-    add("jsonl", dsh, |n| n == "session.v4.jsonl", deepseek);
-    let pi = env_or(
-        "PI_CODING_AGENT_SESSION_DIR",
-        pi_agent_dir().join("sessions"),
-    );
-    add("jsonl", pi, any, pi_family);
-    add("jsonl", omp_agent_dir().join("sessions"), any, pi_family);
-    let kimi = std::env::var_os("KIMI_CODE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let kimi = kimi.map_or(kimi_config_path().with_file_name("sessions"), |dir| {
-        dir.join("sessions")
-    });
-    add("jsonl", kimi, |n| n == "wire.jsonl", kimi_code);
-    let grok = env_or("GROK_HOME", home.join(".grok"));
-    for dir in ["sessions", "archived_sessions"] {
-        add(
-            "jsonl",
-            grok.join(dir),
-            |n| n == "updates.jsonl",
-            grok_updates,
-        );
-    }
-    for dir in ["agent-host", "agent-host-daemon"] {
+    if sources.contains("gemini") {
+        let gemini = home.join(".gemini").join("tmp");
         add(
             "json",
-            grok.join(dir).join("sessions"),
-            |n| n == "usage.json",
-            grok_host,
+            gemini,
+            |n| n.starts_with("session-"),
+            |p, ts| Some(logs::gemini(p, ts)),
         );
     }
-
-    let share = env_or("XDG_DATA_HOME", home.join(".local").join("share"));
-    out.push((share.join("opencode").join("opencode.db"), opencode));
-    let mcode_db = mcode_config_path()
-        .with_file_name("v2")
-        .join("sqlite")
-        .join("runtime-state.sqlite");
-    out.push((mcode_db, mcode));
+    if sources.contains("deepseek") {
+        let dsh = dsh_home_dir().join("sessions");
+        add(
+            "zstd",
+            dsh.clone(),
+            |n| n == "session.v4.jsonl.zstd",
+            deepseek,
+        );
+        add("jsonl", dsh, |n| n == "session.v4.jsonl", deepseek);
+    }
+    if sources.contains("pi") {
+        let pi = env_or(
+            "PI_CODING_AGENT_SESSION_DIR",
+            pi_agent_dir().join("sessions"),
+        );
+        add("jsonl", pi, any, pi_family);
+    }
+    if sources.contains("omp") {
+        add("jsonl", omp_agent_dir().join("sessions"), any, pi_family);
+    }
+    if sources.contains("kimi") {
+        let kimi = std::env::var_os("KIMI_CODE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let kimi = kimi.map_or(kimi_config_path().with_file_name("sessions"), |dir| {
+            dir.join("sessions")
+        });
+        add("jsonl", kimi, |n| n == "wire.jsonl", kimi_code);
+    }
+    if sources.contains("grok") {
+        let grok = env_or("GROK_HOME", home.join(".grok"));
+        for dir in ["sessions", "archived_sessions"] {
+            add(
+                "jsonl",
+                grok.join(dir),
+                |n| n == "updates.jsonl",
+                grok_updates,
+            );
+        }
+        for dir in ["agent-host", "agent-host-daemon"] {
+            add(
+                "json",
+                grok.join(dir).join("sessions"),
+                |n| n == "usage.json",
+                grok_host,
+            );
+        }
+    }
+    if sources.contains("opencode") {
+        let share = env_or("XDG_DATA_HOME", home.join(".local").join("share"));
+        out.push((share.join("opencode").join("opencode.db"), opencode));
+    }
+    if sources.contains("mcode") {
+        let mcode_db = mcode_config_path()
+            .with_file_name("v2")
+            .join("sqlite")
+            .join("runtime-state.sqlite");
+        out.push((mcode_db, mcode));
+    }
+    out.push((
+        proxy_events_log_path().with_extension("jsonl.old"),
+        |p, _| Some(logs::proxy(p)),
+    ));
     out.push((proxy_events_log_path(), |p, _| Some(logs::proxy(p))));
     out.push((cc_history::path(), cc_history::read));
     out

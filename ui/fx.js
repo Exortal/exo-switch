@@ -760,10 +760,10 @@ const Changelog = {
         Changelog.pick = (newerRel || d.releases.find((r) => r.installed) || d.releases[0])?.version || '';
       }
       Changelog.render();
-      const why = { offline: 'Could not reach GitHub', rate_limited: 'GitHub is limiting requests, try again later', error: 'GitHub returned an error', not_configured: 'Set an update repository under Settings, Startup and updates' }[d.status];
+      const why = { offline: 'Could not reach GitHub', rate_limited: 'GitHub is limiting requests, try again later', error: 'GitHub returned an error', not_configured: 'Press Check for updates to contact GitHub' }[d.status];
       setText(byId('clStatus'), why ? `${why}. Showing notes included with this version.` : '');
       if (refresh) checkForUpdates(true);
-      else if (newerRel && !window._updInfo?.isNewer) checkForUpdates(false);
+      else if (S.settings?.background_updates && newerRel && !window._updInfo?.isNewer) checkForUpdates(false);
     } catch {
       setText(byId('clStatus'), 'Could not load release notes.');
     } finally { btn.disabled = false; }
@@ -1059,7 +1059,7 @@ const Setup = {
   async next() {
     const j = Setup.job = Setup.queue.shift() || null;
     if (!j) { Exa.badge(); return; }
-    Object.assign(j, { phase: 'check', began: 0, tested: false });
+    Object.assign(j, { phase: S.settings?.test_on_wire ? 'check' : 'save', began: 0, tested: false });
     Setup.build('busy');
     Setup.paint();
     Exa.badge();
@@ -1330,7 +1330,14 @@ const ServerMap = {
       switchView('providers');
     });
   },
+  off() {
+    ServerMap.data = { servers: [], you: null };
+    setText(byId('mapNote'), 'Server locations are off. Enable them in Settings → Data and connections.');
+    setHtml(byId('mapList'), '');
+    ServerMap.draw();
+  },
   async load(refresh) {
+    if (!S.settings?.location_lookups) return ServerMap.off();
     ServerMap.asked = true;
     const btn = byId('mapRefresh');
     btn.disabled = true;
@@ -1339,6 +1346,7 @@ const ServerMap = {
       ServerMap.data = await (await fetch(`/_api/locations?all=${ServerMap.all ? 1 : 0}${refresh ? '&refresh=1' : ''}`)).json();
     } catch { setText(byId('mapNote'), 'Could not look up servers.'); btn.disabled = false; return; }
     btn.disabled = false;
+    if (!S.settings?.location_lookups || ServerMap.data.disabled) return ServerMap.off();
     ServerMap.list();
     ServerMap.draw();
   },

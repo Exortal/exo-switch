@@ -47,7 +47,7 @@ pub(super) fn put(home: &Path, file: &str, lines: &[Value]) {
 }
 
 pub(super) fn ask(q: UsageQuery) -> Value {
-    UsageSyncStore::new().query(&q)
+    UsageSyncStore::with_all_fixtures().query(&q)
 }
 
 fn all() -> Value {
@@ -634,7 +634,7 @@ fn a_locked_or_half_written_log_never_loses_what_was_counted() {
             let home = home();
             opencode_chats(&home, now() * 1000);
             let path = home.join(".local/share/opencode/opencode.db");
-            let store = UsageSyncStore::new();
+            let store = UsageSyncStore::with_all_fixtures();
             assert_eq!(store.sync_if_needed(true).1, 2);
             fs::write(&path, "not a database, for a moment").unwrap();
             assert_eq!(store.sync_if_needed(true).1, 2);
@@ -691,6 +691,69 @@ fn unrelated_models_with_identical_token_counts_are_distinct() {
                 &[claude("same-time", t, [10, 100, 20, 50])],
             );
             assert_eq!(totals(&all()["summary"]), [2, 60, 200, 100]);
+        },
+    );
+}
+
+#[test]
+fn scans_only_selected_histories_and_forgets_revoked_indexes() {
+    run(
+        "scans_only_selected_histories_and_forgets_revoked_indexes",
+        || {
+            let home = home();
+            put(
+                &home,
+                ".claude/projects/a/one.jsonl",
+                &[claude("a", now(), [21, 0, 0, 3])],
+            );
+            put(&home, ".pi/agent/sessions/a.jsonl", &[pi_chat("c", now())]);
+            put(&home, EXO_LOG, &[through_exo(now(), "my-model", [8, 3, 5])]);
+            let store = UsageSyncStore::default();
+            assert_eq!(store.sync_if_needed(false).1, 1);
+            store.set_sources(&[String::from("claude")].into());
+            assert_eq!(store.sync_if_needed(false).1, 2);
+            let guard = store.inner.lock().unwrap();
+            assert!(!guard
+                .file_cache
+                .keys()
+                .any(|path| path.starts_with(home.join(".pi"))));
+            drop(guard);
+            store.set_sources(&BTreeSet::new());
+            assert_eq!(store.sync_if_needed(false).1, 1);
+            assert!(!store
+                .inner
+                .lock()
+                .unwrap()
+                .models
+                .items
+                .iter()
+                .any(|model| model.contains("claude")));
+        },
+    );
+}
+
+#[test]
+fn usage_log_rotates_both_segments_and_reset_clears_them() {
+    run(
+        "usage_log_rotates_both_segments_and_reset_clears_them",
+        || {
+            home();
+            let path = proxy_events_log_path();
+            let old = path.with_extension("jsonl.old");
+            let event = |n| serde_json::to_vec(&through_exo(now(), n, [9, 2, 5])).unwrap();
+            let size = event("a").len() as u64 + 1;
+            for name in ["a", "b", "c"] {
+                append_record(&path, &event(name), size).unwrap();
+            }
+            assert!(fs::read_to_string(&old)
+                .unwrap()
+                .contains("\"model\":\"b\""));
+            assert!(fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"model\":\"c\""));
+            assert_eq!(UsageSyncStore::default().sync_if_needed(true).1, 2);
+            clear_proxy_events_log();
+            assert!(!path.exists() && !old.exists());
         },
     );
 }

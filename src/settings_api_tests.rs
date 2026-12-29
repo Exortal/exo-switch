@@ -106,7 +106,12 @@ fn importing_an_older_file_keeps_cache_plugin_and_privacy_choices() {
         || {
             let state = exo();
             let c = json!({"c": {"name": "C", "base_url": "https://c.example/v1"}});
-            let new = json!({"providers": c, "plugins": {"enabled": true, "disabled": ["x"]}, "external_cache_enabled": true,
+            let local=serde_json::from_value(json!({"plugins_enabled":true,"plugins_disabled":["x"],"external_cache_enabled":true})).unwrap();
+            assert_eq!(
+                wait(api_settings(State(state.clone()), Json(local))).0["ok"],
+                true
+            );
+            let new = json!({"providers": c,
             "external_cache_ttl_seconds": 1, "external_cache_max_entries": 90000, "decacher_mode": "aggressive",
             "privacy_policy": {"email": false}});
             import(&state, new, true);
@@ -201,6 +206,55 @@ fn restoring_a_backup_recovers_routing_and_display_policy() {
             assert!(
                 cfg.hide_mascot && !cfg.notify_luna && !cfg.wire_via_proxy && !cfg.show_balances
             );
+        },
+    );
+}
+
+#[test]
+fn imports_never_grant_local_permissions_and_report_skipped_providers() {
+    run(
+        "imports_never_grant_local_permissions_and_report_skipped_providers",
+        || {
+            let state = exo();
+            let settings = json!({"providers":{"c":{"name":"C","base_url":"https://c.example/v1"},"bad":{"name":"Bad","base_url":"http://bad.example/"}},"automatic_catalogs":true,
+        "location_lookups":true,"background_updates":true,"show_balances":true,
+        "auto_check":{"enabled":true,"providers":["c"]},"history_sources":["codex"],
+        "plugins":{"enabled":true},"external_cache_enabled":true,"test_on_wire":true,
+        "restart_desktop_after_wiring":true});
+            let response = import(&state, settings, true);
+            assert_eq!(response["imported"], 1);
+            assert_eq!(response["skipped"], 1);
+            let cfg = state.config_snapshot();
+            assert!(
+                !cfg.location_lookups
+                    && !cfg.background_updates
+                    && !cfg.automatic_catalogs
+                    && !cfg.test_on_wire
+            );
+            assert!(!cfg.show_balances && !cfg.auto_check.enabled && !cfg.restart_codex_on_switch);
+            assert!(
+                !cfg.plugins.enabled
+                    && !cfg.external_cache_enabled
+                    && cfg.history_sources.is_empty()
+            );
+            let result = wait(api_locations(
+                State(state.clone()),
+                Query(LocationsQuery {
+                    all: Some(1),
+                    refresh: Some(1),
+                }),
+            ));
+            assert_eq!(result.0["disabled"], true);
+            let change = |ids: Value| {
+                wait(api_settings(
+                    State(state.clone()),
+                    Json(serde_json::from_value(json!({"history_sources":ids})).unwrap()),
+                ))
+                .0
+            };
+            assert_eq!(change(json!(["codex", "pi"]))["ok"], true);
+            assert_eq!(change(json!(["unknown"]))["ok"], false);
+            assert_eq!(state.config_snapshot().history_sources.len(), 2);
         },
     );
 }

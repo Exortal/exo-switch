@@ -3,7 +3,33 @@ const SettingsPage = {
   changed: new Set(),
   fields: ['setBlockedModels', 'setCooldown', 'setRetries', 'setTurnMax', 'setTurnKeep', 'setSfMode', 'setSessionRotate', 'setBreakerThreshold', 'setBreakerCooldown', 'setDecacherMode', 'setCacheDir', 'setCacheTtl', 'setCacheMax'],
 
+  sources: { codex: 'Codex', claude: 'Claude', gemini: 'Gemini', opencode: 'OpenCode', deepseek: 'DeepSeek', pi: 'Pi', omp: 'Oh My Pi', kimi: 'Kimi', grok: 'Grok Build', mcode: 'MCode' },
+
   attach() {
+    const history = byId('historySources');
+    for (const [id, title] of Object.entries(this.sources)) {
+      const label = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = id;
+      label.append(box, title);
+      history.append(label);
+    }
+    history.addEventListener('change', async () => {
+      const boxes = [...history.querySelectorAll('input')];
+      const sources = boxes.filter((b) => b.checked).map((b) => b.value);
+      boxes.forEach((b) => { b.disabled = true; });
+      try {
+        if (await saveSetting({ history_sources: sources })) {
+          S.settings.history_sources = sources;
+          fetchUsageAnalytics(true);
+          Context.refresh();
+        }
+      } finally {
+        boxes.forEach((b) => { b.disabled = false; });
+        this.paint(S.settings);
+      }
+    });
     // A field you are changing keeps your value while the page refreshes around it.
     const note = (e) => {
       if (!this.fields.includes(e.target.id)) return;
@@ -55,6 +81,12 @@ const SettingsPage = {
   // Everything here that shows a state and is not a field.
   paint(st) {
     const on = { swAutoFailover: st.auto_failover, swBalances: st.show_balances !== false, swStrictModel: st.strict_model_failover, swSfCompact: st.session_compact_fallback !== false, swPrivacy: st.privacy_filter_enabled, swDecacher: st.decacher_enabled, swExternalCache: st.external_cache_enabled, swAutoStart: S.auto_start };
+    for (const key of ['location_lookups', 'background_updates', 'automatic_catalogs', 'test_on_wire', 'log_proxy_events']) {
+      on['sw_' + key] = key === 'log_proxy_events' ? st[key] !== false : st[key];
+    }
+    byId('historySources').querySelectorAll('input').forEach((b) => {
+      if (!b.disabled) b.checked = (st.history_sources || []).includes(b.value);
+    });
     Object.entries(on).forEach(([id, value]) => this.flip(id, !!value));
     const now = [st.session_filter_mode || 'auto', st.turn_limit_max ?? 0, st.turn_limit_keep_recent ?? 0, st.session_rotate_after ?? 0].join();
     byId('sfPresets').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.preset === now)));

@@ -1322,6 +1322,7 @@
           <button type="button" data-go="compaction">Long chats</button>
           <button type="button" data-go="proxy">Requests</button>
           <button type="button" data-go="privacy">Privacy</button>
+          <button type="button" data-go="activity">Data and connections</button>
           <button type="button" data-go="caching">Caching</button>
           <button type="button" data-go="look">Appearance</button>
           <button type="button" data-go="system">Startup and updates</button>
@@ -1468,6 +1469,33 @@
               <div class="st-say"><b>Stop endless thinking</b><p>Ends an answer that keeps thinking without saying anything. Always on.</p></div>
             </div>
           </section>
+          <section class="panel st" data-part="activity" aria-label="Data and connections">
+            <header><h3>Data and connections</h3><p>These permissions stay on this computer. Importing a backup cannot enable them.</p></header>
+            <div class="st-row st-tall">
+              <div class="st-say"><b>Include local app history</b><p>Tokens and live context can read selected apps’ session files and databases, including archived sessions. They stay local. Opening Chats or Skill usage separately requests an index of local chats.</p></div>
+              <div class="history-sources" id="historySources"></div>
+            </div>
+            <div class="st-row">
+              <div class="st-say"><b>Keep request history</b><p>Save provider, model, timing, token counts and status, not prompts. Two 16 MiB files rotate. Turning this off stops new rows, not aggregate counters. Reset usage to remove both files.</p></div>
+              <div class="st-do"><button type="button" class="st-switch" role="switch" aria-checked="false" aria-label="Keep request history" onclick="toggleBoolSetting('log_proxy_events')"><span class="switch" id="sw_log_proxy_events"></span></button></div>
+            </div>
+            <div class="st-row">
+              <div class="st-say"><b>Show server locations</b><p>The map uses DNS, Cloudflare and provider traces. GeoJS or ipwho.is receives public addresses, including yours.</p></div>
+              <div class="st-do"><button type="button" class="st-switch" role="switch" aria-checked="false" aria-label="Show server locations" onclick="toggleBoolSetting('location_lookups')"><span class="switch" id="sw_location_lookups"></span></button></div>
+            </div>
+            <div class="st-row">
+              <div class="st-say"><b>Refresh model lists automatically</b><p>Ask the active provider at startup and providers you save for their catalogs. You can still scan manually.</p></div>
+              <div class="st-do"><button type="button" class="st-switch" role="switch" aria-checked="false" aria-label="Refresh model lists automatically" onclick="toggleBoolSetting('automatic_catalogs')"><span class="switch" id="sw_automatic_catalogs"></span></button></div>
+            </div>
+            <div class="st-row">
+              <div class="st-say"><b>Check models before wiring</b><p>Contact the chosen provider. Live tests may use quota. Stealth providers that skip probes only receive a catalog request.</p></div>
+              <div class="st-do"><button type="button" class="st-switch" role="switch" aria-checked="false" aria-label="Check models before wiring" onclick="toggleBoolSetting('test_on_wire')"><span class="switch" id="sw_test_on_wire"></span></button></div>
+            </div>
+            <div class="st-row">
+              <div class="st-say"><b>Check GitHub for updates</b><p>Check the selected repository on launch and every six hours while the dashboard is visible. Installation is always manual.</p></div>
+              <div class="st-do"><button type="button" class="st-switch" role="switch" aria-checked="false" aria-label="Check GitHub for updates" onclick="toggleBoolSetting('background_updates')"><span class="switch" id="sw_background_updates"></span></button></div>
+            </div>
+          </section>
           <section class="panel st" data-part="caching" aria-label="Caching">
             <header><h3>Caching</h3><p>Reuse answers, or make sure they are always fresh.</p></header>
             <div class="st-row">
@@ -1534,8 +1562,8 @@
               <div class="st-do"><button type="button" class="btn btn-sm" onclick="exportConfig(false)">Without keys</button><button type="button" class="btn btn-sm" onclick="exportConfig(true)">With keys</button></div>
             </div>
             <div class="st-row">
-              <div class="st-say"><b>Load a setup from a file</b></div>
-              <div class="st-do"><button type="button" class="btn btn-sm" onclick="document.getElementById('importFileInput').click()">Choose file</button><input type="file" id="importFileInput" accept=".json" hidden onchange="importConfigFile(this)" /></div>
+              <div class="st-say"><b>Load a setup from a file</b><p>Restores routing, privacy and display settings in the file. Matching IDs are updated. Missing keys and headers are kept only for unchanged addresses. Plugin, background and cache permissions stay local.</p></div>
+              <div class="st-do"><select class="limit-select" id="restoreMode" aria-label="Restore providers"><option value="merge">Merge providers</option><option value="replace">Replace providers</option></select><button type="button" class="btn btn-sm" onclick="document.getElementById('importFileInput').click()">Choose file</button><input type="file" id="importFileInput" accept=".json" hidden onchange="importConfigFile(this)" /></div>
             </div>
             <div class="st-row">
               <div class="st-say"><b>Bring back the built-in providers</b></div>
@@ -2103,7 +2131,7 @@ function switchView(name) {
   if (name === 'tokens') fetchUsageAnalytics(false);
   if (name === 'changelog') Changelog.load();
   if (name === 'apps') { Context.refresh(); AppSettings.refresh(); } else Context.catchUp();
-  if (name === 'settings') refreshCacheStatus();
+  if (name === 'settings') { refreshCacheStatus(); refreshCcSwitchStatus(); }
   if (name === 'dubias') Dubias.open();
   if (name === 'chats') Chats.open();
   if (name === 'tools') Tools.open();
@@ -2583,7 +2611,7 @@ async function refreshCacheStatus() {
   try {
     const r = await fetch('/_api/cache/status', {headers:{'X-Exo-Editor':'1'}, cache:'no-store'});
     const d = await r.json();
-    if (!d.ok) return;
+    if (!d.ok) { el.textContent = d.message || "Cache unavailable."; return; }
     el.textContent = `${(d.entries || 0).toLocaleString()} entries, ${((d.bytes || 0) / 1048576).toFixed(1)} MB. Used ${(d.hits || 0).toLocaleString()} times.`;
   } catch { el.textContent = 'Cache status unavailable.'; }
 }
@@ -2712,7 +2740,6 @@ function renderSettings() {
 
   SettingsPage.paint(st);
   renderUpgrader();
-  if (!window._ccStatusChecked) { window._ccStatusChecked = true; refreshCcSwitchStatus(); }
   const repoEl = document.getElementById('setUpdateRepo');
   if (repoEl && document.activeElement !== repoEl) repoEl.value = st.update_repo || '';
   if (S.version) {
@@ -2729,6 +2756,15 @@ function renderSettings() {
 const versionLabel = () => 'Version ' + (S.build_name || S.version || '—');
 let _bootVersion = '';
 let _autoCheckScheduled = false;
+function scheduleUpdateChecks() {
+  if (_autoCheckScheduled || !S.settings?.background_updates || !S.settings?.update_repo) return;
+  _autoCheckScheduled = true;
+  const check = () => {
+    if (S.settings?.background_updates && !document.hidden && !_updApplying) checkForUpdates(false);
+  };
+  setTimeout(check, 2500);
+  setInterval(check, 6 * 60 * 60 * 1000);
+}
 let shownSettingsNotice = '';
 async function fetchState() {
   const r = await fetch('/_api/state');
@@ -2759,11 +2795,7 @@ async function fetchState() {
     guideShownOnBoot = true;
     openGuide(0);
   }
-  if (!_autoCheckScheduled && S.settings?.update_repo) {
-    _autoCheckScheduled = true;
-    setTimeout(() => checkForUpdates(false), 2500);
-    setInterval(() => { if (!document.hidden && !_updApplying) checkForUpdates(false); }, 6 * 60 * 60 * 1000);
-  }
+  scheduleUpdateChecks();
 }
 
 async function saveQuickKey() {
@@ -2892,6 +2924,10 @@ async function toggleTestAll() {
   toast(d.running ? 'Started live test across all providers' : 'Stopping live test...');
 }
 
+function confirmCliWiring() {
+  return confirm('Replace OPENAI_BASE_URL, OPENAI_API_KEY and OPENAI_MODEL for your user account? Undo history keeps previous values locally.');
+}
+
 async function wireClient(kind, viaProxy = true) {
   const targetPid = selectedPid || S.default_provider || '';
   const targetProv = S.providers.find(p => p.id === targetPid);
@@ -2899,7 +2935,7 @@ async function wireClient(kind, viaProxy = true) {
     return toast(`${targetProv.name} is a Codex session account and can only be wired to Codex via Exo Proxy.`);
   }
   if (!viaProxy && !confirm('Direct mode uses a matching key already in your environment. Custom headers are written to Codex settings. Continue?')) return;
-  if (kind === 'cli' && !confirm('Replace OPENAI_BASE_URL, OPENAI_API_KEY and OPENAI_MODEL for your user account? Undo history will keep their previous values locally.')) return;
+  if (kind === 'cli' && !confirmCliWiring()) return;
   await Setup.run(kind, targetPid, '/_api/wire/' + kind, {
     provider_id: selectedPid || undefined,
     via_proxy: viaProxy,
@@ -2959,6 +2995,11 @@ async function toggleBoolSetting(key) {
   S.settings[key] = next;
   renderSettings();
   if (!await saveSetting({ [key]: next })) return;
+  if (key === 'background_updates') scheduleUpdateChecks();
+  if (key === 'location_lookups') {
+    ServerMap.asked = false;
+    if (!next) ServerMap.off();
+  }
   const names = { auto_failover: 'Automatic backups', strict_model_failover: 'Same model only', privacy_filter_enabled: 'Hiding private details', decacher_enabled: 'Always asking fresh', external_cache_enabled: 'Saved answers', model_upgrader_enabled: 'Model upgrades', session_compact_fallback: 'Summaries by the provider', show_balances: 'Showing balances' };
   toast(names[key] ? `${names[key]}: ${next ? 'on' : 'off'}` : 'Setting saved');
 }
@@ -3675,13 +3716,14 @@ async function exportConfig(includeKeys) {
   if (includeKeys && !confirm('This backup file will include your API keys in plain text. Keep it private! Continue?')) return;
   const r = await fetch('/_api/export?include_keys=' + (includeKeys ? '1' : '0'), {headers:{'X-Exo-Export':'confirmed'}});
   const d = await r.json();
+  if (!r.ok || !d.ok || !d.config) return toast(d.message || 'Backup failed');
   const blob = new Blob([JSON.stringify(d.config, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = includeKeys ? 'exo-switch-backup-with-keys.json' : 'exo-switch-shareable-config.json';
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
   toast(includeKeys ? 'Downloaded full backup (with keys)' : 'Downloaded shareable config (keys stripped)');
 }
 async function importConfigFile(input) {
@@ -3691,10 +3733,13 @@ async function importConfigFile(input) {
     const text = await file.text();
     const parsed = JSON.parse(text);
     const config = parsed.config || parsed;
-    const r = await fetch('/_api/import', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ config, merge: true }) });
+    const merge = byId('restoreMode').value !== 'replace';
+    const action = merge ? 'Merge providers?' : 'Replace all providers? Unlisted providers and session accounts will be removed.';
+    if (!confirm(action + ' The file can change routing, privacy rules and where requests go. Only continue if you trust its source.')) return;
+    const r = await fetch('/_api/import', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ config, merge }) });
     const d = await r.json();
     if (!d.ok) { toast(d.message || 'Import failed'); return; }
-    toast(`Imported ${d.imported || 0} provider(s)`);
+    toast('Imported ' + (d.imported || 0) + ' provider(s); skipped ' + (d.skipped || 0));
     await fetchState();
   } catch {
     toast('Invalid JSON config file');
@@ -3782,7 +3827,7 @@ async function exportCcSwitch(includeKeys) {
     a.href = url;
     a.download = includeKeys ? 'cc-switch-export-with-keys.json' : 'cc-switch-export.json';
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
     toast(includeKeys ? 'Downloaded CC Switch export (with keys)' : 'Downloaded CC Switch export (keys stripped)');
   } catch {
     toast('CC Switch export failed');

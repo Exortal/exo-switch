@@ -34,7 +34,7 @@ use chrono::{
 use prices::{Book, Price, Tokens};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -72,6 +72,10 @@ pub const MCODE: u8 = 10;
 pub const ANTIGRAVITY: u8 = 11;
 pub const ZCODE: u8 = 12;
 pub const OTHER: u8 = 13;
+
+pub const HISTORY_SOURCES: [&str; 10] = [
+    "codex", "claude", "gemini", "deepseek", "pi", "omp", "kimi", "grok", "opencode", "mcode",
+];
 
 const SOURCES: [&str; 14] = [
     "Exo Proxy",
@@ -211,6 +215,8 @@ pub struct UsageSyncStore {
 
 #[derive(Debug)]
 struct UsageSyncInner {
+    sources: BTreeSet<String>,
+    generation: u64,
     providers: StringInterner,
     models: StringInterner,
     file_cache: HashMap<PathBuf, CachedFile>,
@@ -223,6 +229,8 @@ struct UsageSyncInner {
 impl Default for UsageSyncInner {
     fn default() -> Self {
         Self {
+            sources: BTreeSet::new(),
+            generation: 0,
             providers: StringInterner::default(),
             models: StringInterner::default(),
             file_cache: HashMap::new(),
@@ -261,31 +269,91 @@ pub fn append_proxy_event(
         status,
         cache_written: usage.written.min(fresh),
     };
-    let path = proxy_events_log_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Ok(line) = serde_json::to_vec(&ev) {
+        let _ = append_record(&proxy_events_log_path(), &line, 16 * 1024 * 1024);
     }
-    if let Ok(line) = serde_json::to_string(&ev) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{}", line);
+}
+
+static LOG_WRITE: Mutex<()> = Mutex::new(());
+
+fn append_record(path: &Path, line: &[u8], limit: u64) -> std::io::Result<()> {
+    let _guard = LOG_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    let size = line.len() as u64 + 1;
+    if size > limit {
+        return Err(std::io::Error::other("Usage record too large"));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(std::io::Error::other("Expected a private usage file"));
+        }
+        if meta.len() > limit - size {
+            let previous = path.with_extension("jsonl.old");
+            if meta.len() > limit {
+                // Keep a pre-limit log for manual recovery, outside the live
+                // index. Never silently discard an existing user's history.
+                let legacy = path.with_extension("jsonl.legacy");
+                if legacy.try_exists()? {
+                    return Err(std::io::Error::other("Archive the previous legacy usage log first"));
+                }
+                fs::rename(path, legacy)?;
+            } else {
+                fs::rename(path, previous)?;
+            }
         }
     }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(line)?;
+    f.write_all(b"\n")
 }
 
 pub fn clear_proxy_events_log() {
-    let _ = fs::remove_file(proxy_events_log_path());
+    let _guard = LOG_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+    let path = proxy_events_log_path();
+    let _ = fs::remove_file(path.with_extension("jsonl.old"));
+    let _ = fs::remove_file(path.with_extension("jsonl.legacy"));
+    let _ = fs::remove_file(path);
 }
 
 impl UsageSyncStore {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn with_sources(sources: &BTreeSet<String>) -> Self {
+        let store = Self::default();
+        store.set_sources(sources);
+        store
+    }
+
+    pub fn set_sources(&self, sources: &BTreeSet<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        if sources != &inner.sources {
+            // Drop existing indexes as soon as consent changes. A scan that
+            // started with different consent must not repopulate this cache.
+            *inner = UsageSyncInner {
+                sources: sources.clone(),
+                generation: inner.generation.wrapping_add(1),
+                ..Default::default()
+            };
+        }
+    }
+
+    #[cfg(test)]
+    fn with_all_fixtures() -> Self {
+        Self::with_sources(&HISTORY_SOURCES.map(String::from).into())
     }
 
     /// Scans local Codex/Claude/Gemini session logs + Exo Switch proxy logs using mtime caching.
     /// Zero full-cache cloning and zero per-event heap String allocations.
     pub fn sync_if_needed(&self, force: bool) -> (usize, usize, String) {
         let now_ts = Local::now().timestamp();
-        let existing_sigs: HashMap<PathBuf, (u64, u64)> = {
+        let (sources, generation, existing_sigs) = {
             let guard = self.inner.lock().unwrap();
             if !force && guard.last_sync_secs > 0 && now_ts - guard.last_sync_secs < 15 {
                 return (
@@ -294,17 +362,21 @@ impl UsageSyncStore {
                     guard.last_sync_label.clone(),
                 );
             }
-            guard
+            let sigs = guard
                 .file_cache
                 .iter()
                 .map(|(k, v)| (k.clone(), (v.mtime_secs, v.len)))
-                .collect()
+                .collect::<HashMap<_, _>>();
+            (guard.sources.clone(), guard.generation, sigs)
         };
 
         let mut active_paths: HashSet<PathBuf> = HashSet::new();
         let mut parsed_updates: Vec<(PathBuf, u64, u64, Vec<RawParsedEvent>)> = Vec::new();
         let mut files_scanned = 0usize;
-        for (path, read) in apps::log_files() {
+        for (path, read) in apps::log_files(&sources) {
+            if self.inner.lock().unwrap().generation != generation {
+                return (0, 0, String::new());
+            }
             let Some((mtime, len)) = apps::signature(&path) else {
                 continue;
             };
@@ -322,6 +394,9 @@ impl UsageSyncStore {
         }
 
         let mut guard = self.inner.lock().unwrap();
+        if guard.generation != generation {
+            return (0, 0, String::new());
+        }
         let had_deleted = guard.file_cache.keys().any(|k| !active_paths.contains(k));
         let changed = !parsed_updates.is_empty() || had_deleted || guard.last_sync_secs == 0;
 

@@ -531,6 +531,7 @@ impl AppState {
 
         Arc::new(Self {
             enabled: AtomicBool::new(true),
+            usage_sync: UsageSyncStore::with_sources(&cfg.history_sources),
             cfg: RwLock::new(Arc::new(cfg)),
             client,
             session_client,
@@ -568,7 +569,6 @@ impl AppState {
             total_cached_tokens: AtomicU64::new(persisted.total_cached_tokens),
             daily_buckets: Mutex::new(daily_map),
             usage_dirty: AtomicBool::new(false),
-            usage_sync: UsageSyncStore::new(),
             plugins: Mutex::new(crate::plugins::Catalog::load()),
             external_cache_hits: AtomicU64::new(0),
             external_cache_misses: AtomicU64::new(0),
@@ -602,6 +602,7 @@ impl AppState {
         let mut draft = (**current).clone();
         let result = change(&mut draft)?;
         crate::config::save_config(&draft)?;
+        self.usage_sync.set_sources(&draft.history_sources);
         *current = Arc::new(draft);
         Ok(result)
     }
@@ -1195,7 +1196,9 @@ impl AppState {
                 }
                 entry.last_call = now_ts;
             }
-            append_proxy_event(&snap.provider, &credited_model, usage, snap.ttft_ms, status);
+            if self.config_snapshot().log_proxy_events {
+                append_proxy_event(&snap.provider, &credited_model, usage, snap.ttft_ms, status);
+            }
             self.usage_dirty.store(true, Ordering::Relaxed);
             self.emit_event("activity", serde_json::to_value(&snap).unwrap_or_default());
             self.emit_event(

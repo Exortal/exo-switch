@@ -353,8 +353,21 @@ pub struct ProxyConfig {
     /// Deliver notifications for blocked models (independent of enforcement).
     #[serde(default = "default_true")]
     pub notify_luna: bool,
-    /// Ask providers what is left while the Providers page is open.
+    /// Background work is a local choice, never granted by an imported backup.
+    #[serde(default)]
+    pub history_sources: BTreeSet<String>,
+    #[serde(default)]
+    pub location_lookups: bool,
+    #[serde(default)]
+    pub background_updates: bool,
+    #[serde(default)]
+    pub automatic_catalogs: bool,
+    #[serde(default)]
+    pub test_on_wire: bool,
     #[serde(default = "default_true")]
+    pub log_proxy_events: bool,
+    /// Ask providers what is left while the Providers page is open.
+    #[serde(default)]
     pub show_balances: bool,
     /// Relays and signed-in accounts that answered when the user asked by hand.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -457,7 +470,13 @@ impl Default for ProxyConfig {
             blocked_models: Vec::new(),
             hide_mascot: false,
             notify_luna: true,
-            show_balances: true,
+            history_sources: Default::default(),
+            location_lookups: false,
+            background_updates: false,
+            automatic_catalogs: false,
+            test_on_wire: false,
+            log_proxy_events: true,
+            show_balances: false,
             balance_providers: Default::default(),
             exa_overlay: true,
             auto_check: Default::default(),

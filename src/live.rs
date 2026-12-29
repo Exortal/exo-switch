@@ -640,7 +640,11 @@ struct Usage {
 
 pub fn context_snapshot(state: &AppState) -> Value {
     let activity = state.activity_snapshot();
-    let codex = codex_usage();
+    let cfg = state.config_snapshot();
+    let allowed = |id: &str, read: fn() -> Option<Usage>| {
+        cfg.history_sources.contains(id).then(read).flatten()
+    };
+    let codex = allowed("codex", codex_usage);
     // Codex records the real window for the model it runs; reuse it for others.
     let known = codex
         .as_ref()
@@ -660,7 +664,7 @@ pub fn context_snapshot(state: &AppState) -> Value {
             "Claude",
             file_route(&claude_desktop_profile_path())
                 .or_else(|| file_route(&claude_settings_path())),
-            claude_usage().or_else(|| from_proxy("claude")),
+            allowed("claude", claude_usage).or_else(|| from_proxy("claude")),
         ),
         (
             "opencode",
@@ -674,7 +678,7 @@ pub fn context_snapshot(state: &AppState) -> Value {
             "gemini",
             "Gemini CLI",
             file_route(&gemini_env_path()),
-            gemini_usage().or_else(|| from_proxy("gemini")),
+            allowed("gemini", gemini_usage).or_else(|| from_proxy("gemini")),
         ),
         (
             "deepseek",

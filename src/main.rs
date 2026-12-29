@@ -485,7 +485,12 @@ async fn api_changelog(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ChangelogQuery>,
 ) -> Json<Value> {
-    let repo = resolved_update_repo(&state.config_snapshot().update_repo);
+    let cfg = state.config_snapshot();
+    let repo = if q.refresh == Some(1) || cfg.background_updates {
+        resolved_update_repo(&cfg.update_repo)
+    } else {
+        String::new()
+    };
     Json(changelog::changelog(&state.client, &repo, q.refresh == Some(1)).await)
 }
 
@@ -500,6 +505,9 @@ async fn api_locations(
     Query(q): Query<LocationsQuery>,
 ) -> Json<Value> {
     let cfg = state.config_snapshot();
+    if !cfg.location_lookups {
+        return Json(json!({"ok":false,"disabled":true,"servers":[],"you":null}));
+    }
     Json(geo::locations(&state.client, &cfg, q.all == Some(1), q.refresh == Some(1)).await)
 }
 
@@ -751,6 +759,12 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "external_cache_max_entries": cfg_snap.external_cache_max_entries,
             "update_repo": resolved_update_repo(&cfg_snap.update_repo),
             "notify_luna": cfg_snap.notify_luna,
+            "history_sources": cfg_snap.history_sources,
+            "location_lookups": cfg_snap.location_lookups,
+            "automatic_catalogs": cfg_snap.automatic_catalogs,
+            "test_on_wire": cfg_snap.test_on_wire,
+            "background_updates": cfg_snap.background_updates,
+            "log_proxy_events": cfg_snap.log_proxy_events,
             "show_balances": cfg_snap.show_balances,
             "blocked_models": cfg_snap.blocked_models,
             "hide_mascot": cfg_snap.hide_mascot,
@@ -849,6 +863,12 @@ struct SettingsReq {
     blocked_models: Option<Vec<String>>,
     hide_mascot: Option<bool>,
     notify_luna: Option<bool>,
+    history_sources: Option<std::collections::BTreeSet<String>>,
+    location_lookups: Option<bool>,
+    automatic_catalogs: Option<bool>,
+    test_on_wire: Option<bool>,
+    background_updates: Option<bool>,
+    log_proxy_events: Option<bool>,
     show_balances: Option<bool>,
     exa_overlay: Option<bool>,
     auto_check: Option<notices::AutoCheck>,
@@ -942,6 +962,30 @@ async fn api_settings(
         }
         if let Some(v) = req.notify_luna {
             cfg.notify_luna = v;
+        }
+        if let Some(sources) = req.history_sources {
+            if sources
+                .iter()
+                .any(|s| !usage_sync::HISTORY_SOURCES.contains(&s.as_str()))
+            {
+                return Err("Unknown history source.".into());
+            }
+            cfg.history_sources = sources;
+        }
+        if let Some(v) = req.location_lookups {
+            cfg.location_lookups = v;
+        }
+        if let Some(v) = req.automatic_catalogs {
+            cfg.automatic_catalogs = v;
+        }
+        if let Some(v) = req.test_on_wire {
+            cfg.test_on_wire = v;
+        }
+        if let Some(v) = req.background_updates {
+            cfg.background_updates = v;
+        }
+        if let Some(v) = req.log_proxy_events {
+            cfg.log_proxy_events = v;
         }
         if let Some(v) = req.show_balances {
             cfg.show_balances = v;
@@ -1492,11 +1536,13 @@ async fn api_save_provider(
             .or_insert_with(ProviderProbeState::default);
     }
 
-    let st_clone = state.clone();
-    let pid_clone = pid.clone();
-    tokio::spawn(async move {
-        scan_provider_catalog(st_clone, pid_clone).await;
-    });
+    if state.config_snapshot().automatic_catalogs {
+        let st_clone = state.clone();
+        let pid_clone = pid.clone();
+        tokio::spawn(async move {
+            scan_provider_catalog(st_clone, pid_clone).await;
+        });
+    }
 
     (StatusCode::OK, Json(json!({ "ok": true, "id": pid }))).into_response()
 }
@@ -1786,6 +1832,7 @@ async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportRe
         Ok(file) => file,
         Err(e) => return refused(format!("This isn't an Exo settings file: {e}")),
     };
+    let submitted = file.providers.len();
     for entry in file.providers.values_mut() {
         entry.base_url = normalize_base_url(&entry.base_url);
     }
@@ -1813,7 +1860,9 @@ async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportRe
     }) {
         return refused(message);
     }
-    Json(json!({ "ok": true, "imported": imported }))
+    Json(
+        json!({ "ok": true, "imported": imported, "skipped":submitted-imported, "merged":req.merge }),
+    )
 }
 
 /// Takes over the settings the file `has`, and leaves the rest alone.
@@ -1888,23 +1937,11 @@ fn merge_import(
     if has("notify_luna") {
         cfg.notify_luna = file.notify_luna;
     }
-    if has("show_balances") {
-        cfg.show_balances = file.show_balances;
-    }
     if has("exa_overlay") {
         cfg.exa_overlay = file.exa_overlay;
     }
     if has("model_upgrader_enabled") {
         cfg.model_upgrader_enabled = file.model_upgrader_enabled;
-    }
-    if has("auto_check") {
-        cfg.auto_check = file.auto_check;
-    }
-    if has("dubias") {
-        cfg.dubias = file.dubias;
-    }
-    if has("balance_providers") {
-        cfg.balance_providers = file.balance_providers;
     }
     if has("model_upgrade_rules") {
         cfg.model_upgrade_rules = upgrader::sanitize_rules(file.model_upgrade_rules, cfg);
@@ -1945,15 +1982,6 @@ fn merge_import(
     }
     if has("decacher_mode") {
         cfg.decacher_mode = file.decacher_mode;
-    }
-    if has("plugins") {
-        cfg.plugins = file.plugins;
-    }
-    if has("external_cache_enabled") {
-        cfg.external_cache_enabled = file.external_cache_enabled;
-    }
-    if has("external_cache_dir") {
-        cfg.external_cache_dir = file.external_cache_dir;
     }
     if has("external_cache_ttl_seconds") {
         cfg.external_cache_ttl_seconds = file.external_cache_ttl_seconds.clamp(30, 7 * 24 * 3600);
@@ -2162,7 +2190,7 @@ async fn ensure_models_tested_for_wiring(
         .and_then(|(pid, _, _)| cfg.providers.get(pid))
         .map(|p| p.stealth_mode && p.stealth_skip_probes)
         .unwrap_or(false);
-    if !skip_test {
+    if !skip_test && cfg.test_on_wire {
         if let Some((pid, _, _)) = resolved.as_ref() {
             if is_stealth {
                 // Stealth mode: never fire synthetic POST "Reply with OK." probes; only fetch GET /v1/models if catalog is empty.
@@ -2217,7 +2245,14 @@ async fn ensure_models_tested_for_wiring(
             .unwrap_or((0, 0, 0, 0));
 
         // Abort activation when ALL matching models failed (never fall back to bundled/all models)
-        if !is_stealth && tested_count > 0 && ok_count == 0 && rl_count == 0 && fail_count > 0 {
+        if cfg.test_on_wire
+            && !skip_test
+            && !is_stealth
+            && tested_count > 0
+            && ok_count == 0
+            && rl_count == 0
+            && fail_count > 0
+        {
             return Err(format!(
                 "All {} {} models on {} failed live testing (0 OK, {} failed). Activation aborted so {} isn't loaded with broken or default models.",
                 fail_count,
@@ -3187,8 +3222,8 @@ async fn main() {
         });
     }
 
-    // Light startup: scan only the currently active Codex provider (keeps launch fast & quiet)
-    {
+    // Startup should never contact an upstream without the local user's consent.
+    if state.config_snapshot().automatic_catalogs {
         let st_boot = state.clone();
         tokio::spawn(async move {
             let active_pid = {

@@ -164,6 +164,7 @@ const Board = {
   },
   async save() {
     const app = Board.app, ids = Board.ids();
+    if (app === 'cli' && !confirmCliWiring()) return;
     Board.saving = true;
     Board.error = '';
     Board.paint();

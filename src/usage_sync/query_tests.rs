@@ -219,7 +219,7 @@ fn the_spreadsheet_has_what_the_page_shows() {
                     with_status(odd, 500),
                 ],
             );
-            let csv = |q: &UsageQuery| UsageSyncStore::new().export_csv(q);
+            let csv = |q: &UsageQuery| UsageSyncStore::with_all_fixtures().export_csv(q);
 
             let text = csv(&query(|_| {}));
             let text = text
