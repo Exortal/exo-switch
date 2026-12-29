@@ -851,12 +851,9 @@ pub fn wire_opencode(
                     model.extend(old);
                     model
                 }
-                Some(_) => {
-                    return Err(format!(
-                        "Expected an object for model '{id}' in opencode.json"
-                    ))
-                }
-                None => generated(),
+                // A scalar is not an OpenCode model object. Repair just that
+                // selected entry; the undo step retains the original document.
+                _ => generated(),
             };
             if let Some(patch) = fields.get(id).or_else(|| fields.get(slug)) {
                 merge_model_fields(&mut model, patch);

@@ -529,9 +529,29 @@ pub fn normalize_base_url(url: &str) -> String {
     if u.is_empty() {
         return String::new();
     }
-    let low = u.to_lowercase();
-    if !low.starts_with("http://") && !low.starts_with("https://") {
+    if !u.contains("://") {
         u = format!("https://{}", u);
+    }
+    let Ok(parsed) = reqwest::Url::parse(&u) else {
+        return String::new();
+    };
+    let local = parsed.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && local))
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || u.contains('\\')
+        || u.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return String::new();
     }
     let authority = u.split_once("://").map(|(_, rest)| rest).unwrap_or(&u);
     if !authority.contains('/') {
@@ -1266,6 +1286,29 @@ pub fn resolve_active_provider<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_only_travel_to_tls_or_loopback_addresses() {
+        for url in [
+            "file:///tmp/x",
+            "http://relay.example/v1",
+            "http://localhost.example/v1",
+            "https://name:password@relay.example",
+            "https://relay.example?key=fixture",
+            "https://relay.example/v1#other",
+            "https://relay.example/a b",
+        ] {
+            assert!(normalize_base_url(url).is_empty(), "{url}");
+        }
+        for url in [
+            "http://[::1]:8000",
+            "http://127.0.0.1:1234",
+            "http://localhost:9000",
+            "https://relay.example",
+        ] {
+            assert_eq!(normalize_base_url(url), format!("{url}/v1"));
+        }
+    }
 
     #[test]
     fn only_host_only_urls_get_the_default_v1_suffix() {

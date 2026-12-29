@@ -234,7 +234,11 @@ pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
             if existing.default_model.is_empty() && !bp.default_model.is_empty() {
                 existing.default_model = bp.default_model.to_string();
             }
-            if existing.keys.is_empty() && !resolved_key.is_empty() {
+            if existing.keys.is_empty()
+                && !resolved_key.is_empty()
+                && crate::config::normalize_base_url(&existing.base_url)
+                    == crate::config::normalize_base_url(bp.base_url)
+            {
                 existing.keys.push(resolved_key);
             }
             for (hk, hv) in bp.headers {

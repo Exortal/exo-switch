@@ -697,7 +697,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "session_only": session.is_some(),
                 "default_model": entry.default_model,
                 "fallback_model": entry.fallback_model,
-                "extra_headers": entry.extra_headers,
+                "header_count": entry.extra_headers.len(),
                 "protocol": if entry.protocol.is_empty() { "auto" } else { &entry.protocol },
                 "mirror_urls": entry.mirror_urls,
                 "agents_md_models": entry.model_agents_md.keys().collect::<Vec<_>>(),
@@ -1213,6 +1213,10 @@ async fn api_get_provider(State(state): State<Arc<AppState>>, Path(pid): Path<St
         let mut val = serde_json::to_value(entry).unwrap_or_default();
         if let Some(map) = val.as_object_mut() {
             map.insert("id".to_string(), Value::String(pid));
+            map.remove("keys");
+            map.remove("extra_headers");
+            map.insert("key_count".into(), json!(entry.keys.len()));
+            map.insert("header_count".into(), json!(entry.extra_headers.len()));
         }
         (StatusCode::OK, Json(val)).into_response()
     } else {
@@ -1305,12 +1309,12 @@ async fn api_save_provider(
     if name.is_empty() || base_url.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "message": "Provider name and Base URL are required." })),
+            Json(json!({ "ok": false, "message": "Enter a provider name and an HTTPS URL without credentials, query or fragment. HTTP is allowed only on loopback." })),
         )
             .into_response();
     }
 
-    let keys = parse_string_lines_or_array(req.keys, false).unwrap_or_default();
+    let keys = parse_string_lines_or_array(req.keys, false);
     let mirrors_opt = parse_string_lines_or_array(req.mirror_urls, true);
 
     let mut fallback = req.fallback_model.unwrap_or_default().trim().to_string();
@@ -1345,6 +1349,18 @@ async fn api_save_provider(
 
     let saved = state.persist_config(|cfg| {
         let prev = cfg.providers.get(&pid).cloned();
+        let same = prev
+            .as_ref()
+            .filter(|old| normalize_base_url(&old.base_url) == base_url);
+        // Missing means keep on the same destination only. An explicit empty
+        // value clears this field. Never hand a stored credential to a new URL.
+        let keys = keys
+            .or_else(|| same.map(|p| p.keys.clone()))
+            .unwrap_or_default();
+        if same.is_none() {
+            cfg.balance_providers.remove(&pid);
+            cfg.sessions.remove(&pid);
+        }
         // Saving over it would lose its keys.
         if is_new && prev.is_some() {
             return Err(taken.clone());
@@ -1370,7 +1386,7 @@ async fn api_save_provider(
             .unwrap_or_default();
         let extra_headers = req
             .extra_headers
-            .or_else(|| prev.as_ref().map(|p| p.extra_headers.clone()))
+            .or_else(|| same.map(|p| p.extra_headers.clone()))
             .unwrap_or_default();
         let protocol_raw = req
             .protocol
@@ -1591,6 +1607,7 @@ async fn api_set_default(State(state): State<Arc<AppState>>, Path(pid): Path<Str
 #[derive(Deserialize, Default)]
 struct SpeedtestReq {
     promote: Option<bool>,
+    approved_url: Option<String>,
     /// Test a single address instead of the primary and all mirrors.
     only: Option<String>,
 }
@@ -1613,7 +1630,7 @@ async fn api_speedtest(
             .into_response();
     };
     if let Some(url) = &req.only {
-        // Only addresses saved for this provider: the request carries its key.
+        // Latency tests never send credentials. Only test configured addresses.
         if *url != entry.base_url && !entry.mirror_urls.contains(url) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1629,35 +1646,43 @@ async fn api_speedtest(
     let mut promoted: Option<String> = None;
 
     if req.promote.unwrap_or(false) {
-        if let Some(best) = results.iter().find(|r| r.ok) {
-            if !best.is_primary {
-                let best_url = best.url.clone();
-                if let Err(message) = state.persist_config(|cfg| {
-                    if let Some(p) = cfg.providers.get_mut(&pid) {
-                        if p.base_url != entry.base_url || !p.mirror_urls.contains(&best_url) {
-                            return Err("Provider changed during speed test. Try again.".into());
-                        }
-                        let old_primary = normalize_base_url(&p.base_url);
-                        p.base_url = best_url.clone();
-                        p.mirror_urls.retain(|u| normalize_base_url(u) != best_url);
-                        if !old_primary.is_empty()
-                            && !p
-                                .mirror_urls
-                                .iter()
-                                .any(|u| normalize_base_url(u) == old_primary)
-                        {
-                            p.mirror_urls.push(old_primary);
-                        }
-                        Ok(())
-                    } else {
-                        Err("Provider not found".into())
-                    }
-                }) {
-                    return save_error(message);
+        let Some(best) = results
+            .iter()
+            .find(|r| r.ok && !r.is_primary && Some(&r.url) == req.approved_url.as_ref())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({"ok":false,"message":"Choose the exact reachable mirror to authorize."}),
+                ),
+            )
+                .into_response();
+        };
+        let best_url = best.url.clone();
+        if let Err(message) = state.persist_config(|cfg| {
+            if let Some(p) = cfg.providers.get_mut(&pid) {
+                if p.base_url != entry.base_url || !p.mirror_urls.contains(&best_url) {
+                    return Err("Provider changed during speed test. Try again.".into());
                 }
-                promoted = Some(best_url);
+                let old_primary = normalize_base_url(&p.base_url);
+                p.base_url = best_url.clone();
+                p.mirror_urls.retain(|u| normalize_base_url(u) != best_url);
+                if !old_primary.is_empty()
+                    && !p
+                        .mirror_urls
+                        .iter()
+                        .any(|u| normalize_base_url(u) == old_primary)
+                {
+                    p.mirror_urls.push(old_primary);
+                }
+                Ok(())
+            } else {
+                Err("Provider not found".into())
             }
+        }) {
+            return save_error(message);
         }
+        promoted = Some(best_url);
     }
 
     (
@@ -1764,7 +1789,20 @@ async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportRe
     for entry in file.providers.values_mut() {
         entry.base_url = normalize_base_url(&entry.base_url);
     }
-    file.providers.retain(|_, entry| !entry.base_url.is_empty());
+    file.providers.retain(|pid, entry| {
+        entry.mirror_urls = entry
+            .mirror_urls
+            .iter()
+            .map(|url| normalize_base_url(url))
+            .filter(|url| !url.is_empty())
+            .collect();
+        !entry.base_url.is_empty()
+            && !pid.is_empty()
+            && pid.len() <= 128
+            && !pid
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '%' | '\\'))
+    });
     let imported = file.providers.len();
     if imported == 0 {
         return refused("This file has no providers with an address.".to_string());
@@ -1806,6 +1844,10 @@ fn merge_import(
             if entry.extra_headers.is_empty() {
                 entry.extra_headers = old.extra_headers.clone();
             }
+        }
+        if same.is_none() {
+            cfg.sessions.remove(&pid);
+            cfg.balance_providers.remove(&pid);
         }
         cfg.providers.insert(pid, entry);
     }

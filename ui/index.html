@@ -1530,7 +1530,7 @@
           <section class="panel st" data-part="backup" aria-label="Backup and import">
             <header><h3>Backup and import</h3></header>
             <div class="st-row">
-              <div class="st-say"><b>Save your setup to a file</b><p>Without keys it is safe to share.</p></div>
+              <div class="st-say"><b>Save your setup to a file</b><p>Even without keys, backups may contain private notes and addresses. Review before sharing.</p></div>
               <div class="st-do"><button type="button" class="btn btn-sm" onclick="exportConfig(false)">Without keys</button><button type="button" class="btn btn-sm" onclick="exportConfig(true)">With keys</button></div>
             </div>
             <div class="st-row">
@@ -1788,7 +1788,7 @@
         <label>Accent Color</label>
         <div class="swatches" id="swatchRow"></div>
       </div>
-      <div class="field"><label>API keys (first key in strict mode)</label><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /></div>
+      <div class="field"><label>API keys (first key in strict mode)</label><small id="storedKeys" hidden></small><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /><label id="clearKeysLabel" hidden><input type="checkbox" id="clearKeys" /> Clear saved keys</label></div>
       <div class="field"><label>Default Model (optional)</label><input id="fDefModel" placeholder="Leave blank to keep current Codex model" /></div>
       <div class="field"><label>Fallback Model (Luna models stripped automatically)</label><input id="fFallback" placeholder="Optional fallback on 400/404" /></div>
       <div class="field">
@@ -1834,7 +1834,7 @@
       <div class="field"><label>Mirror Base URLs (optional, one per line for Speedtest)</label><textarea id="fMirrors" rows="2" placeholder="https://mirror1.example.com/v1&#10;https://mirror2.example.com/v1"></textarea></div>
       <div class="field"><label for="fUserAgent">Upstream User-Agent (optional)</label><input id="fUserAgent" maxlength="256" placeholder="Leave blank for the normal client header" /><small>Use a value supported by your provider. This does not upgrade the harness or add protocol capabilities.</small></div>
       <div class="field"><label>Provider AGENTS.md (shipped before your harness's AGENTS.md)</label><textarea id="fAgentsMd" rows="6" placeholder="# This relay&#10;- Stops at 100 turns a session: wrap up by turn 90.&#10;- Drops images over 1 MB: describe them in text instead of attaching them."></textarea></div>
-      <div class="field"><label>Extra Headers (one per line as Header: Value)</label><textarea id="fHeaders" rows="3" placeholder="X-ExosAI-Client: codex"></textarea></div>
+      <div class="field"><label>Extra Headers (one per line as Header: Value)</label><small id="storedHeaders" hidden></small><textarea id="fHeaders" rows="3" placeholder="X-ExosAI-Client: codex"></textarea><label id="clearHeadersLabel" hidden><input type="checkbox" id="clearHeaders" /> Clear saved headers</label></div>
     </div>
     <div class="modal-foot">
       <button class="btn" onclick="closeDrawer()">Cancel</button>
@@ -2758,7 +2758,7 @@ async function saveQuickKey() {
   const payload = {
     id: p.id, name: p.name, sub: p.sub, base_url: p.base_url, env_key: p.env_key,
     accent: p.accent, keys: val, default_model: p.default_model,
-    fallback_model: p.fallback_model, extra_headers: p.extra_headers || {}
+    fallback_model: p.fallback_model
   };
   const r = await fetch('/_api/provider', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
   const d = await r.json();
@@ -3895,12 +3895,23 @@ function renderSwatches() {
     `<div class="swatch ${c.toLowerCase()===drawerAccent.toLowerCase()?'active':''}" style="background:${c}" onclick="drawerAccent='${c}';renderSwatches()"></div>`
   ).join('');
 }
+function prepareCredentials(provider = {}) {
+  KeyList.load([]);
+  byId('fHeaders').value = '';
+  for (const [field, count] of [['Keys', provider.key_count], ['Headers', provider.header_count]]) {
+    byId('clear' + field).checked = false;
+    const hint = byId('stored' + field);
+    hint.hidden = byId('clear' + field + 'Label').hidden = !count;
+    hint.textContent = count ? count + ' saved. Leave blank to keep, or enter a complete replacement.' : '';
+  }
+  byId('fUrl').dataset.saved = provider.base_url || '';
+}
 function openDrawer() {
   toolEl('presetField').hidden = false;
   Presets.open();
 
   document.getElementById('drawerTitle').textContent = 'Add Provider';
-  KeyList.load([]);
+  prepareCredentials();
   ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders','fUserAgent','fAgentsMd'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('fProtocol').value = 'auto';
   byId('fStealthPin').checked = byId('fStealthProbes').checked = true;
@@ -3923,7 +3934,7 @@ async function editSelected() {
   document.getElementById('fSub').value = p.sub || '';
   document.getElementById('fUrl').value = p.base_url || '';
   document.getElementById('fEnv').value = p.env_key || '';
-  KeyList.load(p.keys || []);
+  prepareCredentials(p);
   document.getElementById('fDefModel').value = p.default_model || '';
   document.getElementById('fFallback').value = p.fallback_model || '';
   byId('fUserAgent').value = p.user_agent || '';
@@ -3934,18 +3945,19 @@ async function editSelected() {
   document.getElementById('fSessionFilter').value = p.session_filter_mode || '';
   document.getElementById('fDecacherMode').value = p.decacher_mode || '';
   document.getElementById('fMirrors').value = (p.mirror_urls || []).join('\n');
-  const hdrs = p.extra_headers || {};
-  document.getElementById('fHeaders').value = Object.entries(hdrs).map(([k,v]) => `${k}: ${v}`).join('\n');
   document.getElementById('fAgentsMd').value = p.agents_md || '';
   drawerAccent = p.accent || '#E86A33'; renderSwatches();
   document.body.classList.add('modal-open');
   document.getElementById('drawerBg').classList.add('open');
 }
 function closeDrawer() {
+  prepareCredentials();
   document.body.classList.remove('modal-open');
   document.getElementById('drawerBg').classList.remove('open');
 }
 async function saveProvider() {
+  const previous = byId('fUrl').dataset.saved;
+  if (previous && previous !== byId('fUrl').value.trim() && !confirm('Changing the address discards existing keys and headers. Only newly entered credentials will be used. Continue?')) return;
   const extra_headers = {};
   (document.getElementById('fHeaders').value || '').split('\n').forEach(line => {
     const idx = line.indexOf(':');
@@ -3961,7 +3973,7 @@ async function saveProvider() {
     base_url: document.getElementById('fUrl').value.trim(),
     env_key: document.getElementById('fEnv').value.trim(),
     accent: drawerAccent,
-    keys: document.getElementById('fKeys').value,
+    keys: byId('clearKeys').checked ? [] : byId('fKeys').value.trim() || undefined,
     default_model: document.getElementById('fDefModel').value.trim(),
     fallback_model: document.getElementById('fFallback').value.trim(),
     protocol: document.getElementById('fProtocol').value || 'auto',
@@ -3973,7 +3985,7 @@ async function saveProvider() {
     decacher_mode: document.getElementById('fDecacherMode').value || '',
     agents_md: byId("fAgentsMd").value,
     mirror_urls: document.getElementById('fMirrors').value,
-    extra_headers,
+    extra_headers: byId('clearHeaders').checked ? {} : Object.keys(extra_headers).length ? extra_headers : undefined,
   };
   const r = await fetch('/_api/provider', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
   const d = await r.json();

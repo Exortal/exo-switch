@@ -1975,45 +1975,20 @@ pub async fn speedtest_provider_mirrors(
         }
     }
 
-    let key = entry
-        .keys
-        .iter()
-        .map(|k| k.trim())
-        .find(|k| !k.is_empty())
-        .unwrap_or("")
-        .to_string();
-
+    // A speed test measures reachability, not authentication. Never send provider
+    // credentials, custom headers or the last harness identity to a candidate mirror.
     let mut handles = Vec::with_capacity(urls.len());
     for (url, is_primary) in urls {
         let cl = client.clone();
-        let entry_cl = entry.clone();
-        let key_cl = key.clone();
         handles.push(tokio::spawn(async move {
             let t0 = Instant::now();
-            let mut hdrs = reqwest::header::HeaderMap::new();
-            if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_any_ua()) {
-                hdrs.insert(reqwest::header::USER_AGENT, uv);
-            }
-            if !key_cl.is_empty() {
-                if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key_cl))
-                {
-                    hdrs.insert(reqwest::header::AUTHORIZATION, v);
-                }
-            }
-            apply_provider_headers(&mut hdrs, &entry_cl, &url);
             let target = format!("{}/models", url.trim_end_matches('/'));
-            match cl
-                .get(&target)
-                .headers(hdrs)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-            {
+            match cl.get(&target).timeout(Duration::from_secs(5)).send().await {
                 Ok(resp) => {
                     let st = resp.status().as_u16();
                     MirrorSpeedResult {
                         url,
-                        ok: resp.status().is_success(),
+                        ok: resp.status().is_success() || matches!(st, 401 | 403),
                         status: st,
                         latency_ms: t0.elapsed().as_millis() as u64,
                         is_primary,
@@ -2264,14 +2239,7 @@ pub fn scan_env_conflicts() -> Vec<EnvConflict> {
         {
             continue;
         }
-        let chars: Vec<char> = val.chars().collect();
-        let masked = if chars.len() > 12 {
-            let head: String = chars[..6].iter().collect();
-            let tail: String = chars[chars.len() - 4..].iter().collect();
-            format!("{}...{}", head, tail)
-        } else {
-            "***".to_string()
-        };
+        let masked = "Set".to_string();
         out.push(EnvConflict {
             name: (*name).to_string(),
             masked_value: masked,

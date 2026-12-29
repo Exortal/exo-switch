@@ -852,3 +852,121 @@ fn management_requires_a_local_session_including_streams_and_exports() {
         },
     );
 }
+
+#[test]
+fn editing_metadata_preserves_secrets_only_at_the_same_destination() {
+    run(
+        "editing_metadata_preserves_secrets_only_at_the_same_destination",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let url = exo.state.config_snapshot().providers["main"]
+                    .base_url
+                    .clone();
+                exo.state.update_config(|cfg| {
+                    let entry = cfg.providers.get_mut("main").unwrap();
+                    entry.env_key = "FIXTURE_ONLY_API_KEY".into();
+                    entry
+                        .extra_headers
+                        .insert("x-private".into(), "fixture-only-header".into());
+                });
+                for path in ["/_api/provider/main", "/_api/state"] {
+                    let res = exo
+                        .http
+                        .get(format!("{}{path}", exo.base))
+                        .header("x-exo-session", crate::guard::session())
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(res.status(), 200);
+                    let text = res.text().await.unwrap();
+                    assert!(
+                        !text.contains("key-main")
+                            && !text.contains("fixture-only-header")
+                            && !text.contains("x-private")
+                    );
+                    assert!(text.contains("header_count"));
+                }
+                let edit = |url: &str| {
+                    exo.http
+                        .post(format!("{}/_api/provider", exo.base))
+                        .header("x-exo-session", crate::guard::session())
+                        .json(&json!({"id":"main","name":"Updated","base_url":url}))
+                        .send()
+                };
+                assert_eq!(edit(&url).await.unwrap().status(), 200);
+                let cfg = exo.state.config_snapshot();
+                assert_eq!(cfg.providers["main"].keys, ["key-main"]);
+                assert_eq!(
+                    cfg.providers["main"].extra_headers["x-private"],
+                    "fixture-only-header"
+                );
+                assert!(crate::config::get_user_env_var("FIXTURE_ONLY_API_KEY").is_empty());
+                assert_eq!(
+                    edit(&format!("{url}/different")).await.unwrap().status(),
+                    200
+                );
+                let cfg = exo.state.config_snapshot();
+                assert!(
+                    cfg.providers["main"].keys.is_empty()
+                        && cfg.providers["main"].extra_headers.is_empty()
+                );
+            })
+        },
+    );
+}
+
+#[test]
+fn latency_probes_are_anonymous_and_promotion_is_destination_specific() {
+    run(
+        "latency_probes_are_anonymous_and_promotion_is_destination_specific",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let url = serve(Router::new().fallback(|headers: HeaderMap| async move {
+                    if ["authorization", "x-api-key", "x-private", "x-exo-session"]
+                        .iter()
+                        .any(|k| headers.contains_key(*k))
+                    {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }))
+                .await;
+                let a = format!("{url}/primary/v1");
+                let b = format!("{url}/mirror/v1");
+                exo.state.update_config(|cfg| {
+                    let entry = cfg.providers.get_mut("main").unwrap();
+                    entry.base_url = a.clone();
+                    entry.mirror_urls = vec![b.clone()];
+                    entry
+                        .extra_headers
+                        .insert("x-private".into(), "fixture-only-header".into());
+                });
+                let test = |body: Value| {
+                    exo.http
+                        .post(format!("{}/_api/speedtest/main", exo.base))
+                        .header("x-exo-session", crate::guard::session())
+                        .json(&body)
+                        .send()
+                };
+                assert_eq!(test(json!({"promote":true})).await.unwrap().status(), 400);
+                assert_eq!(exo.state.config_snapshot().providers["main"].base_url, a);
+                let result = test(json!({"promote":true,"approved_url":b}))
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                assert_eq!(result["promoted"], b);
+                assert!(result["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["status"] == 401));
+                assert_eq!(exo.state.config_snapshot().providers["main"].base_url, b);
+            })
+        },
+    );
+}

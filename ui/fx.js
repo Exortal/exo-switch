@@ -1024,9 +1024,13 @@ const Speed = {
       b.className = 'btn btn-primary btn-sm';
       b.textContent = `Use mirror ${res[0].i}`;
       b.onclick = async () => {
+        const target = res[0].url;
+        if (!confirm('Use ' + target + ' as primary? Future requests send your API keys and custom headers there. Speed tests do not verify credentials.')) return;
         b.disabled = true;
-        await fetch('/_api/speedtest/' + encodeURIComponent(pid), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ promote: true }) });
-        toast('Fastest address is now the primary one');
+        const response = await fetch('/_api/speedtest/' + encodeURIComponent(pid), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ promote: true, approved_url: target }) });
+        const result = await response.json();
+        if (!result.ok) { b.disabled = false; toast(result.message || 'Could not change address'); return; }
+        toast('Approved mirror is now the primary address');
         hideToolResult();
         fetchState();
       };
