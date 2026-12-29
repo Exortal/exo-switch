@@ -349,7 +349,8 @@ fn your_own_headers_stay_with_the_address_they_were_made_for() {
 
 #[tokio::test]
 async fn relays_are_asked_in_turn_until_one_address_answers() {
-    let cases: [(&'static [(&str, u16, &str)], &str); 5] = [
+    type Replies = &'static [(&'static str, u16, &'static str)];
+    let cases: [(Replies, &str); 5] = [
         (
             &[(
                 "/v1/usage",

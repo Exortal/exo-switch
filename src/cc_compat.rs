@@ -131,7 +131,7 @@ fn sanitize_pid(raw: &str) -> String {
     }
 }
 
-fn first_nonempty<'a>(vals: &[Option<&'a str>]) -> String {
+fn first_nonempty(vals: &[Option<&str>]) -> String {
     for v in vals.iter().flatten() {
         let t = v.trim();
         if !t.is_empty() {
@@ -491,8 +491,8 @@ fn upsert_provider(
             changed = true;
         }
         for (k, v) in extracted.extra_headers {
-            if !existing.extra_headers.contains_key(&k) {
-                existing.extra_headers.insert(k, v);
+            if let std::collections::btree_map::Entry::Vacant(e) = existing.extra_headers.entry(k) {
+                e.insert(v);
                 changed = true;
             }
         }

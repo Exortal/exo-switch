@@ -51,6 +51,8 @@ pub fn shutdown_tray() {
 pub fn shutdown_tray() {}
 
 #[cfg(windows)]
+// Match the Win32 declarations so the layout can be checked against the SDK.
+#[allow(clippy::upper_case_acronyms)]
 mod win_tray {
     use std::ffi::c_void;
     use std::ptr;

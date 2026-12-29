@@ -176,10 +176,16 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 const DEFAULT_CODEX_UA: &str = "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64)";
 const DEFAULT_CLAUDE_UA: &str = "claude-cli/2.1.0 (external, cli)";
 
-fn observed_ua_store() -> &'static Mutex<(Option<String>, Option<String>, Option<String>)> {
-    static STORE: OnceLock<Mutex<(Option<String>, Option<String>, Option<String>)>> =
-        OnceLock::new();
-    STORE.get_or_init(|| Mutex::new((None, None, None)))
+#[derive(Default)]
+struct ObservedAgents {
+    codex: Option<String>,
+    claude: Option<String>,
+    last: Option<String>,
+}
+
+fn observed_ua_store() -> &'static Mutex<ObservedAgents> {
+    static STORE: OnceLock<Mutex<ObservedAgents>> = OnceLock::new();
+    STORE.get_or_init(Default::default)
 }
 
 pub(crate) fn record_observed_ua(ua: &str) {
@@ -190,11 +196,11 @@ pub(crate) fn record_observed_ua(ua: &str) {
     let low = trimmed.to_ascii_lowercase();
     if let Ok(mut g) = observed_ua_store().lock() {
         if low.contains("codex") {
-            g.0 = Some(trimmed.to_string());
+            g.codex = Some(trimmed.to_string());
         } else if low.contains("claude") {
-            g.1 = Some(trimmed.to_string());
+            g.claude = Some(trimmed.to_string());
         }
-        g.2 = Some(trimmed.to_string());
+        g.last = Some(trimmed.to_string());
     }
 }
 
@@ -202,7 +208,7 @@ pub(crate) fn last_codex_ua() -> String {
     observed_ua_store()
         .lock()
         .ok()
-        .and_then(|g| g.0.clone())
+        .and_then(|g| g.codex.clone())
         .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
 }
 
@@ -210,7 +216,7 @@ pub(crate) fn last_claude_ua() -> String {
     observed_ua_store()
         .lock()
         .ok()
-        .and_then(|g| g.1.clone())
+        .and_then(|g| g.claude.clone())
         .unwrap_or_else(|| DEFAULT_CLAUDE_UA.to_string())
 }
 
@@ -218,7 +224,7 @@ pub(crate) fn last_any_ua() -> String {
     observed_ua_store()
         .lock()
         .ok()
-        .and_then(|g| g.2.clone().or_else(|| g.0.clone()).or_else(|| g.1.clone()))
+        .and_then(|g| g.last.clone())
         .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
 }
 
@@ -2149,9 +2155,7 @@ impl ReasoningLoopGuard {
                 return None;
             }
             "response.output_item.done" => {
-                let Some(item) = val.get("item") else {
-                    return None;
-                };
+                let item = val.get("item")?;
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if item_type != "reasoning" {
                     self.reset();
@@ -2580,7 +2584,7 @@ async fn forward_routed(
         if let Some(dec) = crate::upgrader::evaluate_upgrade(
             &cfg_snap,
             &primary_pid,
-            &primary_entry,
+            primary_entry,
             probe_snap.as_ref(),
             &req_model_any,
         )
@@ -3985,7 +3989,7 @@ async fn forward_routed(
                             break;
                         }
                         if active_keys > 1 {
-                            let key_cd = delay.clamp(5.0, cooldown_sec.max(15.0).min(60.0));
+                            let key_cd = delay.clamp(5.0, cooldown_sec.clamp(15.0, 60.0));
                             if let Ok(mut m) = slot.meta.lock() {
                                 m.cooldown_until = now_secs() + key_cd;
                             }

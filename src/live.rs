@@ -1071,7 +1071,7 @@ fn walk(dir: &Path, depth: usize, keep: &dyn Fn(&Path) -> bool, best: &mut Vec<(
         } else if keep(&p) {
             best.push((mtime_of(&meta), p));
             if best.len() > 64 {
-                best.sort_by(|a, b| b.0.cmp(&a.0));
+                best.sort_by_key(|entry| std::cmp::Reverse(entry.0));
                 best.truncate(8);
             }
         }
@@ -1090,13 +1090,13 @@ fn newest_files(root: PathBuf, keep: &dyn Fn(&Path) -> bool) -> Vec<(u64, PathBu
                 .into_iter()
                 .filter_map(|(_, p)| Some((mtime_of(&fs::metadata(&p).ok()?), p)))
                 .collect();
-            list.sort_by(|a, b| b.0.cmp(&a.0));
+            list.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             return list;
         }
     }
     let mut best = Vec::new();
     walk(&root, 7, keep, &mut best);
-    best.sort_by(|a, b| b.0.cmp(&a.0));
+    best.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     best.truncate(8);
     if let Ok(mut c) = cache.lock() {
         c.insert(root, (Instant::now(), best.clone()));

@@ -1051,11 +1051,11 @@ pub fn strip_undecryptable_content(body: &Bytes) -> (Bytes, bool) {
                 continue;
             }
 
-            if matches!(item_type.as_str(), "compaction" | "compaction_summary") {
-                if item.get("encrypted_content").is_some() {
-                    changed = true;
-                    continue;
-                }
+            if matches!(item_type.as_str(), "compaction" | "compaction_summary")
+                && item.get("encrypted_content").is_some()
+            {
+                changed = true;
+                continue;
             }
 
             if is_responses_tool_output_type(&item_type) {

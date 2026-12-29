@@ -182,12 +182,12 @@ pub fn claude_desktop_dirs() -> (PathBuf, PathBuf) {
             .unwrap_or_else(|| local_app_data.join("Claude"));
         let threep_dir = pick_windows_claude_dir(&local_app_data, true)
             .unwrap_or_else(|| local_app_data.join("Claude-3p"));
-        return (normal_dir, threep_dir);
+        (normal_dir, threep_dir)
     }
     #[cfg(target_os = "macos")]
     {
         let app_support = home_dir().join("Library").join("Application Support");
-        return (app_support.join("Claude"), app_support.join("Claude-3p"));
+        (app_support.join("Claude"), app_support.join("Claude-3p"))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

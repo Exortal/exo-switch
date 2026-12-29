@@ -696,7 +696,7 @@ fn zcode_gets_an_entry_it_accepts_and_an_old_one_is_repaired() {
             fs::write(&path, file.to_string()).unwrap();
 
             let models = ids(&["exo/one/deepseek-v4", "exo/two/org/model:free"]);
-            set("zcode", &mut test_config(), &models, false).unwrap();
+            set("zcode", &test_config(), &models, false).unwrap();
             let saved: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
             let providers = saved["config"]["providerConfigRules"]["providerRules"]
@@ -739,7 +739,7 @@ fn zcode_gets_an_entry_it_accepts_and_an_old_one_is_repaired() {
             let moved = crate::harnesses::zcode_provider_config_path();
             assert_eq!(moved, data.join(".zcode/v2/provider_config.json"));
             assert!(!is_connected("zcode"));
-            set("zcode", &mut test_config(), &models, false).unwrap();
+            set("zcode", &test_config(), &models, false).unwrap();
             assert!(
                 fs::read_to_string(&moved)
                     .unwrap()
@@ -939,7 +939,7 @@ fn every_app_can_mix_providers_change_them_and_go_back() {
                 let home = fresh_profile();
                 seed(app);
                 let start = everything(&home);
-                let said = set(app, &mut test_config(), &mixed, false).unwrap();
+                let said = set(app, &test_config(), &mixed, false).unwrap();
                 assert!(
                     said.ends_with("now has 3 models from 3 providers."),
                     "{said}"
@@ -965,7 +965,7 @@ fn every_app_can_mix_providers_change_them_and_go_back() {
                 }
                 let first = everything(&home);
 
-                set(app, &mut test_config(), &fewer, false).unwrap();
+                set(app, &test_config(), &fewer, false).unwrap();
                 assert_eq!(app_models(app), fewer, "{app}");
                 assert!(
                     !shown("exo/two/"),
@@ -1004,7 +1004,7 @@ fn long_lists_are_written_whole() {
             .collect();
         for (app, _) in APPS.iter().filter(|(app, _)| !ONE_MODEL.contains(app)) {
             fresh_profile();
-            set(app, &mut test_config(), &long, false).unwrap();
+            set(app, &test_config(), &long, false).unwrap();
             let text = all_text(app);
             let missing: Vec<_> = long.iter().filter(|id| !text.contains(&id[8..])).collect();
             assert!(missing.is_empty(), "{app} lost {missing:?}");
@@ -1031,12 +1031,12 @@ fn a_list_that_cannot_work_is_refused_and_changes_nothing() {
                 seed(app);
                 let start = everything(&home);
                 for list in &bad {
-                    set(app, &mut test_config(), list, false).unwrap_err();
+                    set(app, &test_config(), list, false).unwrap_err();
                 }
                 assert_eq!(start, everything(&home), "{app}");
                 assert!(app_models(app).is_empty() && history(app).unwrap().is_empty());
             }
-            assert!(set("nope", &mut test_config(), &ids(&["exo/one/m"]), false).is_err());
+            assert!(set("nope", &test_config(), &ids(&["exo/one/m"]), false).is_err());
         },
     );
 }
@@ -1060,7 +1060,7 @@ fn gemini_and_hermes_get_settings_where_the_real_apps_read_them() {
             .unwrap();
             set(
                 "gemini",
-                &mut test_config(),
+                &test_config(),
                 &ids(&["exo/one/gpt-5", "exo/two/org/model:free"]),
                 false,
             )
@@ -1091,13 +1091,7 @@ fn gemini_and_hermes_get_settings_where_the_real_apps_read_them() {
                 .unwrap()
                 .contains("oauth-personal"));
 
-            set(
-                "hermes",
-                &mut test_config(),
-                &ids(&["exo/one/gpt-5"]),
-                false,
-            )
-            .unwrap();
+            set("hermes", &test_config(), &ids(&["exo/one/gpt-5"]), false).unwrap();
             let folder = if cfg!(windows) {
                 home.join("local").join("hermes")
             } else {

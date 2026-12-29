@@ -59,14 +59,9 @@ fn is_cancelled(state: &AppState, pid: &str, run_id: u64) -> bool {
             return true;
         }
     }
-    if run_id > 0 {
-        if state.batch_cancel.load(Ordering::Relaxed)
-            || state.batch_id.load(Ordering::Relaxed) != run_id
-        {
-            return true;
-        }
-    }
-    false
+    run_id > 0
+        && (state.batch_cancel.load(Ordering::Relaxed)
+            || state.batch_id.load(Ordering::Relaxed) != run_id)
 }
 
 fn diagnostic(code: u16) -> &'static str {
@@ -364,7 +359,7 @@ async fn invoke_relay_request(
             },
         };
 
-        if res.ok || attempt >= retries || !matches!(res.code, 502 | 503 | 504) {
+        if res.ok || attempt >= retries || !matches!(res.code, 502..=504) {
             return res;
         }
         attempt += 1;

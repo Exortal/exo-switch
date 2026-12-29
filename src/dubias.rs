@@ -1119,19 +1119,20 @@ pub fn enqueue(state: &Arc<AppState>, targets: Vec<Target>, auto: bool, pace: Pa
     }
 }
 
+// Pop and mark the worker idle under the same lock, then release it
+// before doing any network or detector work.
+fn next_check() -> Option<(Target, bool, Pace)> {
+    let mut h = hub();
+    let next = h.queue.pop_front();
+    if next.is_none() {
+        h.run = None;
+    }
+    next
+}
+
 async fn work(state: Arc<AppState>) {
     let mut detector: Option<Arc<Detector>> = None;
-    loop {
-        let Some((t, auto, pace)) = ({
-            let mut h = hub();
-            let next = h.queue.pop_front();
-            if next.is_none() {
-                h.run = None;
-            }
-            next
-        }) else {
-            break;
-        };
+    while let Some((t, auto, pace)) = next_check() {
         let cfg = state.config_snapshot();
         let entry = cfg.providers.get(&t.pid).cloned();
         let mut r = Record {

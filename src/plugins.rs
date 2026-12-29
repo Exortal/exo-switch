@@ -886,7 +886,7 @@ mod tests {
             .expect("sample plugin should load");
         assert!(sample.manifest.capabilities.iter().any(|c| c == CAP_ROUTE));
         let dir = sample.dir.clone();
-        let argv: Vec<String> = sample.manifest.commands.current().iter().cloned().collect();
+        let argv: Vec<String> = sample.manifest.commands.current().to_vec();
         assert!(
             !argv.is_empty(),
             "sample plugin needs a command for this OS"

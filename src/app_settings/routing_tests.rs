@@ -179,8 +179,7 @@ impl Exo {
 
     fn set(&self, app: &str, ids: &[&str]) {
         let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-        let mut cfg = (*self.state.config_snapshot()).clone();
-        set(app, &mut cfg, &ids, false).unwrap();
+        set(app, &self.state.config_snapshot(), &ids, false).unwrap();
     }
 
     async fn ask(&self, path: &str, model: &str) -> (u16, String, Vec<Call>) {

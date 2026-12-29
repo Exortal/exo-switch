@@ -514,7 +514,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let result = disk(cfg.external_cache_dir.clone(), |dir| {
         let mut entries = 0usize;
         let mut bytes = 0u64;
-        if let Ok(items) = fs::read_dir(&dir) {
+        if let Ok(items) = fs::read_dir(dir) {
             for entry in items.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let Some(key) = name.strip_suffix(".meta.json") else {
@@ -523,7 +523,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
                 if !valid_key(key) {
                     continue;
                 }
-                if let Some(meta) = read_meta(&dir, key) {
+                if let Some(meta) = read_meta(dir, key) {
                     if !expired(&meta) {
                         entries += 1;
                         bytes = bytes.saturating_add(meta.bytes);

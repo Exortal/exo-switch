@@ -103,7 +103,7 @@ pub fn matches_pattern(pattern_list: &str, model: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    for raw_token in pattern_list.split(|c| c == ',' || c == ';' || c == '\n') {
+    for raw_token in pattern_list.split([',', ';', '\n']) {
         let tok = raw_token.trim();
         if tok.is_empty() {
             continue;
@@ -378,7 +378,7 @@ pub fn evaluate_upgrade_with_rules(
                 // Smart fallback: if provider has a scanned catalog and explicitly does NOT carry
                 // or failed the target model, safely fall back to the provider's best live model.
                 let target_unavailable = rule.smart_fallback
-                    && probe.map_or(false, |ps| {
+                    && probe.is_some_and(|ps| {
                         let failed = ps
                             .model_results
                             .get(raw_target)
