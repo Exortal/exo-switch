@@ -14,8 +14,11 @@ const PROVIDER: &str = "exoproxy";
 
 fn is_exo_url(text: &str) -> bool {
     static URL: OnceLock<Regex> = OnceLock::new();
-    URL.get_or_init(|| Regex::new(r"(?:127\.0\.0\.1|localhost):\d+/p/").expect("valid regex"))
-        .is_match(text)
+    URL.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\s"'=:])(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):\d+/p/"#)
+            .expect("valid regex")
+    })
+    .is_match(text)
 }
 
 /// Does this text still send the app to Exo?
@@ -283,4 +286,25 @@ fn strip_lines(text: &str) -> String {
         return String::new();
     }
     format!("{}\n", kept.join("\n"))
+}
+
+#[test]
+fn ipv6_wiring_is_recognized_without_matching_lookalike_hosts() {
+    assert!(mentions_exo("url = \"http://[::1]:8792/p/selected/v1\""));
+    assert!(mentions_exo("HTTP://LOCALHOST:8791/p/selected"));
+    for other in [
+        "https://notlocalhost:8791/p/p",
+        "http://1127.0.0.1:8791/p/p",
+        "https://example.test/localhost:8791/p/p",
+        "http://[::1]:8080/v1",
+    ] {
+        assert!(!mentions_exo(other), "{other}");
+    }
+    let json =
+        r#"{"env":{"ANTHROPIC_BASE_URL":"http://[::1]:8793/p/p","OTHER":"keep"},"theme":"dark"}"#;
+    let cleaned = strip("claude", Format::Json, json).unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&cleaned).unwrap(),
+        serde_json::json!({"env":{"OTHER":"keep"},"theme":"dark"})
+    );
 }

@@ -1424,13 +1424,13 @@ fn extract_request_meta(body: &[u8], query: Option<&str>, path: &str) -> (String
     }
     if is_gemini_path(path) {
         model = gemini_model_from_path(path);
-    }
-    if is_gemini_path(path)
-        && path
+        // :streamGenerateContent defaults to a JSON array unless alt=sse.
+        // A tool argument named "stream" never controls the transport.
+        stream = path
+            .trim_end_matches('/')
             .to_ascii_lowercase()
             .ends_with(":streamgeneratecontent")
-    {
-        stream = query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")));
+            && query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")));
     }
     (model, stream)
 }
@@ -2326,19 +2326,6 @@ fn flush_sse_token_buffer(buf: &mut String, acc: &mut TokenUsage) {
 const FIRST_SIGN: Duration = Duration::from_secs(3);
 const NEXT_SIGN: Duration = Duration::from_secs(5);
 
-fn wants_stream(body: &[u8]) -> bool {
-    // Inside a JSON string the quotes would be escaped, so this only finds the real field.
-    let mut rest = body;
-    while let Some(i) = rest.windows(8).position(|w| w == b"\"stream\"") {
-        rest = &rest[i + 8..];
-        let mut after = rest.iter().filter(|b| !b.is_ascii_whitespace());
-        if after.next() == Some(&b':') && after.next() == Some(&b't') {
-            return true;
-        }
-    }
-    false
-}
-
 /// An error, in the way a stream of this format reports one.
 fn stream_error(sub: &str, status: u16, body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -2366,7 +2353,12 @@ fn stream_error(sub: &str, status: u16, body: &[u8]) -> String {
             400..=499 => "invalid_request_error",
             _ => "server_error",
         });
-    if sub.starts_with("messages") {
+    if is_gemini_path(sub) {
+        format!(
+            "data: {}\n\n",
+            json!({"error":{"code":status,"message":message}})
+        )
+    } else if sub.starts_with("messages") {
         let ev = json!({ "type": "error", "error": { "type": if status == 429 { "rate_limit_error" } else { "api_error" }, "message": message } });
         format!("event: error\ndata: {ev}\n\n")
     } else if sub.starts_with("responses") {
@@ -2393,7 +2385,10 @@ pub async fn proxy_forward(
     body_bytes: Bytes,
 ) -> Response {
     let sub = subpath.trim_start_matches('/').to_ascii_lowercase();
-    if method != Method::POST || !is_inference_path(&sub) || !wants_stream(&body_bytes) {
+    if method != Method::POST
+        || !is_inference_path(&sub)
+        || !extract_request_meta(&body_bytes, uri.query(), &sub).1
+    {
         return forward(
             state,
             explicit_pid,
@@ -5095,6 +5090,30 @@ mod reasoning_loop_guard_tests {
 #[cfg(test)]
 mod forwarding_policy_tests {
     use super::*;
+
+    #[test]
+    fn only_the_top_level_transport_option_can_open_sse() {
+        let nested = br#"{"input":{"stream":true},"messages":[{"type":"tool_use","input":{"stream":true}}]}"#;
+        for path in ["responses", "messages", "chat/completions"] {
+            assert!(!extract_request_meta(nested, None, path).1);
+            assert!(
+                !extract_request_meta(br#"{"stream":false,"other":{"stream":true}}"#, None, path).1
+            );
+            assert!(!extract_request_meta(br#"{"stream":"true"}"#, None, path).1);
+            assert!(extract_request_meta(br#"{"stream" : true}"#, None, path).1);
+        }
+        let gemini = "models/test:streamGenerateContent";
+        assert!(!extract_request_meta(nested, None, gemini).1);
+        assert!(extract_request_meta(nested, Some("key=test&alt=sse"), gemini).1);
+        assert!(
+            !extract_request_meta(
+                br#"{"stream":true}"#,
+                Some("alt=sse"),
+                "models/test:generateContent"
+            )
+            .1
+        );
+    }
 
     #[test]
     fn rebuilds_auth_using_only_the_selected_provider() {

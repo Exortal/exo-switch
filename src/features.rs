@@ -151,16 +151,15 @@ impl CircuitBreaker {
 // ---------------------------------------------------------------------------
 fn norm_model_id(m: &str) -> String {
     let trimmed = m.trim().to_lowercase();
-    trimmed
-        .strip_suffix(":free")
-        .unwrap_or(&trimmed)
-        .to_string()
+    let base = trimmed.strip_suffix(":free").unwrap_or(&trimmed).trim_end();
+    let base = base.strip_suffix("[1m]").unwrap_or(base).trim_end();
+    base.strip_suffix(":free").unwrap_or(base).to_owned()
 }
 
 fn is_dead_probe_state(state: &str) -> bool {
     matches!(
         state,
-        "offline" | "auth" | "error" | "empty" | "rate_limit" | "bad_key"
+        "offline" | "auth" | "error" | "empty" | "rate_limit" | "ratelimit" | "bad_key"
     )
 }
 
@@ -2258,6 +2257,36 @@ pub fn clear_env_conflicts(names: &[String]) -> usize {
         }
     }
     cleared
+}
+
+#[cfg(test)]
+#[test]
+fn queued_backups_match_claude_suffixes_but_skip_rate_limits() {
+    let cfg: ProxyConfig = serde_json::from_value(json!({
+        "auto_failover":true, "strict_model_failover":true, "failover_queue":["fallback"],
+        "providers":{"fallback":{"name":"Backup","base_url":"https://example.test/v1","keys":["test"],"default_model":"claude-v"}}
+    })).unwrap();
+    let mut probes = HashMap::new();
+    let breaker = CircuitBreaker::default();
+    assert_eq!(norm_model_id("模型[1M]:free"), "模型");
+    assert_eq!(norm_model_id("模型"), "模型");
+    assert_eq!(
+        pick_failover_candidates("primary", "claude-v[1M]", &cfg, &probes, &breaker),
+        ["primary", "fallback"]
+    );
+    for state in ["rate_limit", "ratelimit"] {
+        probes.insert(
+            "fallback".into(),
+            ProviderProbeState {
+                state: state.into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            pick_failover_candidates("primary", "claude-v", &cfg, &probes, &breaker),
+            ["primary"]
+        );
+    }
 }
 
 #[cfg(test)]

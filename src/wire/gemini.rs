@@ -226,6 +226,82 @@ fn tool_choice(src: Option<&Value>) -> Option<Value> {
     })
 }
 
+// Gemini's OpenAPI dialect uses uppercase type names and nullable: true.
+// Walk only schema positions: properties named "nullable", examples, enum
+// values and default objects are user data, not schema keywords.
+fn json_schema(mut schema: Value) -> Value {
+    fn normalize(schema: &mut Value) {
+        let Some(obj) = schema.as_object_mut() else {
+            return;
+        };
+        for key in [
+            "properties",
+            "patternProperties",
+            "definitions",
+            "$defs",
+            "dependentSchemas",
+        ] {
+            if let Some(fields) = obj.get_mut(key).and_then(Value::as_object_mut) {
+                for field in fields.values_mut() {
+                    normalize(field);
+                }
+            }
+        }
+        for key in [
+            "items",
+            "prefixItems",
+            "contains",
+            "additionalProperties",
+            "propertyNames",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "not",
+            "if",
+            "then",
+            "else",
+            "unevaluatedProperties",
+        ] {
+            if let Some(child) = obj.get_mut(key) {
+                if let Some(list) = child.as_array_mut() {
+                    for sub in list {
+                        normalize(sub);
+                    }
+                } else {
+                    normalize(child);
+                }
+            }
+        }
+        match obj.get_mut("type") {
+            Some(Value::String(s)) => s.make_ascii_lowercase(),
+            Some(Value::Array(types)) => {
+                for ty in types {
+                    if let Value::String(s) = ty {
+                        s.make_ascii_lowercase();
+                    }
+                }
+            }
+            _ => {}
+        }
+        if obj.remove("nullable") == Some(Value::Bool(true)) {
+            // Adding "null" to type alone would still exclude it via enum,
+            // const, references or combinators.
+            let non_null = schema.take();
+            *schema = json!({"anyOf":[non_null, {"type":"null"}]});
+        }
+    }
+    normalize(&mut schema);
+    schema
+}
+
+fn parameters(declaration: &Value) -> Value {
+    ["parameters", "parametersJsonSchema"]
+        .into_iter()
+        .find_map(|k| declaration.get(k).filter(|v| v.is_object()).cloned())
+        .map(json_schema)
+        .unwrap_or_else(|| json!({ "type":"object", "properties":{} }))
+}
+
 /// Translates a `generateContent` request into a Responses request.
 pub fn to_responses(body: &[u8], model: &str, stream: bool) -> Option<Bytes> {
     let req: Value = serde_json::from_slice(body).ok()?;
@@ -356,8 +432,7 @@ pub fn to_responses(body: &[u8], model: &str, stream: bool) -> Option<Bytes> {
                     "type": "function",
                     "name": name,
                     "description": declaration.get("description").cloned().unwrap_or(json!("")),
-                    "parameters": declaration.get("parameters").cloned()
-                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+                    "parameters": parameters(declaration)
                 }));
             }
         }
@@ -388,14 +463,14 @@ pub fn to_responses(body: &[u8], model: &str, stream: bool) -> Option<Bytes> {
         let json_wanted = s(cfg.get("responseMimeType")).is_some_and(|m| m.contains("json"));
         match cfg
             .get("responseJsonSchema")
-            .or_else(|| cfg.get("responseSchema"))
             .filter(|v| v.is_object())
+            .or_else(|| cfg.get("responseSchema").filter(|v| v.is_object()))
         {
             Some(schema) => {
                 out.insert(
                     "text".to_string(),
                     json!({
-                        "format": { "type": "json_schema", "name": "response", "schema": schema }
+                        "format": { "type": "json_schema", "name": "response", "schema": json_schema(schema.clone()) }
                     }),
                 );
             }
@@ -659,8 +734,7 @@ pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
             tools.push(json!({
                 "name": name,
                 "description": declaration.get("description").cloned().unwrap_or(json!("")),
-                "parameters": declaration.get("parameters").cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+                "parametersJsonSchema": parameters(&declaration)
             }));
         }
     }
@@ -1561,7 +1635,7 @@ mod tests {
                 "type": "function",
                 "name": "book_table",
                 "description": "Books a table",
-                "parameters": { "type": "OBJECT", "properties": { "people": { "type": "NUMBER" } } }
+                "parameters": { "type": "object", "properties": { "people": { "type": "number" } } }
             }])
         );
         assert_eq!(out["tool_choice"], "auto");
@@ -1569,6 +1643,39 @@ mod tests {
         assert_eq!(out["top_p"], 0.9);
         assert_eq!(out["max_output_tokens"], 256);
         assert_eq!(out["reasoning"]["effort"], "low");
+    }
+
+    #[test]
+    fn json_schema_fallback_and_nullable_survive_both_directions() {
+        let schema = json!({"type":"OBJECT","properties":{
+            "nullable":{"type":"ARRAY","items":{"type":"STRING","nullable":true,"enum":["yes"]}},
+            "type":{"type":["NUMBER","NULL"],"nullable":false},
+            "other":{"anyOf":[{"type":"BOOLEAN","nullable":true}],"default":{"nullable":true}}
+        }});
+        let request = json!({
+            "contents":[{"role":"user","parts":[{"text":"pick"}]}],
+            "tools":[{"functionDeclarations":[
+                {"name":"pick", "parameters":null, "parametersJsonSchema":schema},
+                {"name":"preferred","parameters":{"type":"OBJECT"},"parametersJsonSchema":schema}
+            ]}],
+            "generationConfig":{"responseSchema":schema}
+        });
+        let converted = to_responses(&bytes(&request), "m", false).unwrap();
+        let out = parse(converted.clone());
+        let params = &out["tools"][0]["parameters"];
+        let props = &params["properties"];
+        assert_eq!(
+            props["nullable"]["items"],
+            json!({"anyOf":[{"type":"string","enum":["yes"]},{"type":"null"}]})
+        );
+        assert_eq!(props["type"], json!({"type":["number","null"]}));
+        assert_eq!(props["other"]["default"], json!({"nullable":true}));
+        assert_eq!(props["other"]["anyOf"][0]["anyOf"][1]["type"], "null");
+        assert_eq!(out["text"]["format"]["schema"], *params);
+        assert_eq!(out["tools"][1]["parameters"], json!({"type":"object"}));
+        let back = from_responses(&converted, "m").unwrap();
+        let again = parse(to_responses(&back, "m", false).unwrap());
+        assert_eq!(out["tools"], again["tools"]);
     }
 
     #[test]
