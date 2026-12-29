@@ -460,14 +460,20 @@ pub async fn serve(
         method == Method::POST && (is_messages_count(&path) || gemini::is_count_tokens(&path));
     // Claude's apps can't show Exo's own model IDs, so they send a stand-in.
     if method == Method::POST {
-        let sent = serde_json::from_slice::<ModelOnly>(&body).ok().and_then(|v| v.model);
+        let sent = serde_json::from_slice::<ModelOnly>(&body)
+            .ok()
+            .and_then(|v| v.model);
         match sent.as_deref().map(crate::proxy::combined_model_id) {
             Some(Ok(Some(id))) if sent.as_deref() != Some(id.as_str()) => {
                 body = crate::proxy::rewrite_request_model(&body, &id);
             }
             Some(Err(())) => {
                 let message = crate::aggregation::unavailable(sent.as_deref().unwrap_or_default());
-                return error_response(incoming.as_ref().unwrap_or(&Inbound::Messages), 400, message);
+                return error_response(
+                    incoming.as_ref().unwrap_or(&Inbound::Messages),
+                    400,
+                    message,
+                );
             }
             _ => {}
         }
@@ -1034,7 +1040,13 @@ mod tests {
     /// place in the stream and in the final list differ.
     #[test]
     fn every_app_gets_a_call_once_when_there_is_no_text() {
-        let read = |out: Vec<u8>| String::from_utf8(out).unwrap().lines().map(str::to_string).collect::<Vec<_>>();
+        let read = |out: Vec<u8>| {
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
         let mut chat = crate::features::ChatToResponsesSse::new("m");
         let mut from_chat = read(chat.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{\"q\":1}"}},{"index":1,"id":"b","function":{"name":"g","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#));
         from_chat.extend(read(chat.finish()));
@@ -1093,11 +1105,17 @@ mod tests {
             assert!(events.len() > 3, "{text}");
             for (n, event) in events.iter().enumerate() {
                 assert_eq!(event["sequence_number"], n, "{event}");
-                assert!(event["response"].is_null() || event["response"]["created_at"].is_u64(), "{event}");
+                assert!(
+                    event["response"].is_null() || event["response"]["created_at"].is_u64(),
+                    "{event}"
+                );
             }
             let usage = &events.last().unwrap()["response"]["usage"];
             assert_eq!(usage["input_tokens_details"]["cached_tokens"], 4, "{usage}");
-            assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 0, "{usage}");
+            assert_eq!(
+                usage["output_tokens_details"]["reasoning_tokens"], 0,
+                "{usage}"
+            );
             assert_eq!(usage["total_tokens"], 11, "{usage}");
         }
     }

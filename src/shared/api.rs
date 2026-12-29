@@ -12,20 +12,54 @@ use serde_json::{json, Value};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Action {
-    SaveServer { old: Option<String>, server: Server },
-    ToggleServer { name: String, app: String, on: bool },
-    DeleteServer { name: String },
+    SaveServer {
+        old: Option<String>,
+        server: Server,
+    },
+    ToggleServer {
+        name: String,
+        app: String,
+        on: bool,
+    },
+    DeleteServer {
+        name: String,
+    },
     ImportServers,
-    SaveInstructions { id: Option<String>, name: String, text: String },
-    ToggleInstructions { id: String, app: String, on: bool },
-    DeleteInstructions { id: String },
-    CopyInstructions { app: String },
-    SetSkills { names: Vec<String>, app: String, on: bool },
-    DeleteSkill { name: String },
+    SaveInstructions {
+        id: Option<String>,
+        name: String,
+        text: String,
+    },
+    ToggleInstructions {
+        id: String,
+        app: String,
+        on: bool,
+    },
+    DeleteInstructions {
+        id: String,
+    },
+    CopyInstructions {
+        app: String,
+    },
+    SetSkills {
+        names: Vec<String>,
+        app: String,
+        on: bool,
+    },
+    DeleteSkill {
+        name: String,
+    },
     /// Copies what a scan found into Exo.
-    AddFound { skills: Vec<String>, servers: Vec<String> },
+    AddFound {
+        skills: Vec<String>,
+        servers: Vec<String>,
+    },
     /// `pairs` are what to switch and the app to switch it in.
-    Switch { what: super::bulk::What, pairs: Vec<(String, String)>, on: bool },
+    Switch {
+        what: super::bulk::What,
+        pairs: Vec<(String, String)>,
+        on: bool,
+    },
     /// Puts everything that is switched on back into the apps.
     Sync,
     Undo,
@@ -36,7 +70,9 @@ pub fn act(action: Action) -> Result<String, String> {
         app_settings::change(SHARED, plan)
     };
     match action {
-        Action::SaveServer { old, server } => shared(&|d| servers::save(d, old.as_deref(), &server)),
+        Action::SaveServer { old, server } => {
+            shared(&|d| servers::save(d, old.as_deref(), &server))
+        }
         Action::ToggleServer { name, app, on } => shared(&|d| servers::toggle(d, &name, &app, on)),
         Action::DeleteServer { name } => shared(&|d| servers::delete(d, &name)),
         Action::ImportServers => shared(&servers::import),
@@ -106,18 +142,31 @@ pub enum Look {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Find {
-    AddSource { source: String },
-    RemoveSource { source: String },
-    Install { source: String, path: Option<String>, name: String, apps: Vec<String> },
-    Update { name: String },
+    AddSource {
+        source: String,
+    },
+    RemoveSource {
+        source: String,
+    },
+    Install {
+        source: String,
+        path: Option<String>,
+        name: String,
+        apps: Vec<String>,
+    },
+    Update {
+        name: String,
+    },
 }
 
 fn respond(result: Result<Value, String>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
-        Err(message) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": message }))).into_response()
-        }
+        Err(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": message })),
+        )
+            .into_response(),
     }
 }
 
@@ -134,7 +183,12 @@ pub async fn change_finder(Json(find): Json<Find>) -> Response {
     let done = match find {
         Find::AddSource { source } => finder::add_source(&source),
         Find::RemoveSource { source } => finder::remove_source(&source),
-        Find::Install { source, path, name, apps } => finder::install(&source, path, name, apps).await,
+        Find::Install {
+            source,
+            path,
+            name,
+            apps,
+        } => finder::install(&source, path, name, apps).await,
         Find::Update { name } => finder::update(name).await,
     };
     respond(done.map(|message| json!({ "ok": true, "message": message })))

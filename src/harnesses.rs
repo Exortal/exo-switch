@@ -1,8 +1,8 @@
+use crate::aggregation::{connection_name, label as model_label, write_limit};
 use crate::config::{
     atomic_write_file, base_local_url, home_dir, local_port, resolve_active_provider, trace_line,
     ProxyConfig,
 };
-use crate::aggregation::{connection_name, label as model_label, write_limit};
 use crate::wiring::{filter_harness_models, resolve_target_model};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -72,7 +72,10 @@ pub fn kimi_config_path() -> PathBuf {
 }
 
 pub fn agy_config_path() -> PathBuf {
-    home_dir().join(".gemini").join("config").join("config.json")
+    home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("config.json")
 }
 
 pub fn copilot_dir() -> PathBuf {
@@ -145,11 +148,19 @@ pub fn extra_harness_routes() -> Vec<(&'static str, &'static str, Option<String>
         ("openclaw", "OpenClaw", file_route(&openclaw_config_path())),
         ("hermes", "Hermes", file_route(&hermes_config_path())),
         ("pi", "Pi", file_route(&pi_agent_dir().join("models.json"))),
-        ("omp", "Oh My Pi", file_route(&omp_agent_dir().join("models.yml"))),
+        (
+            "omp",
+            "Oh My Pi",
+            file_route(&omp_agent_dir().join("models.yml")),
+        ),
         ("mcode", "MCode", file_route(&mcode_config_path())),
         ("kimi", "Kimi Code", file_route(&kimi_config_path())),
         ("agy", "Antigravity", file_route(&agy_config_path())),
-        ("copilot", "Copilot CLI", file_route(&copilot_providers_path())),
+        (
+            "copilot",
+            "Copilot CLI",
+            file_route(&copilot_providers_path()),
+        ),
         (
             "workbuddy",
             "WorkBuddy",
@@ -170,7 +181,13 @@ pub fn extra_harness_routes() -> Vec<(&'static str, &'static str, Option<String>
                 .iter()
                 .find_map(|d| file_route(&d.join("settings.json"))),
         ),
-        ("b3code", "b3 code", crate::b3code::settings_paths().iter().find_map(|p| file_route(p))),
+        (
+            "b3code",
+            "b3 code",
+            crate::b3code::settings_paths()
+                .iter()
+                .find_map(|p| file_route(p)),
+        ),
     ]
 }
 
@@ -232,7 +249,10 @@ pub(crate) fn write_json_obj(path: &Path, obj: &Map<String, Value>) -> Result<()
         .map_err(|e| format!("write {} failed: {}", path.display(), e))
 }
 
-pub(crate) fn ensure_obj<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+pub(crate) fn ensure_obj<'a>(
+    parent: &'a mut Map<String, Value>,
+    key: &str,
+) -> &'a mut Map<String, Value> {
     let slot = parent
         .entry(key.to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -253,10 +273,7 @@ fn toml_quote(s: &str) -> String {
 }
 
 fn strip_toml_sections(text: &str, patterns: &[&str]) -> String {
-    let compiled: Vec<Regex> = patterns
-        .iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect();
+    let compiled: Vec<Regex> = patterns.iter().filter_map(|p| Regex::new(p).ok()).collect();
     let any_hdr = Regex::new(r"^\s*\[").unwrap();
     let mut kept = Vec::new();
     let mut skipping = false;
@@ -317,7 +334,12 @@ fn strip_yaml_top_key(text: &str, key: &str) -> String {
 
 /// Upsert a named 2-space-indented child block inside a top-level YAML mapping key
 /// (e.g., `providers:\n  exoproxy:\n    ...` or `custom_provider:\n  exoproxy:\n    ...`).
-fn upsert_yaml_map_child(text: &str, parent_key: &str, child_key: &str, child_block: &str) -> String {
+fn upsert_yaml_map_child(
+    text: &str,
+    parent_key: &str,
+    child_key: &str,
+    child_block: &str,
+) -> String {
     let clean = text
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -744,7 +766,8 @@ fn wire_omp(local_url: &str, primary_model: &str, models: &[String]) -> Result<(
         let name = yaml_quote(&model_label(m));
         exo_block.push_str(&format!("\n      - id: {}\n        name: {}", q, name));
     }
-    let updated_models = upsert_yaml_map_child(&existing_models, "providers", "exoproxy", &exo_block);
+    let updated_models =
+        upsert_yaml_map_child(&existing_models, "providers", "exoproxy", &exo_block);
     atomic_write_file(&models_path, updated_models.as_bytes())
         .map_err(|e| format!("write omp models.yml failed: {}", e))?;
 
@@ -753,7 +776,10 @@ fn wire_omp(local_url: &str, primary_model: &str, models: &[String]) -> Result<(
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let stripped = strip_yaml_top_key(&strip_yaml_top_key(&clean_cfg, "defaultProvider"), "defaultModel");
+    let stripped = strip_yaml_top_key(
+        &strip_yaml_top_key(&clean_cfg, "defaultProvider"),
+        "defaultModel",
+    );
     let mut cfg_out = format!(
         "defaultProvider: exoproxy\ndefaultModel: {}\n",
         yaml_quote(primary_model)
@@ -786,7 +812,10 @@ fn wire_mcode(
         yaml_quote(local_url)
     );
     for m in models.iter().take(write_limit(models, 60)) {
-        exo_block.push_str(&format!("\n      {}:\n        enabled: true", yaml_quote(m)));
+        exo_block.push_str(&format!(
+            "\n      {}:\n        enabled: true",
+            yaml_quote(m)
+        ));
     }
     let with_provider =
         upsert_yaml_map_child(&without_def, "custom_provider", "exoproxy", &exo_block);
@@ -973,7 +1002,15 @@ fn wire_workbuddy(
     models: &[String],
 ) -> Result<(), String> {
     for dir in workbuddy_dirs() {
-        wire_buddy_dir(&dir, "exo:", display_name, local_url, primary_model, models, false)?;
+        wire_buddy_dir(
+            &dir,
+            "exo:",
+            display_name,
+            local_url,
+            primary_model,
+            models,
+            false,
+        )?;
     }
     Ok(())
 }

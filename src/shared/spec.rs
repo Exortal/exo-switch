@@ -47,14 +47,21 @@ impl Spec {
     pub fn check(&self) -> Result<(), String> {
         let bad = |text: &str| text.contains(['\n', '\r', '\0']);
         match self {
-            Self::Stdio { command, args, env, cwd } => {
+            Self::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
                 if command.trim().is_empty() {
                     return Err("Enter the command that starts the server.".to_string());
                 }
                 if bad(command) || args.iter().any(|a| a.contains('\0')) {
                     return Err("The command has a character that can't be used.".to_string());
                 }
-                if env.iter().any(|(k, v)| k.trim().is_empty() || k.contains('=') || bad(k) || v.contains('\0')) {
+                if env.iter().any(|(k, v)| {
+                    k.trim().is_empty() || k.contains('=') || bad(k) || v.contains('\0')
+                }) {
                     return Err("Every environment variable needs a plain name.".to_string());
                 }
                 if cwd.as_ref().is_some_and(|c| c.trim().is_empty() || bad(c)) {
@@ -65,9 +72,14 @@ impl Spec {
                 let web = reqwest::Url::parse(url)
                     .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host());
                 if !web || bad(url) {
-                    return Err("Enter a full address that starts with http:// or https://.".to_string());
+                    return Err(
+                        "Enter a full address that starts with http:// or https://.".to_string()
+                    );
                 }
-                if headers.iter().any(|(k, v)| k.trim().is_empty() || k.contains(':') || bad(k) || bad(v)) {
+                if headers
+                    .iter()
+                    .any(|(k, v)| k.trim().is_empty() || k.contains(':') || bad(k) || bad(v))
+                {
                     return Err("Every header needs a name and a value on one line.".to_string());
                 }
             }
@@ -80,16 +92,30 @@ impl Spec {
         let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
         let pairs = |key: &str| {
             let map = entry.get(key).and_then(Value::as_object);
-            map.into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), plain(v)?))).collect()
+            map.into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), plain(v)?)))
+                .collect()
         };
-        let kind = text("type").or_else(|| text("transport")).unwrap_or_default();
+        let kind = text("type")
+            .or_else(|| text("transport"))
+            .unwrap_or_default();
         if let Some(command) = text("command") {
             let args = entry.get("args").and_then(Value::as_array);
             let args = args.into_iter().flatten().filter_map(plain).collect();
-            return Some(Self::Stdio { command, args, env: pairs("env"), cwd: text("cwd") });
+            return Some(Self::Stdio {
+                command,
+                args,
+                env: pairs("env"),
+                cwd: text("cwd"),
+            });
         }
         let (url, headers) = (text("url")?, pairs("headers"));
-        Some(if kind == "sse" { Self::Sse { url, headers } } else { Self::Http { url, headers } })
+        Some(if kind == "sse" {
+            Self::Sse { url, headers }
+        } else {
+            Self::Http { url, headers }
+        })
     }
 }
 

@@ -955,7 +955,12 @@ impl ChatToResponsesSse {
                     ));
                 }
             }
-            for (position, call) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            for (position, call) in delta["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 self.push_tool_call(position, call, &mut out);
             }
         }
@@ -982,7 +987,8 @@ impl ChatToResponsesSse {
         self.call_slots.insert(at, next);
         // Without an id from the provider, one that no other answer uses.
         let id = format!("call_{}_{next}", &self.resp_id[5..]);
-        self.tool_calls.insert(next, (id, String::new(), String::new()));
+        self.tool_calls
+            .insert(next, (id, String::new(), String::new()));
         next
     }
 
@@ -997,7 +1003,10 @@ impl ChatToResponsesSse {
         }
         signatures::keep_from_chat(&call.0, part);
         // Some providers repeat the whole name in every part.
-        if let Some(name) = part["function"]["name"].as_str().filter(|name| *name != call.1) {
+        if let Some(name) = part["function"]["name"]
+            .as_str()
+            .filter(|name| *name != call.1)
+        {
             call.1.push_str(name);
         }
         let args = part["function"]["arguments"].as_str().unwrap_or_default();
@@ -1607,7 +1616,10 @@ impl AnthropicToResponsesSse {
     /// Some providers only know the input at the end of an answer.
     fn count(&mut self, usage: &Value) {
         let part = |name: &str| usage[name].as_u64().unwrap_or(0);
-        let (read, written) = (part("cache_read_input_tokens"), part("cache_creation_input_tokens"));
+        let (read, written) = (
+            part("cache_read_input_tokens"),
+            part("cache_creation_input_tokens"),
+        );
         self.cached_tokens = self.cached_tokens.max(read);
         self.written_tokens = self.written_tokens.max(written);
         self.input_tokens = self.input_tokens.max(part("input_tokens") + read + written);
@@ -1680,10 +1692,10 @@ impl AnthropicToResponsesSse {
                             }
                         }
                         "tool_use" => {
-                            let call_id = cb
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .map_or_else(|| format!("call_{}_{idx}", &self.resp_id[10..]), str::to_string);
+                            let call_id = cb.get("id").and_then(|v| v.as_str()).map_or_else(
+                                || format!("call_{}_{idx}", &self.resp_id[10..]),
+                                str::to_string,
+                            );
                             let name = cb
                                 .get("name")
                                 .and_then(|v| v.as_str())
@@ -1706,7 +1718,10 @@ impl AnthropicToResponsesSse {
                                     }
                                 }),
                             ));
-                            if cb["input"].as_object().is_some_and(|input| !input.is_empty()) {
+                            if cb["input"]
+                                .as_object()
+                                .is_some_and(|input| !input.is_empty())
+                            {
                                 self.whole_inputs.insert(idx, cb["input"].to_string());
                             }
                             self.active_tools

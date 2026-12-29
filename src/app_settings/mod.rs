@@ -6,16 +6,16 @@ mod api;
 mod draft;
 pub mod merge;
 mod models;
-mod strip;
 #[cfg(test)]
 mod routing_tests;
+mod strip;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use api::{last_change, list, remove, set_models, undo, undo_last};
 pub use draft::{change, look, problem, Draft};
-pub use strip::mentions_exo;
 pub use models::{all_listed, is_listed, models};
+pub use strip::mentions_exo;
 
 use crate::config::{
     self, atomic_write_file, claude_desktop_dirs, claude_settings_path, codex_config_path,
@@ -130,7 +130,10 @@ fn places(app: &str) -> Vec<Place> {
 
 fn app_places(app: &str) -> Vec<Place> {
     let files = |format: Format, paths: Vec<PathBuf>| {
-        paths.into_iter().map(|at| Place { at, format }).collect::<Vec<_>>()
+        paths
+            .into_iter()
+            .map(|at| Place { at, format })
+            .collect::<Vec<_>>()
     };
     let one = |format: Format, path: PathBuf| files(format, vec![path]);
     let both = |dirs: Vec<PathBuf>| {
@@ -140,7 +143,10 @@ fn app_places(app: &str) -> Vec<Place> {
     match app {
         "codex" => {
             let config = codex_config_path();
-            let mut all = one(Format::Json, config.with_file_name("exo_model_catalog.json"));
+            let mut all = one(
+                Format::Json,
+                config.with_file_name("exo_model_catalog.json"),
+            );
             all.extend(one(Format::Toml, config));
             all
         }
@@ -185,7 +191,10 @@ fn app_places(app: &str) -> Vec<Place> {
         "pi" => both(vec![h::pi_agent_dir()]),
         "omp" => {
             let dir = h::omp_agent_dir();
-            files(Format::Yaml, vec![dir.join("models.yml"), dir.join("config.yml")])
+            files(
+                Format::Yaml,
+                vec![dir.join("models.yml"), dir.join("config.yml")],
+            )
         }
         "mcode" => one(Format::Yaml, h::mcode_config_path()),
         "kimi" => one(Format::Toml, h::kimi_config_path()),
@@ -199,7 +208,10 @@ fn app_places(app: &str) -> Vec<Place> {
         "zcode" => one(Format::Json, h::zcode_provider_config_path()),
         "qoder" => files(
             Format::Json,
-            h::qoder_dirs().iter().map(|d| d.join("settings.json")).collect(),
+            h::qoder_dirs()
+                .iter()
+                .map(|d| d.join("settings.json"))
+                .collect(),
         ),
         "b3code" => files(Format::Json, crate::b3code::settings_paths()),
         _ => Vec::new(),
@@ -265,7 +277,9 @@ fn save(path: &Path, step: &Step) -> Result<(), String> {
 
 fn record(app: &str, what: &str, edits: Vec<Edit>) -> Result<(), String> {
     let mut steps = history(app)?;
-    let last = steps.last().and_then(|(p, _)| p.file_stem()?.to_str()?.parse::<u64>().ok());
+    let last = steps
+        .last()
+        .and_then(|(p, _)| p.file_stem()?.to_str()?.parse::<u64>().ok());
     let path = history_dir(app).join(format!("{:08}.json", last.unwrap_or(0) + 1));
     let step = Step {
         time: chrono::Local::now().to_rfc3339(),
@@ -301,7 +315,10 @@ fn fold(first: &Step, second: &Step) -> Result<Step, String> {
             None => edits.push(old.clone()),
         }
     }
-    Ok(Step { edits, ..second.clone() })
+    Ok(Step {
+        edits,
+        ..second.clone()
+    })
 }
 
 fn write_all(edits: &[Edit]) -> Result<(), String> {
@@ -323,16 +340,16 @@ fn put_back(edits: &[Edit], error: String) -> String {
     if failed.is_empty() {
         error
     } else {
-        format!("{error} Putting the old settings back failed too: {}", failed.join(" "))
+        format!(
+            "{error} Putting the old settings back failed too: {}",
+            failed.join(" ")
+        )
     }
 }
 
 /// Runs `change`, which may write any of the app's settings, and remembers it for undo.
 /// Refuses to start if a file has something in it that `change` could lose.
-pub fn apply(
-    app: &str,
-    change: impl FnOnce() -> Result<String, String>,
-) -> Result<String, String> {
+pub fn apply(app: &str, change: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
     run(app, true, &[], change)
 }
 
@@ -371,7 +388,11 @@ fn run(
     for (place, before) in places.into_iter().zip(old) {
         let after = place.read()?;
         if after != before {
-            edits.push(Edit { place, before, after });
+            edits.push(Edit {
+                place,
+                before,
+                after,
+            });
         }
     }
     let result = result.and_then(|message| {
@@ -395,7 +416,11 @@ fn rewind(app: &str, count: usize, strip_rest: bool) -> Result<bool, String> {
             return Ok(i);
         }
         let text = place.read()?;
-        edits.push(Edit { place: place.clone(), before: text.clone(), after: text });
+        edits.push(Edit {
+            place: place.clone(),
+            before: text.clone(),
+            after: text,
+        });
         Ok(edits.len() - 1)
     };
     let mut work: Vec<(usize, Edit)> = Vec::new();
@@ -410,7 +435,9 @@ fn rewind(app: &str, count: usize, strip_rest: bool) -> Result<bool, String> {
         }
     }
     for (i, step) in work {
-        let Edit { place, after: text, .. } = &mut edits[i];
+        let Edit {
+            place, after: text, ..
+        } = &mut edits[i];
         let back = merge::rewind(
             place.format,
             text.as_deref(),
@@ -434,7 +461,10 @@ fn rewind(app: &str, count: usize, strip_rest: bool) -> Result<bool, String> {
     written?;
     for (path, _) in steps.iter().rev().take(count) {
         fs::remove_file(path).map_err(|e| {
-            format!("The settings are back, but {} couldn't be deleted: {e}.", path.display())
+            format!(
+                "The settings are back, but {} couldn't be deleted: {e}.",
+                path.display()
+            )
         })?;
     }
     if app == "codex" {
@@ -449,19 +479,28 @@ fn readable(place: &Place, text: Option<&str>) -> bool {
 }
 
 fn strip_all(app: &str, edits: &mut [Edit]) -> Result<(), String> {
-    let routed = edits.iter().any(|e| e.after.as_deref().is_some_and(strip::mentions_exo));
+    let routed = edits
+        .iter()
+        .any(|e| e.after.as_deref().is_some_and(strip::mentions_exo));
     if !routed {
         return Ok(());
     }
-    for Edit { place, after: text, .. } in edits.iter_mut() {
+    for Edit {
+        place, after: text, ..
+    } in edits.iter_mut()
+    {
         let Some(now) = text.clone() else { continue };
         let own_file = place.at.file_name().is_some_and(|n| {
             n == "exo_model_catalog.json"
                 || place.at.starts_with(data_dir())
-                || n.to_string_lossy().starts_with(config::EXO_CLAUDE_DESKTOP_PROFILE_ID)
+                || n.to_string_lossy()
+                    .starts_with(config::EXO_CLAUDE_DESKTOP_PROFILE_ID)
         });
         let own_mode = app == "claude"
-            && place.at.file_name().is_some_and(|n| n == "claude_desktop_config.json");
+            && place
+                .at
+                .file_name()
+                .is_some_and(|n| n == "claude_desktop_config.json");
         if own_file {
             *text = None;
         } else if own_mode {

@@ -45,7 +45,8 @@ struct Saved {
 }
 
 fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
-    db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column])
+    db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+        .exists([table, column])
 }
 
 /// New input without the cached part. CC Switch says per row what its number holds
@@ -66,7 +67,11 @@ fn select(db: &Connection, table: &str, own_columns: &str) -> Result<Vec<Saved>,
     // Older versions of CC Switch lack some of these.
     let or = |column: &str, missing: &str| {
         let there = has_column(db, table, column).map_err(failed)?;
-        Ok::<_, String>(if there { format!("u.{column}") } else { missing.to_string() })
+        Ok::<_, String>(if there {
+            format!("u.{column}")
+        } else {
+            missing.to_string()
+        })
     };
     let kind = or("input_token_semantics", "0")?;
     let written = or("cache_creation_tokens", "0")?;
@@ -106,12 +111,16 @@ fn select(db: &Connection, table: &str, own_columns: &str) -> Result<Vec<Saved>,
         })
     };
     let mut query = db.prepare(&sql).map_err(failed)?;
-    let rows = query.query_map([], read).map_err(failed)?.collect::<Result<Vec<_>, _>>();
+    let rows = query
+        .query_map([], read)
+        .map_err(failed)?
+        .collect::<Result<Vec<_>, _>>();
     rows.map_err(failed)
 }
 
 fn noon(day: &str) -> i64 {
-    NaiveDate::parse_from_str(day.trim(), "%Y-%m-%d").map_or(0, |d| local_start_of_day(d) + 12 * 3600)
+    NaiveDate::parse_from_str(day.trim(), "%Y-%m-%d")
+        .map_or(0, |d| local_start_of_day(d) + 12 * 3600)
 }
 
 /// Copies the whole history, replacing the last copy, so importing twice changes
@@ -119,11 +128,16 @@ fn noon(day: &str) -> i64 {
 pub fn import(db: &Connection) -> Result<u64, String> {
     let mut all = Vec::new();
     if has_table(db, "proxy_request_logs") == Some(true) {
-        let columns = "u.request_id, u.created_at, 1, u.status_code BETWEEN 200 AND 299, u.first_token_ms";
+        let columns =
+            "u.request_id, u.created_at, 1, u.status_code BETWEEN 200 AND 299, u.first_token_ms";
         all.extend(select(db, "proxy_request_logs", columns)?);
     }
     if has_table(db, "usage_daily_rollups") == Some(true) {
-        all.extend(select(db, "usage_daily_rollups", "u.date, 0, u.request_count, u.success_count, 0")?);
+        all.extend(select(
+            db,
+            "usage_daily_rollups",
+            "u.date, 0, u.request_count, u.success_count, 0",
+        )?);
     }
     all.retain(|s| s.ts > 0);
     if all.is_empty() {
@@ -137,7 +151,9 @@ pub fn import(db: &Connection) -> Result<u64, String> {
 
 pub fn read(path: &Path, _: i64) -> Option<Vec<RawParsedEvent>> {
     let text = fs::read_to_string(path).ok()?;
-    let saved = text.lines().filter_map(|line| serde_json::from_str::<Saved>(line).ok());
+    let saved = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Saved>(line).ok());
     let events = saved.map(|s| RawParsedEvent {
         ts: s.ts,
         source_id: source_of(&s.app),

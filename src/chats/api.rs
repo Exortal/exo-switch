@@ -1,7 +1,7 @@
 //! What the Chats page asks for. Only the dashboard on this computer gets in.
 
-use super::index::{self, Query};
 use super::export::{export, Export};
+use super::index::{self, Query};
 use super::{resume, sources, Chat, Kind, Message};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -41,7 +41,11 @@ fn update_soon() {
         let due = job.finished.is_none_or(|t| t.elapsed() > FRESH_FOR);
         let start = due && !job.running;
         if start {
-            *job = Job { running: true, finished: job.finished, ..Job::default() };
+            *job = Job {
+                running: true,
+                finished: job.finished,
+                ..Job::default()
+            };
         }
         start
     });
@@ -49,7 +53,8 @@ fn update_soon() {
         return;
     }
     std::thread::spawn(|| {
-        let read = || index::refresh(|done, total| with_job(|job| (job.done, job.total) = (done, total)));
+        let read =
+            || index::refresh(|done, total| with_job(|job| (job.done, job.total) = (done, total)));
         // A reader that panics must not leave the page waiting for ever.
         let result = std::panic::catch_unwind(read)
             .unwrap_or_else(|_| Err("Exo couldn't read one of your chats.".to_string()));
@@ -80,7 +85,8 @@ async fn in_background(work: impl FnOnce() -> Result<Value, String> + Send + 'st
 pub async fn skills(Json(ask): Json<super::skill_use::Ask>) -> Response {
     in_background(move || {
         update_soon();
-        let mut body = serde_json::to_value(super::skill_use::overview(&ask)?).map_err(|e| e.to_string())?;
+        let mut body =
+            serde_json::to_value(super::skill_use::overview(&ask)?).map_err(|e| e.to_string())?;
         body["ok"] = true.into();
         body["reading"] = with_job(|job| job.running).into();
         Ok(body)
@@ -93,14 +99,19 @@ pub async fn list(Json(query): Json<Query>) -> Response {
         update_soon();
         let page = index::search(&query)?;
         let (reading, problem) = with_job(|job| {
-            let reading = job.running.then(|| json!({ "done": job.done, "total": job.total }));
+            let reading = job
+                .running
+                .then(|| json!({ "done": job.done, "total": job.total }));
             (reading, job.problem.clone())
         });
         let mut body = serde_json::to_value(page).map_err(|e| e.to_string())?;
         body["ok"] = true.into();
         body["reading"] = reading.unwrap_or(Value::Null);
         body["problem"] = problem.into();
-        body["names"] = super::APPS.iter().map(|(id, name)| json!([id, name])).collect();
+        body["names"] = super::APPS
+            .iter()
+            .map(|(id, name)| json!([id, name]))
+            .collect();
         body["terminal"] = cfg!(windows).into();
         Ok(body)
     })
@@ -151,7 +162,10 @@ pub(super) fn read_chat(ask: &Read) -> Result<Value, String> {
     let (row, chat) = load(ask.key)?;
     let total = chat.messages.len();
     let limit = ask.limit.unwrap_or(MESSAGES).clamp(1, MAX_MESSAGES);
-    let from = ask.from.unwrap_or_else(|| total.saturating_sub(limit)).min(total);
+    let from = ask
+        .from
+        .unwrap_or_else(|| total.saturating_sub(limit))
+        .min(total);
     let shown = &chat.messages[from..(from + limit).min(total)];
     Ok(json!({
         "ok": true,

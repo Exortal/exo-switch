@@ -11,8 +11,17 @@ use std::collections::VecDeque;
 
 const SKILL_TOOLS: &[&str] = &["skill", "activate_skill", "use_skill"];
 /// Tools that change or look for files rather than read them.
-const NOT_READING: &[&str] = &["write", "edit", "patch", "create", "glob", "grep", "search", "find"];
-const CHANGING: &[&str] = &["apply_patch", "*** Begin Patch", "Set-Content", "Out-File", "writeFile", "write_text"];
+const NOT_READING: &[&str] = &[
+    "write", "edit", "patch", "create", "glob", "grep", "search", "find",
+];
+const CHANGING: &[&str] = &[
+    "apply_patch",
+    "*** Begin Patch",
+    "Set-Content",
+    "Out-File",
+    "writeFile",
+    "write_text",
+];
 const NAME_CHARS: usize = 120;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,7 +48,8 @@ pub fn tokens(text: &str) -> i64 {
 fn good(name: &str) -> Option<String> {
     let name = name.trim().trim_start_matches('/');
     let fine = |c: char| c.is_alphanumeric() || "-_.:".contains(c);
-    let ok = name.chars().all(fine) && name.chars().any(char::is_alphabetic) && name.len() <= NAME_CHARS;
+    let ok =
+        name.chars().all(fine) && name.chars().any(char::is_alphabetic) && name.len() <= NAME_CHARS;
     ok.then(|| name.to_string())
 }
 
@@ -49,10 +59,15 @@ fn folders(input: &str) -> Vec<String> {
     for (at, _) in input.match_indices("SKILL.md") {
         let path = &input[..at];
         let folder = path.trim_end_matches(['/', '\\']);
-        let name = folder.rsplit(|c: char| !(c.is_alphanumeric() || "-_.".contains(c))).next();
+        let name = folder
+            .rsplit(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)))
+            .next();
         // `$name/SKILL.md` in a script is a variable.
         let variable = name.is_some_and(|name| folder[..folder.len() - name.len()].ends_with('$'));
-        if let Some(name) = name.filter(|_| folder.len() < path.len() && !variable).and_then(good) {
+        if let Some(name) = name
+            .filter(|_| folder.len() < path.len() && !variable)
+            .and_then(good)
+        {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -71,11 +86,18 @@ fn called(message: &Message) -> Vec<String> {
     let tool = message.tool.as_deref().unwrap_or("").to_lowercase();
     if is_skill_tool(message) {
         let input: Value = serde_json::from_str(&message.text).unwrap_or(Value::Null);
-        let name = ["skill", "name", "skill_name", "command"].iter().find_map(|key| input[*key].as_str());
+        let name = ["skill", "name", "skill_name", "command"]
+            .iter()
+            .find_map(|key| input[*key].as_str());
         return name.and_then(good).into_iter().collect();
     }
-    let reads = !NOT_READING.iter().any(|w| tool.contains(w)) && !CHANGING.iter().any(|w| message.text.contains(w));
-    if reads { folders(&message.text) } else { Vec::new() }
+    let reads = !NOT_READING.iter().any(|w| tool.contains(w))
+        && !CHANGING.iter().any(|w| message.text.contains(w));
+    if reads {
+        folders(&message.text)
+    } else {
+        Vec::new()
+    }
 }
 
 /// The name in a note that carries a skill's text.
@@ -91,7 +113,14 @@ fn in_note(text: &str) -> Option<String> {
 
 fn failed(result: &str) -> bool {
     let start = result.trim_start().to_lowercase();
-    ["<tool_use_error>", "unknown skill", "error:", "skill not found"].iter().any(|w| start.starts_with(w))
+    [
+        "<tool_use_error>",
+        "unknown skill",
+        "error:",
+        "skill not found",
+    ]
+    .iter()
+    .any(|w| start.starts_with(w))
 }
 
 /// Every use in one chat. Reading a skill in several pieces for one question is one use.
@@ -109,10 +138,18 @@ pub fn find(messages: &[Message]) -> Vec<Use> {
                 let mut now = Vec::new();
                 let command = !is_skill_tool(message);
                 for name in called(message) {
-                    let known = uses[turn..].iter().position(|u| u.name == name).map(|i| turn + i);
+                    let known = uses[turn..]
+                        .iter()
+                        .position(|u| u.name == name)
+                        .map(|i| turn + i);
                     now.push(known.unwrap_or(uses.len()));
                     if known.is_none() {
-                        uses.push(Use { name, at: message.at, tokens: 0, command });
+                        uses.push(Use {
+                            name,
+                            at: message.at,
+                            tokens: 0,
+                            command,
+                        });
                     }
                 }
                 open.push_back(now);
@@ -134,13 +171,20 @@ pub fn find(messages: &[Message]) -> Vec<Use> {
                 now.iter().for_each(|i| uses[*i].tokens += each);
             }
             Kind::Note => {
-                let Some(name) = in_note(&message.text) else { continue };
+                let Some(name) = in_note(&message.text) else {
+                    continue;
+                };
                 // A plugin's skill is called `plugin:name`, and its folder is only `name`.
                 let same = |u: &Use| u.name == name || u.name.rsplit(':').next() == Some(&name);
                 let size = tokens(&message.text);
                 match uses[turn..].iter_mut().find(|u| same(u)) {
                     Some(known) => (known.tokens, known.command) = (size, false),
-                    None => uses.push(Use { name, at: message.at, tokens: size, command: false }),
+                    None => uses.push(Use {
+                        name,
+                        at: message.at,
+                        tokens: size,
+                        command: false,
+                    }),
                 }
             }
             _ => {}
@@ -152,16 +196,26 @@ pub fn find(messages: &[Message]) -> Vec<Use> {
 
 /// At most as long as the skill's own file, where that is known.
 pub fn without_other_output(used: Use) -> Use {
-    let own = used.command.then(|| crate::shared::skill_text(&used.name)).flatten();
+    let own = used
+        .command
+        .then(|| crate::shared::skill_text(&used.name))
+        .flatten();
     let tokens = own.map_or(used.tokens, |text| used.tokens.min(tokens(&text)));
     Use { tokens, ..used }
 }
 
 /// Codex writes its list of skills into the chat.
 pub fn listed(messages: &[Message]) -> Option<Listed> {
-    let note = messages.iter().rev().find(|m| m.kind == Kind::Note && m.text.contains("<skills_instructions>"))?;
+    let note = messages
+        .iter()
+        .rev()
+        .find(|m| m.kind == Kind::Note && m.text.contains("<skills_instructions>"))?;
     let skills = note.text.matches("SKILL.md)").count() as i64;
-    Some(Listed { skills, tokens: tokens(&note.text) }).filter(|l| l.skills > 0)
+    Some(Listed {
+        skills,
+        tokens: tokens(&note.text),
+    })
+    .filter(|l| l.skills > 0)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -195,7 +249,11 @@ pub struct Overview {
 }
 
 pub fn overview(ask: &Ask) -> Result<Overview, String> {
-    let since = if ask.days > 0 { chrono::Utc::now().timestamp() - ask.days.min(36_500) * 86_400 } else { 0 };
+    let since = if ask.days > 0 {
+        chrono::Utc::now().timestamp() - ask.days.min(36_500) * 86_400
+    } else {
+        0
+    };
     let db = index::open()?;
     let read = || -> rusqlite::Result<Overview> {
         let mut used = db.prepare(
@@ -203,15 +261,30 @@ pub fn overview(ask: &Ask) -> Result<Overview, String> {
              WHERE u.at >= ?1 GROUP BY 1, 2 ORDER BY 3 DESC, 1",
         )?;
         let used = used.query_map(params![since], |r| {
-            Ok(Used { name: r.get(0)?, app: r.get(1)?, calls: r.get(2)?, tokens: r.get(3)?, last: r.get(4)? })
+            Ok(Used {
+                name: r.get(0)?,
+                app: r.get(1)?,
+                calls: r.get(2)?,
+                tokens: r.get(3)?,
+                last: r.get(4)?,
+            })
         })?;
         // SQLite takes the other columns from the row that has the maximum.
         let mut sent = db.prepare(
             "SELECT c.app, l.skills, l.tokens, max(c.started) FROM skill_lists l JOIN chats c ON c.key = l.chat
              GROUP BY 1 ORDER BY 3 DESC",
         )?;
-        let sent = sent.query_map([], |r| Ok(Sent { app: r.get(0)?, skills: r.get(1)?, tokens: r.get(2)? }))?;
-        Ok(Overview { used: used.collect::<Result<_, _>>()?, sent: sent.collect::<Result<_, _>>()? })
+        let sent = sent.query_map([], |r| {
+            Ok(Sent {
+                app: r.get(0)?,
+                skills: r.get(1)?,
+                tokens: r.get(2)?,
+            })
+        })?;
+        Ok(Overview {
+            used: used.collect::<Result<_, _>>()?,
+            sent: sent.collect::<Result<_, _>>()?,
+        })
     };
     read().map_err(|e| format!("Exo couldn't count the skills: {e}."))
 }

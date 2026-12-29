@@ -208,10 +208,7 @@ fn strip_toml(root: &mut dyn TableLike) {
 
 fn strip_yaml(text: &str) -> String {
     let all = blocks(text);
-    let is_ours = |name: &str| {
-        all.iter()
-            .any(|(n, body)| n == name && mentions_exo(body))
-    };
+    let is_ours = |name: &str| all.iter().any(|(n, body)| n == name && mentions_exo(body));
     let default_is_ours = is_ours("defaultProvider");
     let mut kept: Vec<(String, String)> = Vec::new();
     for (name, body) in &all {
@@ -239,7 +236,11 @@ fn strip_yaml(text: &str) -> String {
 
 fn split_comments(block: &str) -> (String, String) {
     let is_comment = |l: &&str| l.trim().is_empty() || l.starts_with('#');
-    let split = block.split_inclusive('\n').take_while(is_comment).map(str::len).sum();
+    let split = block
+        .split_inclusive('\n')
+        .take_while(is_comment)
+        .map(str::len)
+        .sum();
     (block[..split].to_string(), block[split..].to_string())
 }
 

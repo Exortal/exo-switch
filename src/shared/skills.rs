@@ -31,8 +31,13 @@ pub fn dir_of(app: &str) -> PathBuf {
 /// A single folder name, so nothing outside the skill folders can be reached.
 pub(super) fn check_name(name: &str) -> Result<(), String> {
     let mut parts = Path::new(name).components();
-    let single = matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None));
-    let odd = name.starts_with('.') || name.ends_with(['.', ' ']) || name.contains(['/', '\\', ':', '"', '%']);
+    let single = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    let odd = name.starts_with('.')
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '"', '%']);
     if !single || odd || name.chars().any(char::is_control) {
         return Err(format!("\"{name}\" isn't a skill's name."));
     }
@@ -43,7 +48,9 @@ pub(super) fn check_name(name: &str) -> Result<(), String> {
 fn target(link: &Path) -> Option<PathBuf> {
     let to = fs::read_link(link).ok()?;
     let text = to.to_string_lossy();
-    let plain = text.strip_prefix(r"\\?\").or_else(|| text.strip_prefix(r"\??\"));
+    let plain = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"\??\"));
     Some(plain.map_or_else(|| to.clone(), PathBuf::from))
 }
 
@@ -90,7 +97,10 @@ fn windows_link(to: &Path, at: &Path) -> std::io::Result<()> {
     }
     let (at, to) = (at.to_string_lossy(), to.to_string_lossy());
     if at.contains(['"', '%']) || to.contains(['"', '%']) {
-        return Err(std::io::Error::new(ErrorKind::InvalidInput, "the folder's name has a % in it"));
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "the folder's name has a % in it",
+        ));
     }
     let out = std::process::Command::new("cmd.exe")
         .raw_arg(format!("/D /V:OFF /C mklink /J \"{at}\" \"{to}\""))
@@ -100,12 +110,18 @@ fn windows_link(to: &Path, at: &Path) -> std::io::Result<()> {
     if out.status.success() {
         return Ok(());
     }
-    Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    Err(std::io::Error::other(
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
 }
 
 /// Removes only the link. A folder with files in it can't be removed by this.
 fn unlink(at: &Path) -> Result<(), String> {
-    let gone = if cfg!(windows) { fs::remove_dir(at) } else { fs::remove_file(at) };
+    let gone = if cfg!(windows) {
+        fs::remove_dir(at)
+    } else {
+        fs::remove_file(at)
+    };
     gone.map_err(|e| format!("Exo couldn't remove {}: {e}.", at.display()))
 }
 
@@ -148,7 +164,10 @@ fn adopt(name: &str) -> Result<(), String> {
     if is_skill(&copy) {
         return Ok(());
     }
-    let own = APPS.iter().map(|(app, _)| dir_of(app).join(name)).find(|dir| is_skill(dir));
+    let own = APPS
+        .iter()
+        .map(|(app, _)| dir_of(app).join(name))
+        .find(|dir| is_skill(dir));
     let from = own.ok_or_else(|| format!("No app has a skill called {name}."))?;
     copy_in(name, &from)
 }
@@ -158,9 +177,12 @@ pub(super) fn copy_in(name: &str, from: &Path) -> Result<(), String> {
     check_name(name)?;
     let copy = shared_dir().join(name);
     let unfinished = shared_dir().join(format!(".new-{}", uuid::Uuid::new_v4()));
-    let done = Copier { files: 0, bytes: 0 }.copy(from, &unfinished).and_then(|()| {
-        fs::rename(&unfinished, &copy).map_err(|e| format!("Exo couldn't create {}: {e}.", copy.display()))
-    });
+    let done = Copier { files: 0, bytes: 0 }
+        .copy(from, &unfinished)
+        .and_then(|()| {
+            fs::rename(&unfinished, &copy)
+                .map_err(|e| format!("Exo couldn't create {}: {e}.", copy.display()))
+        });
     if done.is_err() {
         // Only the half-made copy from just now.
         let _ = fs::remove_dir_all(&unfinished);
@@ -169,12 +191,18 @@ pub(super) fn copy_in(name: &str, from: &Path) -> Result<(), String> {
 }
 
 fn toggle(name: &str, app: &str, on: bool) -> Result<(), String> {
-    let app_name = if on { need_installed(app)? } else { app_name(app)? };
+    let app_name = if on {
+        need_installed(app)?
+    } else {
+        app_name(app)?
+    };
     let at = dir_of(app).join(name);
     match (state(app, name), on) {
         (Shown::On, true) | (Shown::Off, false) => return Ok(()),
         (Shown::Own, _) => {
-            return Err(format!("{app_name} has its own copy of {name}, which Exo leaves alone."));
+            return Err(format!(
+                "{app_name} has its own copy of {name}, which Exo leaves alone."
+            ));
         }
         (Shown::On | Shown::Missing, false) => return unlink(&at),
         _ => {}
@@ -191,11 +219,18 @@ fn toggle(name: &str, app: &str, on: bool) -> Result<(), String> {
 /// Links whose shared copy is gone.
 pub(super) fn missing(app: &str) -> Result<Vec<String>, String> {
     let names = names_in(&dir_of(app))?;
-    Ok(names.into_iter().filter(|name| state(app, name) == Shown::Missing).collect())
+    Ok(names
+        .into_iter()
+        .filter(|name| state(app, name) == Shown::Missing)
+        .collect())
 }
 
 /// How it went for each of them.
-pub(super) fn set_each(names: &[String], app: &str, on: bool) -> Result<Vec<Result<(), String>>, String> {
+pub(super) fn set_each(
+    names: &[String],
+    app: &str,
+    on: bool,
+) -> Result<Vec<Result<(), String>>, String> {
     names.iter().try_for_each(|name| check_name(name))?;
     let _guard = one_at_a_time();
     Ok(names.iter().map(|name| toggle(name, app, on)).collect())
@@ -212,7 +247,10 @@ pub fn set(names: &[String], app: &str, on: bool) -> Result<String, String> {
         ([], _) => Err("No skill was chosen.".to_string()),
         ([name], []) => Ok(format!("Switched the skill {name} {word} for {app_name}")),
         ([_], [problem, ..]) => Err(problem.to_string()),
-        (all, []) => Ok(format!("Switched {} skills {word} for {app_name}", all.len())),
+        (all, []) => Ok(format!(
+            "Switched {} skills {word} for {app_name}",
+            all.len()
+        )),
         (all, some) => {
             let done = all.len() - some.len();
             Ok(format!(
@@ -240,14 +278,20 @@ pub fn delete(name: &str) -> Result<String, String> {
     }
     let to = set_aside(name)?;
     super::finder::forget(name)?;
-    Ok(format!("Removed the skill {name}. Its files are in {}", to.display()))
+    Ok(format!(
+        "Removed the skill {name}. Its files are in {}",
+        to.display()
+    ))
 }
 
 /// Moves Exo's copy to where removed skills are kept.
 pub(super) fn set_aside(name: &str) -> Result<PathBuf, String> {
     let copy = shared_dir().join(name);
     let removed = data_dir().join("removed_skills");
-    let to = removed.join(format!("{name}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S%3f")));
+    let to = removed.join(format!(
+        "{name}-{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S%3f")
+    ));
     let moved = fs::create_dir_all(&removed).and_then(|()| fs::rename(&copy, &to));
     moved.map_err(|e| format!("Exo couldn't move {}: {e}.", copy.display()))?;
     Ok(to)
@@ -259,7 +303,9 @@ pub(super) fn names_in(dir: &Path) -> Result<Vec<String>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("Exo couldn't read {}: {e}.", dir.display())),
     };
-    let names = entries.flatten().filter_map(|e| e.file_name().into_string().ok());
+    let names = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok());
     Ok(names.filter(|n| check_name(n).is_ok()).collect())
 }
 
@@ -267,7 +313,9 @@ pub(super) fn names_in(dir: &Path) -> Result<Vec<String>, String> {
 pub fn text_of(name: &str) -> Option<String> {
     check_name(name).ok()?;
     let folders = std::iter::once(shared_dir()).chain(APPS.iter().map(|(app, _)| dir_of(app)));
-    folders.into_iter().find_map(|dir| fs::read_to_string(dir.join(name).join("SKILL.md")).ok())
+    folders
+        .into_iter()
+        .find_map(|dir| fs::read_to_string(dir.join(name).join("SKILL.md")).ok())
 }
 
 /// The description at the top of a SKILL.md, on one line.
@@ -278,7 +326,9 @@ pub fn description(text: &str) -> String {
 /// One of the values at the top of a SKILL.md, on one line.
 pub fn field(text: &str, key: &str) -> String {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    let head = text.strip_prefix("---\n").and_then(|t| t.split_once("\n---").map(|(head, _)| head));
+    let head = text
+        .strip_prefix("---\n")
+        .and_then(|t| t.split_once("\n---").map(|(head, _)| head));
     let mut lines = head.unwrap_or_default().lines();
     let Some(first) = lines.find_map(|l| l.strip_prefix(key)?.strip_prefix(':')) else {
         return String::new();
@@ -290,15 +340,23 @@ pub fn field(text: &str, key: &str) -> String {
     words.extend(rest.map(str::trim));
     let line = words.join(" ");
     let line = line.trim();
-    let quoted = ['"', '\''].iter().find_map(|q| line.strip_prefix(*q)?.strip_suffix(*q));
-    quoted.unwrap_or(line).chars().take(DESCRIPTION_CHARS).collect()
+    let quoted = ['"', '\'']
+        .iter()
+        .find_map(|q| line.strip_prefix(*q)?.strip_suffix(*q));
+    quoted
+        .unwrap_or(line)
+        .chars()
+        .take(DESCRIPTION_CHARS)
+        .collect()
 }
 
 pub(super) fn describe(dir: &Path) -> String {
     let mut head = Vec::new();
-    let read = fs::File::open(dir.join("SKILL.md")).and_then(|f| f.take(8192).read_to_end(&mut head));
+    let read =
+        fs::File::open(dir.join("SKILL.md")).and_then(|f| f.take(8192).read_to_end(&mut head));
     // A character cut in half at the end doesn't matter here.
-    read.map(|_| description(&String::from_utf8_lossy(&head))).unwrap_or_default()
+    read.map(|_| description(&String::from_utf8_lossy(&head)))
+        .unwrap_or_default()
 }
 
 pub fn list() -> Result<Value, String> {

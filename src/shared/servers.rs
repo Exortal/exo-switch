@@ -38,7 +38,10 @@ pub fn save(draft: &mut Draft, old: Option<&str>, new: &Server) -> Result<String
     let at = old.map(|name| position(&store, name)).transpose()?;
     let taken = |(i, s): (usize, &Server)| Some(i) != at && key(&s.name) == key(&new.name);
     if store.servers.iter().enumerate().any(taken) {
-        return Err(format!("There already is a shared server called {}.", new.name));
+        return Err(format!(
+            "There already is a shared server called {}.",
+            new.name
+        ));
     }
     let before = at.map(|i| store.servers[i].clone());
     for (app, _) in APPS {
@@ -57,8 +60,15 @@ pub fn save(draft: &mut Draft, old: Option<&str>, new: &Server) -> Result<String
     for app in &new.apps {
         app_name(app)?;
     }
-    let new = Server { apps: toggled(&new.apps, "", false), ..new.clone() };
-    let what = format!("{} the server {}", if at.is_some() { "Changed" } else { "Added" }, new.name);
+    let new = Server {
+        apps: toggled(&new.apps, "", false),
+        ..new.clone()
+    };
+    let what = format!(
+        "{} the server {}",
+        if at.is_some() { "Changed" } else { "Added" },
+        new.name
+    );
     match at {
         Some(i) => store.servers[i] = new,
         None => store.servers.push(new),
@@ -68,12 +78,20 @@ pub fn save(draft: &mut Draft, old: Option<&str>, new: &Server) -> Result<String
 }
 
 /// `Ok(Err(reason))` if this app can't use the server, or has its own with that name.
-pub fn fits(draft: &mut Draft, name: &str, app: &str, on: bool) -> Result<Result<(), String>, String> {
+pub fn fits(
+    draft: &mut Draft,
+    name: &str,
+    app: &str,
+    on: bool,
+) -> Result<Result<(), String>, String> {
     let store = Store::load(draft)?;
     let server = &store.servers[position(&store, name)?];
     let had = server.apps.iter().any(|a| a == app);
     match native::shown(draft, app, name, &server.spec, had) {
-        Shown::Own => Ok(Err(format!("{} has its own server called {name}.", app_name(app)?))),
+        Shown::Own => Ok(Err(format!(
+            "{} has its own server called {name}.",
+            app_name(app)?
+        ))),
         Shown::Unknown => Ok(Err(format!("Exo can't read {}'s file.", app_name(app)?))),
         _ if on => Ok(native::check(app, name, &server.spec)),
         _ => Ok(Ok(())),
@@ -91,11 +109,19 @@ pub fn toggle(draft: &mut Draft, name: &str, app: &str, on: bool) -> Result<Stri
     }
     if on || had {
         // Switching on again repairs an entry that was changed or removed in the app.
-        native::write(draft, app, had.then_some(name), on.then_some((name, &server.spec)))?;
+        native::write(
+            draft,
+            app,
+            had.then_some(name),
+            on.then_some((name, &server.spec)),
+        )?;
     }
     store.servers[at].apps = toggled(&server.apps, app, on);
     store.save(draft)?;
-    Ok(format!("Switched the server {name} {} for {app_name}", if on { "on" } else { "off" }))
+    Ok(format!(
+        "Switched the server {name} {} for {app_name}",
+        if on { "on" } else { "off" }
+    ))
 }
 
 pub fn delete(draft: &mut Draft, name: &str) -> Result<String, String> {
@@ -121,9 +147,14 @@ pub fn import(draft: &mut Draft) -> Result<String, String> {
             }
         };
         for (name, spec) in found {
-            let known = store.servers.iter_mut().find(|s| key(&s.name) == key(&name));
+            let known = store
+                .servers
+                .iter_mut()
+                .find(|s| key(&s.name) == key(&name));
             match known {
-                Some(server) if server.name == name && native::as_seen(app, &server.spec) == spec => {
+                Some(server)
+                    if server.name == name && native::as_seen(app, &server.spec) == spec =>
+                {
                     server.apps = toggled(&server.apps, app, true);
                 }
                 Some(_) => left.push(format!("{app_name} has a different {name}")),
@@ -131,7 +162,11 @@ pub fn import(draft: &mut Draft) -> Result<String, String> {
                     left.push(format!("{app_name}'s {name} can't be shared"));
                 }
                 None => {
-                    store.servers.push(Server { name, spec, apps: vec![app.to_string()] });
+                    store.servers.push(Server {
+                        name,
+                        spec,
+                        apps: vec![app.to_string()],
+                    });
                     added += 1;
                 }
             }
@@ -139,7 +174,11 @@ pub fn import(draft: &mut Draft) -> Result<String, String> {
     }
     store.save(draft)?;
     let many = if added == 1 { "server" } else { "servers" };
-    let note = if left.is_empty() { String::new() } else { format!(" (left alone: {})", left.join("; ")) };
+    let note = if left.is_empty() {
+        String::new()
+    } else {
+        format!(" (left alone: {})", left.join("; "))
+    };
     Ok(format!("Added {added} {many} from your apps{note}"))
 }
 
@@ -165,7 +204,10 @@ pub fn list(draft: &mut Draft, store: &Store) -> Value {
             .iter()
             .map(|(app, _)| {
                 let on = server.apps.iter().any(|a| a == app);
-                (*app, native::shown(draft, app, &server.name, &server.spec, on))
+                (
+                    *app,
+                    native::shown(draft, app, &server.name, &server.spec, on),
+                )
             })
             .collect();
         let states: std::collections::BTreeMap<_, _> = states.into_iter().collect();

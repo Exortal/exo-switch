@@ -16,12 +16,19 @@ impl Draft {
         // Write to the file a link points at, so the link stays.
         let is_link = fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_symlink());
         let real = is_link.then(|| fs::canonicalize(at).ok()).flatten();
-        let place = Place { at: real.unwrap_or_else(|| at.to_path_buf()), format };
+        let place = Place {
+            at: real.unwrap_or_else(|| at.to_path_buf()),
+            format,
+        };
         if let Some(i) = self.edits.iter().position(|e| e.place.at == place.at) {
             return Ok(i);
         }
         let text = place.read()?;
-        self.edits.push(Edit { place, before: text.clone(), after: text });
+        self.edits.push(Edit {
+            place,
+            before: text.clone(),
+            after: text,
+        });
         Ok(self.edits.len() - 1)
     }
 
@@ -37,7 +44,11 @@ impl Draft {
         let edit = &mut self.edits[i];
         let windows = edit.before.as_ref().is_some_and(|b| b.contains("\r\n"));
         edit.after = text.map(|t| {
-            if windows { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t }
+            if windows {
+                t.replace("\r\n", "\n").replace('\n', "\r\n")
+            } else {
+                t
+            }
         });
         Ok(())
     }
@@ -45,7 +56,11 @@ impl Draft {
 
 /// What to tell the user when `at` can't be changed safely.
 pub fn problem(at: &Path, why: &str) -> String {
-    Place { at: PathBuf::from(at), format: Format::Text }.problem(why)
+    Place {
+        at: PathBuf::from(at),
+        format: Format::Text,
+    }
+    .problem(why)
 }
 
 /// Works out a change with `plan`, writes it and remembers it under `scope` for undo.

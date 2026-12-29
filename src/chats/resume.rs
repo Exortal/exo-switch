@@ -26,10 +26,18 @@ pub fn command(app: &str, id: &str) -> Option<Vec<String>> {
 
 /// Finds a program the way a terminal would, except in the current folder.
 pub fn on_path(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    let endings: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
+    let endings: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| endings.iter().map(move |end| dir.join(format!("{program}{end}"))))
+        .flat_map(|dir| {
+            endings
+                .iter()
+                .map(move |end| dir.join(format!("{program}{end}")))
+        })
         .find(|file| file.is_file())
 }
 

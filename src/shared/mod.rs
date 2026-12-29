@@ -20,12 +20,14 @@ mod spec;
 mod tests;
 mod texts;
 
-pub(crate) use skills::text_of as skill_text;
 pub use api::{change, change_finder, list, list_finder, list_rules, list_skills, scan_computer};
+pub(crate) use skills::text_of as skill_text;
 
 use crate::app_settings::merge::Format;
 use crate::app_settings::{problem, Draft};
-use crate::config::{claude_settings_path, codex_config_path, data_dir, dsh_home_dir, home_dir, opencode_config_path};
+use crate::config::{
+    claude_settings_path, codex_config_path, data_dir, dsh_home_dir, home_dir, opencode_config_path,
+};
 use crate::harnesses as h;
 use crate::usage_sync::files::env_or;
 use serde::{Deserialize, Serialize};
@@ -48,7 +50,9 @@ pub const APPS: &[(&str, &str)] = &[
 /// Checks an app's ID and returns its name.
 fn app_name(app: &str) -> Result<&'static str, String> {
     let found = APPS.iter().find(|(id, _)| *id == app);
-    found.map(|(_, name)| *name).ok_or_else(|| format!("Unknown app '{app}'."))
+    found
+        .map(|(_, name)| *name)
+        .ok_or_else(|| format!("Unknown app '{app}'."))
 }
 
 /// The folder an app keeps its own files in.
@@ -78,7 +82,9 @@ fn need_installed(app: &str) -> Result<&'static str, String> {
     if is_installed(app) {
         return Ok(name);
     }
-    Err(format!("{name} isn't set up on this computer. Start it once, then try again."))
+    Err(format!(
+        "{name} isn't set up on this computer. Start it once, then try again."
+    ))
 }
 
 /// How something shared looks in one app right now.
@@ -126,6 +132,15 @@ impl Store {
 
 fn toggled(apps: &[String], app: &str, on: bool) -> Vec<String> {
     // Always in the same order, however they were clicked.
-    let wanted = |id: &str| if id == app { on } else { apps.iter().any(|a| a == id) };
-    APPS.iter().filter(|(id, _)| wanted(id)).map(|(id, _)| id.to_string()).collect()
+    let wanted = |id: &str| {
+        if id == app {
+            on
+        } else {
+            apps.iter().any(|a| a == id)
+        }
+    };
+    APPS.iter()
+        .filter(|(id, _)| wanted(id))
+        .map(|(id, _)| id.to_string())
+        .collect()
 }

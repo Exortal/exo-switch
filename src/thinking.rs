@@ -30,20 +30,39 @@ pub fn level(name: &str) -> Option<&'static str> {
 /// False for the model families known not to think.
 pub fn can_think(model: &str) -> bool {
     const PLAIN: [&str; 13] = [
-        "gpt-3", "gpt-4", "claude-2", "claude-3", "gemini-1", "gemini-2.0", "llama", "embed", "whisper", "tts",
-        "image", "moderation", "gemma-2",
+        "gpt-3",
+        "gpt-4",
+        "claude-2",
+        "claude-3",
+        "gemini-1",
+        "gemini-2.0",
+        "llama",
+        "embed",
+        "whisper",
+        "tts",
+        "image",
+        "moderation",
+        "gemma-2",
     ];
     let model = model.to_ascii_lowercase();
-    model.contains("claude-3-7") || model.contains("claude-3.7") || !PLAIN.iter().any(|part| model.contains(part))
+    model.contains("claude-3-7")
+        || model.contains("claude-3.7")
+        || !PLAIN.iter().any(|part| model.contains(part))
 }
 
 /// Claude models that decide for themselves how much to think, given an effort.
 pub fn is_adaptive_claude(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    if !model.contains("claude") || ["claude-3", "-4-5", "-4.5"].iter().any(|old| model.contains(old)) {
+    if !model.contains("claude")
+        || ["claude-3", "-4-5", "-4.5"]
+            .iter()
+            .any(|old| model.contains(old))
+    {
         return false;
     }
-    ["-4-6", "-4.6", "-4-7", "-4.7", "-4-8", "-4.8", "-5-", "-5."].iter().any(|v| model.contains(v))
+    ["-4-6", "-4.6", "-4-7", "-4.7", "-4-8", "-4.8", "-5-", "-5."]
+        .iter()
+        .any(|v| model.contains(v))
         || model.ends_with("-5")
 }
 
@@ -92,7 +111,10 @@ fn object<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<Stri
 
 fn set_messages(request: &mut Map<String, Value>, model: &str, level: &str) {
     // Claude can't think when it is told which tool to use.
-    let forced = matches!(request.get("tool_choice").and_then(|c| c["type"].as_str()), Some("any" | "tool"));
+    let forced = matches!(
+        request.get("tool_choice").and_then(|c| c["type"].as_str()),
+        Some("any" | "tool")
+    );
     if forced || !can_think(model) {
         return;
     }
@@ -113,7 +135,12 @@ fn set_messages(request: &mut Map<String, Value>, model: &str, level: &str) {
             _ => 31999,
         };
         // The budget has to leave room for the answer, and be at least 1024.
-        let most = request.get("max_tokens").and_then(Value::as_u64).unwrap_or(0) / 4 * 3;
+        let most = request
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            / 4
+            * 3;
         if most < 1024 {
             return;
         }
@@ -139,15 +166,28 @@ fn is_refusal(status: u16, error: &str, place: &str) -> bool {
         _ if place.ends_with("thinkingLevel") => &["thinkinglevel", "thinking_level"],
         _ => &["thinkingbudget", "thinking_budget"],
     };
-    names.iter().any(|name| error.contains(name)) &&
-        ["invalid", "unknown", "unsupported", "not supported", "not allowed", "bad ", "must be", "unrecognized", "unexpected"]
-        .iter().any(|word| error.contains(word))
+    names.iter().any(|name| error.contains(name))
+        && [
+            "invalid",
+            "unknown",
+            "unsupported",
+            "not supported",
+            "not allowed",
+            "bad ",
+            "must be",
+            "unrecognized",
+            "unexpected",
+        ]
+        .iter()
+        .any(|word| error.contains(word))
 }
 
 /// The next level down for the request, or none at all. Gives what was there too.
 fn lower(body: &Bytes) -> Option<(&'static str, String, Bytes)> {
     let mut request: Value = serde_json::from_slice(body).ok()?;
-    let place = PLACES.into_iter().find(|p| request.pointer(p).is_some_and(|v| !v.is_null()))?;
+    let place = PLACES
+        .into_iter()
+        .find(|p| request.pointer(p).is_some_and(|v| !v.is_null()))?;
     let value = request.pointer_mut(place)?;
     let had = if let Some(n) = value.as_u64() {
         n.to_string()
@@ -188,7 +228,10 @@ pub fn fit(pid: &str, model: &str, body: Bytes) -> Bytes {
     }
     let mut body = body;
     while let Some((place, had, less)) = lower(&body) {
-        if !refused().lock().is_ok_and(|cache| cache.contains(&key(pid, model, place, &had))) {
+        if !refused()
+            .lock()
+            .is_ok_and(|cache| cache.contains(&key(pid, model, place, &had)))
+        {
             break;
         }
         body = less;
@@ -226,9 +269,22 @@ mod tests {
 
     #[test]
     fn every_format_gets_the_level_its_own_way() {
-        let out = with("responses", "gpt-6", "high", json!({ "reasoning": { "effort": "low", "summary": "auto" } }));
-        assert_eq!(out, json!({ "reasoning": { "effort": "high", "summary": "auto" } }));
-        let out = with("chat/completions/", "gpt-6", "xhigh", json!({ "messages": [] }));
+        let out = with(
+            "responses",
+            "gpt-6",
+            "high",
+            json!({ "reasoning": { "effort": "low", "summary": "auto" } }),
+        );
+        assert_eq!(
+            out,
+            json!({ "reasoning": { "effort": "high", "summary": "auto" } })
+        );
+        let out = with(
+            "chat/completions/",
+            "gpt-6",
+            "xhigh",
+            json!({ "messages": [] }),
+        );
         assert_eq!(out, json!({ "messages": [], "reasoning_effort": "xhigh" }));
         let google = "models/gemini-3-pro:streamGenerateContent";
         let asked = json!({ "generationConfig": { "temperature": 1, "thinkingConfig": { "includeThoughts": true, "thinkingBudget": 5 } } });
@@ -237,8 +293,14 @@ mod tests {
             json!({ "generationConfig": { "temperature": 1, "thinkingConfig": { "includeThoughts": true, "thinkingLevel": "low" } } })
         );
         let old = with(google, "gemini-2.5-pro", "medium", asked);
-        assert_eq!(old["generationConfig"]["thinkingConfig"], json!({ "includeThoughts": true, "thinkingBudget": 8192 }));
-        assert_eq!(with("embeddings", "m", "high", json!({ "input": "x" })), json!({ "input": "x" }));
+        assert_eq!(
+            old["generationConfig"]["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingBudget": 8192 })
+        );
+        assert_eq!(
+            with("embeddings", "m", "high", json!({ "input": "x" })),
+            json!({ "input": "x" })
+        );
         let broken = Bytes::from("not json");
         assert_eq!(set(&broken, "responses", "m", "high"), broken);
     }
@@ -247,49 +309,108 @@ mod tests {
     fn claude_gets_effort_or_a_budget_that_fits() {
         let asked = json!({ "max_tokens": 32000, "temperature": 0.5, "thinking": { "type": "enabled", "budget_tokens": 9 } });
         let new = with("messages", "claude-opus-5-6", "xhigh", asked.clone());
-        assert_eq!(new, json!({ "max_tokens": 32000, "thinking": { "type": "adaptive" }, "output_config": { "effort": "max" } }));
+        assert_eq!(
+            new,
+            json!({ "max_tokens": 32000, "thinking": { "type": "adaptive" }, "output_config": { "effort": "max" } })
+        );
         let old = with("messages", "claude-haiku-4-5", "high", asked.clone());
-        assert_eq!(old, json!({ "max_tokens": 32000, "thinking": { "type": "enabled", "budget_tokens": 16384 } }));
-        assert_eq!(with("messages", "glm-5", "max", json!({ "max_tokens": 8000 }))["thinking"]["budget_tokens"], 6000);
-        assert_eq!(with("messages", "glm-5", "none", asked.clone())["thinking"], json!({ "type": "disabled" }));
+        assert_eq!(
+            old,
+            json!({ "max_tokens": 32000, "thinking": { "type": "enabled", "budget_tokens": 16384 } })
+        );
+        assert_eq!(
+            with("messages", "glm-5", "max", json!({ "max_tokens": 8000 }))["thinking"]
+                ["budget_tokens"],
+            6000
+        );
+        assert_eq!(
+            with("messages", "glm-5", "none", asked.clone())["thinking"],
+            json!({ "type": "disabled" })
+        );
         for (model, body) in [
             ("claude-haiku-4-5", json!({ "max_tokens": 50 })),
-            ("claude-opus-5-6", json!({ "max_tokens": 9000, "tool_choice": { "type": "tool", "name": "x" } })),
+            (
+                "claude-opus-5-6",
+                json!({ "max_tokens": 9000, "tool_choice": { "type": "tool", "name": "x" } }),
+            ),
             ("claude-3-5-sonnet", asked),
         ] {
-            assert_eq!(with("messages", model, "high", body.clone()), body, "{model}");
+            assert_eq!(
+                with("messages", model, "high", body.clone()),
+                body,
+                "{model}"
+            );
         }
     }
 
     #[test]
     fn model_families_are_told_apart() {
-        for model in ["claude-opus-4-6", "claude-opus-4.7", "claude-sonnet-5", "claude-haiku-5-5", "org/claude-opus-5.6"] {
+        for model in [
+            "claude-opus-4-6",
+            "claude-opus-4.7",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "org/claude-opus-5.6",
+        ] {
             assert!(is_adaptive_claude(model), "{model}");
         }
-        for model in ["claude-3-5-sonnet", "claude-haiku-4-5", "claude-sonnet-4-5-20250929", "gpt-5-mini"] {
+        for model in [
+            "claude-3-5-sonnet",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5-20250929",
+            "gpt-5-mini",
+        ] {
             assert!(!is_adaptive_claude(model), "{model}");
         }
-        for (model, thinks) in [("gpt-6.3-astra", true), ("claude-3-7-sonnet", true), ("claude-3-5-haiku", false), ("gpt-4o", false)] {
+        for (model, thinks) in [
+            ("gpt-6.3-astra", true),
+            ("claude-3-7-sonnet", true),
+            ("claude-3-5-haiku", false),
+            ("gpt-4o", false),
+        ] {
             assert_eq!(can_think(model), thinks, "{model}");
         }
     }
 
     #[test]
     fn a_refused_level_is_lowered_and_remembered_for_that_model_only() {
-        let body = |level: &str| Bytes::from(json!({ "reasoning": { "effort": level, "summary": "auto" } }).to_string());
-        let effort = |body: &Bytes| serde_json::from_slice::<Value>(body).unwrap()["reasoning"]["effort"].clone();
+        let body = |level: &str| {
+            Bytes::from(json!({ "reasoning": { "effort": level, "summary": "auto" } }).to_string())
+        };
+        let effort = |body: &Bytes| {
+            serde_json::from_slice::<Value>(body).unwrap()["reasoning"]["effort"].clone()
+        };
         let why = "unknown reasoning.effort";
-        for (status, error) in [(500, why), (400, "the prompt is too long"), (400, "bad output_config.format"), (422, "invalid description of effort")] {
+        for (status, error) in [
+            (500, why),
+            (400, "the prompt is too long"),
+            (400, "bad output_config.format"),
+            (422, "invalid description of effort"),
+        ] {
             assert!(retry("p", "m", status, error, &body("max")).is_none());
         }
         assert_eq!(effort(&fit("p", "m", body("max"))), "max");
-        assert_eq!(effort(&retry("p", "m", 400, why, &body("max")).unwrap()), "xhigh");
+        assert_eq!(
+            effort(&retry("p", "m", 400, why, &body("max")).unwrap()),
+            "xhigh"
+        );
         assert_eq!(effort(&fit("p", "m", body("max"))), "xhigh");
         assert_eq!(effort(&fit("p", "other", body("max"))), "max");
         let none = retry("p", "m", 422, why, &body("high")).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&none).unwrap(), json!({ "reasoning": { "summary": "auto" } }));
-        assert!(retry("p", "m", 400, why, &none).is_none(), "nothing is left to lower");
-        let budget = Bytes::from(json!({ "a": 1, "thinking": { "type": "enabled", "budget_tokens": 5000 } }).to_string());
-        assert_eq!(&retry("p", "m", 400, "bad budget_tokens", &budget).unwrap()[..], br#"{"a":1}"#);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&none).unwrap(),
+            json!({ "reasoning": { "summary": "auto" } })
+        );
+        assert!(
+            retry("p", "m", 400, why, &none).is_none(),
+            "nothing is left to lower"
+        );
+        let budget = Bytes::from(
+            json!({ "a": 1, "thinking": { "type": "enabled", "budget_tokens": 5000 } }).to_string(),
+        );
+        assert_eq!(
+            &retry("p", "m", 400, "bad budget_tokens", &budget).unwrap()[..],
+            br#"{"a":1}"#
+        );
     }
 }

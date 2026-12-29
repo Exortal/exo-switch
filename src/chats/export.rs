@@ -27,13 +27,30 @@ fn time(at: i64) -> Option<String> {
 
 /// A name that every system accepts, such as `2026-12-28 Fix the login.md`.
 fn file_name(row: &Row, ending: &str) -> String {
-    let keep = |c: char| if c.is_alphanumeric() || "-_.,()".contains(c) { c } else { ' ' };
-    let title: String = row.title.as_deref().unwrap_or("Chat").chars().map(keep).collect();
+    let keep = |c: char| {
+        if c.is_alphanumeric() || "-_.,()".contains(c) {
+            c
+        } else {
+            ' '
+        }
+    };
+    let title: String = row
+        .title
+        .as_deref()
+        .unwrap_or("Chat")
+        .chars()
+        .map(keep)
+        .collect();
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let title: String = title.chars().take(NAME_CHARS).collect();
     let title = title.trim_matches([' ', '.']);
-    let day = time(row.active).map(|t| t[..10].to_string() + " ").unwrap_or_default();
-    format!("{day}{}.{ending}", if title.is_empty() { "Chat" } else { title })
+    let day = time(row.active)
+        .map(|t| t[..10].to_string() + " ")
+        .unwrap_or_default();
+    format!(
+        "{day}{}.{ending}",
+        if title.is_empty() { "Chat" } else { title }
+    )
 }
 
 /// Longer than any run of backticks inside, so the text can't end its own block.
@@ -52,7 +69,9 @@ fn part(message: &Message, app: &str) -> String {
         Kind::Result => "Result",
         Kind::Note => "Added by the app",
     };
-    let time = time(message.at).map(|t| format!(" · {t}")).unwrap_or_default();
+    let time = time(message.at)
+        .map(|t| format!(" · {t}"))
+        .unwrap_or_default();
     match spoken(message) {
         true => format!("## {name}{time}\n\n{}", message.text.trim()),
         false => format!("**{name}**\n\n{}", fenced(&message.text)),
@@ -61,10 +80,14 @@ fn part(message: &Message, app: &str) -> String {
 
 fn markdown(row: &Row, messages: &[&Message]) -> String {
     let title = row.title.as_deref().unwrap_or("Untitled chat");
-    let about: Vec<String> = [Some(row.app_name.clone()), time(row.started), row.folder.as_ref().map(|f| format!("`{f}`"))]
-        .into_iter()
-        .flatten()
-        .collect();
+    let about: Vec<String> = [
+        Some(row.app_name.clone()),
+        time(row.started),
+        row.folder.as_ref().map(|f| format!("`{f}`")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let mut parts = vec![format!("# {title}"), about.join(" · ")];
     parts.extend(messages.iter().map(|m| part(m, &row.app_name)));
     parts.join("\n\n") + "\n"
@@ -72,11 +95,18 @@ fn markdown(row: &Row, messages: &[&Message]) -> String {
 
 pub fn export(ask: &Export) -> Result<Value, String> {
     let (row, chat) = load(ask.key)?;
-    let messages: Vec<&Message> = chat.messages.iter().filter(|m| ask.steps || spoken(m)).collect();
+    let messages: Vec<&Message> = chat
+        .messages
+        .iter()
+        .filter(|m| ask.steps || spoken(m))
+        .collect();
     let (ending, text) = if ask.json {
         let all = json!({ "app": row.app_name, "id": row.id, "title": row.title, "folder": row.folder,
             "started": row.started, "active": row.active, "messages": messages });
-        ("json", serde_json::to_string_pretty(&all).map_err(|e| e.to_string())? + "\n")
+        (
+            "json",
+            serde_json::to_string_pretty(&all).map_err(|e| e.to_string())? + "\n",
+        )
     } else {
         ("md", markdown(&row, &messages))
     };

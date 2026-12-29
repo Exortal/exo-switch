@@ -17,7 +17,11 @@ pub fn side_file(app: &str, path: &Path) -> Option<PathBuf> {
         "kimi" => {
             let chat = path.ancestors().nth(3)?;
             let nested = chat.join("session-meta").join("state.json");
-            Some(if nested.is_file() { nested } else { chat.join("state.json") })
+            Some(if nested.is_file() {
+                nested
+            } else {
+                chat.join("state.json")
+            })
         }
         _ => None,
     }
@@ -29,7 +33,10 @@ fn read_json(path: &Path) -> Value {
 }
 
 fn own(v: &Value) -> Option<String> {
-    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub(super) fn time(v: &Value) -> i64 {
@@ -41,8 +48,11 @@ pub(super) fn text_of(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(parts) => {
-            let texts: Vec<String> =
-                parts.iter().map(text_of).filter(|t| !t.trim().is_empty()).collect();
+            let texts: Vec<String> = parts
+                .iter()
+                .map(text_of)
+                .filter(|t| !t.trim().is_empty())
+                .collect();
             texts.join("\n")
         }
         Value::Object(part) => {
@@ -50,7 +60,9 @@ pub(super) fn text_of(v: &Value) -> String {
             if matches!(kind, "image" | "input_image" | "image_url") {
                 return "[Image]".to_string();
             }
-            let inner = ["text", "content", "output"].iter().find_map(|key| part.get(*key));
+            let inner = ["text", "content", "output"]
+                .iter()
+                .find_map(|key| part.get(*key));
             inner.map(text_of).unwrap_or_default()
         }
         _ => String::new(),
@@ -93,7 +105,12 @@ impl Log {
         if text.trim().is_empty() && kind != Kind::Tool {
             return;
         }
-        self.0.push(Message { kind, at, tool, text });
+        self.0.push(Message {
+            kind,
+            at,
+            tool,
+            text,
+        });
     }
 
     pub fn user(&mut self, at: i64, text: String) {
@@ -101,7 +118,10 @@ impl Log {
         let typed = ["## My request for Codex:", "## My request:"]
             .iter()
             .filter(|_| text.starts_with("# Context from my IDE setup:"))
-            .find_map(|mark| text.split_once(mark).map(|(_, typed)| typed.trim().to_string()));
+            .find_map(|mark| {
+                text.split_once(mark)
+                    .map(|(_, typed)| typed.trim().to_string())
+            });
         let text = typed.unwrap_or(text);
         let start = text.trim_start();
         let added = ADDED_BY_APP.iter().any(|prefix| start.starts_with(prefix));
@@ -117,13 +137,20 @@ impl Log {
     pub fn parts(&mut self, user: bool, at: i64, content: &Value) {
         let Value::Array(parts) = content else {
             let text = text_of(content);
-            return if user { self.user(at, text) } else { self.add(Kind::Assistant, at, None, text) };
+            return if user {
+                self.user(at, text)
+            } else {
+                self.add(Kind::Assistant, at, None, text)
+            };
         };
         for part in parts {
             match part["type"].as_str().unwrap_or("") {
                 "thinking" | "think" | "reasoning" => {
                     let keys = ["thinking", "think", "text"];
-                    let text = keys.iter().find_map(|key| part[*key].as_str()).unwrap_or("");
+                    let text = keys
+                        .iter()
+                        .find_map(|key| part[*key].as_str())
+                        .unwrap_or("");
                     self.add(Kind::Thinking, at, None, text.to_string());
                 }
                 "tool_use" | "server_tool_use" => self.tool(at, &part["name"], &part["input"]),
@@ -200,7 +227,10 @@ pub fn codex_titles(home: &Path) -> HashMap<String, String> {
 
 pub fn claude(path: &Path) -> Option<Vec<Chat>> {
     let text = plain_text(path)?;
-    let mut chat = Chat { id: path.file_stem()?.to_str()?.to_string(), ..Chat::default() };
+    let mut chat = Chat {
+        id: path.file_stem()?.to_str()?.to_string(),
+        ..Chat::default()
+    };
     let (mut named, mut suggested, mut moved) = (None, None, None);
     let mut log = Log::default();
     for line in json_lines(&text) {
@@ -262,7 +292,9 @@ pub fn gemini(path: &Path) -> Option<Vec<Chat>> {
             Some("user") => log.user(at, content),
             Some("gemini") => {
                 for thought in message["thoughts"].as_array().into_iter().flatten() {
-                    let text = [&thought["subject"], &thought["description"]].map(text_of).join("\n");
+                    let text = [&thought["subject"], &thought["description"]]
+                        .map(text_of)
+                        .join("\n");
                     log.add(Kind::Thinking, at, None, text.trim().to_string());
                 }
                 log.add(Kind::Assistant, at, None, content);
@@ -300,11 +332,12 @@ fn gemini_output(call: &Value) -> String {
 fn gemini_replay(text: &str) -> Value {
     let mut info = serde_json::Map::new();
     let mut messages: Vec<Value> = Vec::new();
-    let place = |messages: &mut Vec<Value>, new: Value| {
-        match messages.iter().position(|m| m["id"] == new["id"]) {
-            Some(i) => messages[i] = new,
-            None => messages.push(new),
-        }
+    let place = |messages: &mut Vec<Value>, new: Value| match messages
+        .iter()
+        .position(|m| m["id"] == new["id"])
+    {
+        Some(i) => messages[i] = new,
+        None => messages.push(new),
     };
     for mut line in json_lines(text) {
         if let Some(id) = line.get("$rewindTo") {
@@ -338,24 +371,41 @@ pub fn deepseek(path: &Path) -> Option<Vec<Chat>> {
     let mut log = Log::default();
     let mut seen = HashSet::new();
     for line in lines.filter(|line| line["surfaceOp"]["op"] != "replace") {
-        let (kind, data, at) = (line["type"].as_str().unwrap_or(""), &line["data"], time(&line["time"]));
+        let (kind, data, at) = (
+            line["type"].as_str().unwrap_or(""),
+            &line["data"],
+            time(&line["time"]),
+        );
         let message = match kind {
             "user/message" => data,
             "assistant/message" | "tool/result" => &data["message"],
             _ => continue,
         };
-        if message["id"].as_str().is_some_and(|id| !seen.insert(id.to_string())) {
+        if message["id"]
+            .as_str()
+            .is_some_and(|id| !seen.insert(id.to_string()))
+        {
             continue;
         }
-        let from_app = message["source"]["kind"].as_str().is_some_and(|k| k != "user");
+        let from_app = message["source"]["kind"]
+            .as_str()
+            .is_some_and(|k| k != "user");
         match kind {
             "tool/result" => log.add(Kind::Result, at, None, text_of(&message["content"])),
-            "user/message" if from_app => log.add(Kind::Note, at, None, text_of(&message["content"])),
+            "user/message" if from_app => {
+                log.add(Kind::Note, at, None, text_of(&message["content"]))
+            }
             _ => log.parts(kind == "user/message", at, &message["content"]),
         }
     }
     let started = time(&head["createdAt"]);
-    one(Chat { id, folder: own(&head["cwd"]), started, messages: log.0, ..Chat::default() })
+    one(Chat {
+        id,
+        folder: own(&head["cwd"]),
+        started,
+        messages: log.0,
+        ..Chat::default()
+    })
 }
 
 /// Pi and Oh My Pi keep every branch of a chat; only the current one is shown.
@@ -385,11 +435,16 @@ pub fn pi_family(path: &Path) -> Option<Vec<Chat>> {
         let message = &entry["message"];
         let at = Some(time(&entry["timestamp"])).filter(|t| *t > 0);
         let at = at.unwrap_or_else(|| time(&message["timestamp"]));
-        if matches!(entry["type"].as_str(), Some("compaction" | "branch_summary")) {
+        if matches!(
+            entry["type"].as_str(),
+            Some("compaction" | "branch_summary")
+        ) {
             log.add(Kind::Note, at, None, text_of(&entry["summary"]));
         }
         match message["role"].as_str() {
-            Some(role @ ("user" | "assistant")) => log.parts(role == "user", at, &message["content"]),
+            Some(role @ ("user" | "assistant")) => {
+                log.parts(role == "user", at, &message["content"])
+            }
             Some("toolResult") => log.add(Kind::Result, at, None, text_of(&message["content"])),
             Some("bashExecution") => {
                 log.tool(at, &Value::from("bash"), &message["command"]);
@@ -404,10 +459,15 @@ pub fn pi_family(path: &Path) -> Option<Vec<Chat>> {
 
 /// From the newest entry back through its parents. Old files have no links at all.
 fn current_branch(entries: &[Value]) -> Vec<&Value> {
-    let ids: HashMap<&str, usize> =
-        entries.iter().enumerate().filter_map(|(i, e)| Some((e["id"].as_str()?, i))).collect();
+    let ids: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| Some((e["id"].as_str()?, i)))
+        .collect();
     let linked = entries.iter().any(|e| e["parentId"].is_string());
-    let last = entries.iter().rposition(|e| e["id"].is_string() && e["type"] != "session");
+    let last = entries
+        .iter()
+        .rposition(|e| e["id"].is_string() && e["type"] != "session");
     let (true, Some(mut at)) = (linked, last) else {
         return entries.iter().collect();
     };
@@ -418,7 +478,12 @@ fn current_branch(entries: &[Value]) -> Vec<&Value> {
             None => break,
         }
     }
-    entries.iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, e)| e).collect()
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| kept.contains(i))
+        .map(|(_, e)| e)
+        .collect()
 }
 
 pub fn kimi(path: &Path) -> Option<Vec<Chat>> {
@@ -430,10 +495,16 @@ pub fn kimi(path: &Path) -> Option<Vec<Chat>> {
     }
     let text = plain_text(path)?;
     // Branches point at line numbers, so a broken line still has to count.
-    let records: Vec<Value> =
-        text.lines().map(|l| serde_json::from_str(l).unwrap_or(Value::Null)).collect();
+    let records: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
+        .collect();
     let active = kimi_branch(&records);
-    let newer = |r: &Value| r["type"].as_str().is_some_and(|t| t.ends_with("agent.message.appended"));
+    let newer = |r: &Value| {
+        r["type"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("agent.message.appended"))
+    };
     let has_newer = active.iter().any(|i| newer(&records[*i]));
     let mut log = Log::default();
     for record in active.into_iter().map(|i| &records[i]) {
@@ -442,9 +513,15 @@ pub fn kimi(path: &Path) -> Option<Vec<Chat>> {
             false if record["type"] == "context.append_message" => &record["message"],
             _ => continue,
         };
-        let origin = [&record["message"]["meta"]["origin"]["kind"], &raw["origin"]["kind"]];
+        let origin = [
+            &record["message"]["meta"]["origin"]["kind"],
+            &raw["origin"]["kind"],
+        ];
         let from_app = origin.iter().filter_map(|v| v.as_str()).any(|kind| {
-            matches!(kind, "injection" | "system_trigger" | "retry" | "compaction_summary")
+            matches!(
+                kind,
+                "injection" | "system_trigger" | "retry" | "compaction_summary"
+            )
         });
         let (at, content) = (time(&record["time"]), &raw["content"]);
         match raw["role"].as_str() {
@@ -479,10 +556,21 @@ type Branch = (usize, usize, Option<(String, usize)>);
 fn kimi_branch(records: &[Value]) -> Vec<usize> {
     let mut parts: HashMap<String, Branch> = HashMap::new();
     let (mut branch, mut start, mut base) = ("main".to_string(), 0, None);
-    for (i, record) in records.iter().enumerate().filter(|(_, r)| r["type"] == "agent.switched") {
-        let from = record["base"]["branch"].as_str().zip(record["base"]["line"].as_u64());
-        let (Some(name), Some((from, line))) = (record["branch"].as_str(), from) else { continue };
-        parts.insert(std::mem::replace(&mut branch, name.to_string()), (start, i, base.take()));
+    for (i, record) in records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["type"] == "agent.switched")
+    {
+        let from = record["base"]["branch"]
+            .as_str()
+            .zip(record["base"]["line"].as_u64());
+        let (Some(name), Some((from, line))) = (record["branch"].as_str(), from) else {
+            continue;
+        };
+        parts.insert(
+            std::mem::replace(&mut branch, name.to_string()),
+            (start, i, base.take()),
+        );
         base = Some((from.to_string(), line as usize));
         start = i + 1;
     }
@@ -504,7 +592,9 @@ pub fn grok(path: &Path) -> Option<Vec<Chat>> {
     let text = plain_text(path)?;
     let mut log = Log::default();
     for line in json_lines(&text) {
-        let at = Some(time(&line["timestamp"])).filter(|t| *t > 0).unwrap_or_else(|| time(&line["ts"]));
+        let at = Some(time(&line["timestamp"]))
+            .filter(|t| *t > 0)
+            .unwrap_or_else(|| time(&line["ts"]));
         let content = text_of(&line["content"]);
         match line["type"].as_str() {
             Some("system") => log.add(Kind::Note, at, None, content),

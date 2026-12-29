@@ -38,7 +38,10 @@ fn all_tools(request: &Value) -> Vec<(String, Value)> {
                 return vec![(String::new(), tool)];
             }
             let namespace = text(&tool, "name").to_string();
-            list(&tool["tools"]).into_iter().map(|t| (namespace.clone(), t)).collect()
+            list(&tool["tools"])
+                .into_iter()
+                .map(|t| (namespace.clone(), t))
+                .collect()
         })
         .collect()
 }
@@ -70,7 +73,10 @@ pub fn with_plain_tools(mut request: Value) -> Value {
             if text(&tool, "type") == "custom" {
                 tool = text_tool_as_function(&tool);
             }
-            let Some(name) = tool["name"].as_str().map(|name| flat_name(&namespace, name)) else {
+            let Some(name) = tool["name"]
+                .as_str()
+                .map(|name| flat_name(&namespace, name))
+            else {
                 return Some(tool);
             };
             tool["name"] = json!(name);
@@ -106,7 +112,10 @@ fn plain_item(item: &mut Value) {
         "custom_tool_call" => {
             let input = fields.remove("input").unwrap_or_default();
             fields.insert("type".into(), json!("function_call"));
-            fields.insert("arguments".into(), json!(json!({ "input": input }).to_string()));
+            fields.insert(
+                "arguments".into(),
+                json!(json!({ "input": input }).to_string()),
+            );
         }
         "custom_tool_call_output" => {
             fields.insert("type".into(), json!("function_call_output"));
@@ -115,7 +124,10 @@ fn plain_item(item: &mut Value) {
         _ => return,
     }
     if let Some(namespace) = fields.remove("namespace") {
-        let name = fields.get("name").and_then(Value::as_str).unwrap_or_default();
+        let name = fields
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let name = flat_name(namespace.as_str().unwrap_or_default(), name);
         fields.insert("name".into(), json!(name));
     }
@@ -146,11 +158,20 @@ impl CallShapes {
                 let flat = flat_name(&namespace, &name);
                 // Of two tools with one name, the provider only heard of the first.
                 let first = seen.insert(flat.clone());
-                (first && (takes_text || !namespace.is_empty()))
-                    .then_some((flat, Shape { namespace, name, takes_text }))
+                (first && (takes_text || !namespace.is_empty())).then_some((
+                    flat,
+                    Shape {
+                        namespace,
+                        name,
+                        takes_text,
+                    },
+                ))
             })
             .collect();
-        Self { by_name, text_calls: HashSet::new() }
+        Self {
+            by_name,
+            text_calls: HashSet::new(),
+        }
     }
 
     fn restore_item(&mut self, item: &mut Value) {
@@ -171,7 +192,10 @@ impl CallShapes {
         if shape.takes_text {
             let arguments = fields.remove("arguments").unwrap_or_default();
             fields.insert("type".into(), json!("custom_tool_call"));
-            fields.insert("input".into(), json!(text_input(arguments.as_str().unwrap_or_default())));
+            fields.insert(
+                "input".into(),
+                json!(text_input(arguments.as_str().unwrap_or_default())),
+            );
             fields.insert("id".into(), json!(id.replacen("fc_", "ctc_", 1)));
             self.text_calls.insert(id);
         }
@@ -198,7 +222,11 @@ impl CallShapes {
         if !stream.contains("function_call") {
             return events;
         }
-        stream.split_inclusive("\n\n").filter_map(|e| self.restore_event(e)).collect::<String>().into()
+        stream
+            .split_inclusive("\n\n")
+            .filter_map(|e| self.restore_event(e))
+            .collect::<String>()
+            .into()
     }
 
     /// `None` for the pieces of a function's arguments when the tool takes text:
@@ -270,28 +298,46 @@ mod tests {
         let read = |b: Bytes| serde_json::from_slice::<Value>(&b).unwrap();
         let names = |v: &Value, at: &str| -> Vec<String> {
             let tools = v.as_array().unwrap().iter();
-            tools.map(|t| t.pointer(at).unwrap().as_str().unwrap().to_string()).collect()
+            tools
+                .map(|t| t.pointer(at).unwrap().as_str().unwrap().to_string())
+                .collect()
         };
         let chat = read(responses_to_chat_completions(&request()).unwrap());
         assert_eq!(names(&chat["tools"], "/function/name"), NAMES);
-        assert!(chat["tools"][2]["function"]["description"].as_str().unwrap().contains("start: X"));
+        assert!(chat["tools"][2]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("start: X"));
         let said = &chat["messages"];
-        assert_eq!(said[1]["tool_calls"][0]["function"]["arguments"], r#"{"input":"a \"b\""}"#, "{said}");
+        assert_eq!(
+            said[1]["tool_calls"][0]["function"]["arguments"], r#"{"input":"a \"b\""}"#,
+            "{said}"
+        );
         assert_eq!(said[2]["content"], "done");
         assert_eq!(said[3]["tool_calls"][0]["function"]["name"], "clock__sleep");
 
         let claude = read(responses_to_anthropic_messages(&request()).unwrap());
         assert_eq!(names(&claude["tools"], "/name"), NAMES);
-        assert_eq!(claude["messages"][1]["content"][0]["input"]["input"], "a \"b\"");
+        assert_eq!(
+            claude["messages"][1]["content"][0]["input"]["input"],
+            "a \"b\""
+        );
 
         let google = read(crate::wire::gemini::from_responses(&request(), "g").unwrap());
-        assert_eq!(names(&google["tools"][0]["functionDeclarations"], "/name"), NAMES);
+        assert_eq!(
+            names(&google["tools"][0]["functionDeclarations"], "/name"),
+            NAMES
+        );
     }
 
     fn items(stream: Vec<u8>, shapes: &mut CallShapes) -> (Vec<Value>, String) {
         let text = String::from_utf8(shapes.restore_events(stream.into()).to_vec()).unwrap();
-        let events = text.lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok());
-        let done = events.filter(|e| e["type"] == "response.output_item.done").map(|e| e["item"].clone());
+        let events = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data: ")?).ok());
+        let done = events
+            .filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| e["item"].clone());
         (done.collect(), text)
     }
 
@@ -302,12 +348,31 @@ mod tests {
         stream.extend(chat.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\\ny\"}"}},{"index":2,"id":"c","function":{"name":"plain","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#));
         stream.extend(chat.push_line("data: [DONE]"));
         let (calls, all) = items(stream, &mut CallShapes::of(&request()));
-        assert_eq!((&calls[0]["type"], &calls[0]["name"], &calls[0]["input"]), (&json!("custom_tool_call"), &json!("exec"), &json!("x\ny")));
-        assert!(calls[0]["arguments"].is_null() && !all.contains(r#""item_id":"fc_a""#), "{all}");
-        assert_eq!((&calls[1]["type"], &calls[1]["name"], &calls[1]["namespace"]), (&json!("function_call"), &json!("sleep"), &json!("clock")));
-        assert_eq!((&calls[2]["name"], &calls[2]["namespace"]), (&json!("plain"), &Value::Null));
-        assert!(all.contains(r#""item_id":"fc_b""#) && all.ends_with("data: [DONE]\n\n"), "{all}");
-        let last = all.lines().rev().find(|l| l.contains("response.completed\"")).unwrap();
+        assert_eq!(
+            (&calls[0]["type"], &calls[0]["name"], &calls[0]["input"]),
+            (&json!("custom_tool_call"), &json!("exec"), &json!("x\ny"))
+        );
+        assert!(
+            calls[0]["arguments"].is_null() && !all.contains(r#""item_id":"fc_a""#),
+            "{all}"
+        );
+        assert_eq!(
+            (&calls[1]["type"], &calls[1]["name"], &calls[1]["namespace"]),
+            (&json!("function_call"), &json!("sleep"), &json!("clock"))
+        );
+        assert_eq!(
+            (&calls[2]["name"], &calls[2]["namespace"]),
+            (&json!("plain"), &Value::Null)
+        );
+        assert!(
+            all.contains(r#""item_id":"fc_b""#) && all.ends_with("data: [DONE]\n\n"),
+            "{all}"
+        );
+        let last = all
+            .lines()
+            .rev()
+            .find(|l| l.contains("response.completed\""))
+            .unwrap();
         assert!(last.contains("custom_tool_call"), "{last}");
 
         let mut claude = AnthropicToResponsesSse::new("m");
@@ -315,30 +380,53 @@ mod tests {
         stream.extend(claude.push_line(r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"input\":\"z\"}"}}"#));
         stream.extend(claude.push_line(r#"data: {"type":"message_stop"}"#));
         let (calls, _) = items(stream, &mut CallShapes::of(&request()));
-        assert_eq!((&calls[0]["type"], &calls[0]["input"]), (&json!("custom_tool_call"), &json!("z")));
+        assert_eq!(
+            (&calls[0]["type"], &calls[0]["input"]),
+            (&json!("custom_tool_call"), &json!("z"))
+        );
     }
 
     #[test]
     fn odd_provider_streams_still_give_whole_calls() {
         let run = |lines: &[&str]| -> Vec<Value> {
             let mut chat = ChatToResponsesSse::new("m");
-            let mut stream: Vec<u8> = lines.iter().flat_map(|l| chat.push_line(&format!("data: {l}"))).collect();
+            let mut stream: Vec<u8> = lines
+                .iter()
+                .flat_map(|l| chat.push_line(&format!("data: {l}")))
+                .collect();
             stream.extend(chat.finish());
             let (calls, all) = items(stream, &mut CallShapes::default());
             for call in &calls {
-                assert!(all.contains(&format!(r#""item_id":{}"#, call["id"])), "{all}");
+                assert!(
+                    all.contains(&format!(r#""item_id":{}"#, call["id"])),
+                    "{all}"
+                );
             }
             calls
         };
         let short = |calls: Vec<Value>| -> Vec<(String, String)> {
-            calls.iter().map(|c| (text(c, "name").into(), text(c, "arguments").into())).collect()
+            calls
+                .iter()
+                .map(|c| (text(c, "name").into(), text(c, "arguments").into()))
+                .collect()
         };
-        let two = vec![("f".to_string(), r#"{"a":1}"#.to_string()), ("g".to_string(), r#"{"b":2}"#.to_string())];
+        let two = vec![
+            ("f".to_string(), r#"{"a":1}"#.to_string()),
+            ("g".to_string(), r#"{"b":2}"#.to_string()),
+        ];
         // Google's own service gives every call the number 0. Others leave the number out.
         for number in [r#""index":0,"#, ""] {
-            let call = |id: &str, name: &str, args: &str| format!(r#"{{{number}"id":"{id}","function":{{"name":"{name}","arguments":"{args}"}}}}"#);
-            let (f, g) = (call("x", "f", r#"{\"a\":1}"#), call("y", "g", r#"{\"b\":2}"#));
-            let delta = |calls: &str| format!(r#"{{"choices":[{{"delta":{{"tool_calls":[{calls}]}}}}]}}"#);
+            let call = |id: &str, name: &str, args: &str| {
+                format!(
+                    r#"{{{number}"id":"{id}","function":{{"name":"{name}","arguments":"{args}"}}}}"#
+                )
+            };
+            let (f, g) = (
+                call("x", "f", r#"{\"a\":1}"#),
+                call("y", "g", r#"{\"b\":2}"#),
+            );
+            let delta =
+                |calls: &str| format!(r#"{{"choices":[{{"delta":{{"tool_calls":[{calls}]}}}}]}}"#);
             assert_eq!(short(run(&[&delta(&format!("{f},{g}"))])), two);
             assert_eq!(short(run(&[&delta(&f), &delta(&g)])), two);
         }
@@ -371,39 +459,72 @@ mod tests {
         }
         let (calls, _) = items(stream, &mut CallShapes::default());
         assert_eq!(calls[0]["arguments"], r#"{"a":1}"#);
-        assert_eq!((claude.input_tokens, claude.cached_tokens, claude.output_tokens), (15, 5, 7));
+        assert_eq!(
+            (
+                claude.input_tokens,
+                claude.cached_tokens,
+                claude.output_tokens
+            ),
+            (15, 5, 7)
+        );
     }
 
     #[test]
     fn claude_requests_are_ones_claude_accepts() {
         let ask = |request: Value| -> Value {
-            serde_json::from_slice(&responses_to_anthropic_messages(request.to_string().as_bytes()).unwrap()).unwrap()
+            serde_json::from_slice(
+                &responses_to_anthropic_messages(request.to_string().as_bytes()).unwrap(),
+            )
+            .unwrap()
         };
         let mut request: Value = serde_json::from_slice(&request()).unwrap();
         request["model"] = json!("claude-opus-5-6");
         request["reasoning"] = json!({"effort":"high"});
-        assert_eq!((&ask(request.clone())["max_tokens"], &ask(request.clone())["thinking"]["type"]), (&json!(32000), &json!("adaptive")));
+        assert_eq!(
+            (
+                &ask(request.clone())["max_tokens"],
+                &ask(request.clone())["thinking"]["type"]
+            ),
+            (&json!(32000), &json!("adaptive"))
+        );
         // Claude can't think first when it has to use a tool.
         for (choice, name) in [
             (json!({"type":"custom","name":"exec"}), "exec"),
-            (json!({"type":"function","namespace":"clock","name":"sleep"}), "clock__sleep"),
+            (
+                json!({"type":"function","namespace":"clock","name":"sleep"}),
+                "clock__sleep",
+            ),
         ] {
             request["tool_choice"] = choice;
             let out = ask(request.clone());
-            assert_eq!((&out["tool_choice"]["name"], &out["thinking"]), (&json!(name), &Value::Null));
+            assert_eq!(
+                (&out["tool_choice"]["name"], &out["thinking"]),
+                (&json!(name), &Value::Null)
+            );
         }
         let past = |arguments: &str| {
             let call = json!({"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":arguments}]});
             ask(call)["messages"][1]["content"][0]["input"].clone()
         };
-        assert_eq!((past(""), past("[1]"), past("{\"a\":1}")), (json!({}), json!({"raw":"[1]"}), json!({"a":1})));
+        assert_eq!(
+            (past(""), past("[1]"), past("{\"a\":1}")),
+            (json!({}), json!({"raw":"[1]"}), json!({"a":1}))
+        );
     }
 
     #[test]
     fn the_first_of_two_tools_with_one_name_counts() {
-        let request = json!({"tools":[{"type":"function","name":"f"},{"type":"custom","name":"f"}]});
-        assert_eq!(with_plain_tools(request.clone())["tools"].as_array().unwrap().len(), 1);
-        let mut answer = json!({"output":[{"type":"function_call","id":"fc_1","name":"f","arguments":"{}"}]});
+        let request =
+            json!({"tools":[{"type":"function","name":"f"},{"type":"custom","name":"f"}]});
+        assert_eq!(
+            with_plain_tools(request.clone())["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut answer =
+            json!({"output":[{"type":"function_call","id":"fc_1","name":"f","arguments":"{}"}]});
         CallShapes::of(request.to_string().as_bytes()).restore_answer(&mut answer);
         assert_eq!(answer["output"][0]["type"], "function_call");
     }
@@ -411,8 +532,12 @@ mod tests {
     #[test]
     fn only_a_real_thinking_level_is_passed_on() {
         let ask = |effort: Value| -> Value {
-            let request = json!({"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":effort}});
-            serde_json::from_slice(&responses_to_chat_completions(request.to_string().as_bytes()).unwrap()).unwrap()
+            let request =
+                json!({"model":"gpt-6.3-astra","input":"hi","reasoning":{"effort":effort}});
+            serde_json::from_slice(
+                &responses_to_chat_completions(request.to_string().as_bytes()).unwrap(),
+            )
+            .unwrap()
         };
         for level in ["none", "low", "medium", "high", "xhigh", "max"] {
             assert_eq!(ask(json!(level))["reasoning_effort"], level);
@@ -427,7 +552,9 @@ mod tests {
         let request = json!({"model":"m","input":"hi","tools":[{"type":"function","name":"f","parameters":{}},{"type":"web_search"}]});
         assert_eq!(with_plain_tools(request.clone()), request);
         let mut shapes = CallShapes::of(request.to_string().as_bytes());
-        let events = Bytes::from_static(b"event: x\ndata: {\"type\":\"response.function_call_arguments.delta\"}\n\n");
+        let events = Bytes::from_static(
+            b"event: x\ndata: {\"type\":\"response.function_call_arguments.delta\"}\n\n",
+        );
         assert_eq!(shapes.restore_events(events.clone()), events);
     }
 }

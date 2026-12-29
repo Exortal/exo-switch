@@ -27,7 +27,11 @@ fn keep(call_id: &str, signature: Option<&str>) {
         return;
     };
     let mut kept = kept().lock().unwrap_or_else(PoisonError::into_inner);
-    if kept.by_call.insert(call_id.into(), signature.into()).is_none() {
+    if kept
+        .by_call
+        .insert(call_id.into(), signature.into())
+        .is_none()
+    {
         kept.oldest_first.push_back(call_id.into());
     }
     if kept.oldest_first.len() > MOST {
@@ -38,18 +42,28 @@ fn keep(call_id: &str, signature: Option<&str>) {
 }
 
 fn of(call_id: &str) -> Option<String> {
-    kept().lock().unwrap_or_else(PoisonError::into_inner).by_call.get(call_id).cloned()
+    kept()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .by_call
+        .get(call_id)
+        .cloned()
 }
 
 /// Remembers the signature of a part of Gemini's own answer.
 pub fn keep_from_part(call_id: &str, part: &Value) {
-    let signature = part["thoughtSignature"].as_str().or_else(|| part["thought_signature"].as_str());
+    let signature = part["thoughtSignature"]
+        .as_str()
+        .or_else(|| part["thought_signature"].as_str());
     keep(call_id, signature);
 }
 
 /// The same for Google's Chat Completions address.
 pub fn keep_from_chat(call_id: &str, call: &Value) {
-    keep(call_id, call["extra_content"]["google"]["thought_signature"].as_str());
+    keep(
+        call_id,
+        call["extra_content"]["google"]["thought_signature"].as_str(),
+    );
 }
 
 pub fn add_to_part(call_id: &str, part: &mut Value) {
@@ -87,25 +101,40 @@ pub fn fill_gaps(model: &str, contents: &mut [Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::{chat_json_to_responses_json, responses_to_chat_completions, ChatToResponsesSse};
+    use crate::features::{
+        chat_json_to_responses_json, responses_to_chat_completions, ChatToResponsesSse,
+    };
     use crate::wire::gemini;
 
     fn events(stream: Vec<u8>) -> Vec<Value> {
         let text = String::from_utf8(stream).unwrap();
-        text.lines().filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok()).collect()
+        text.lines()
+            .filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok())
+            .collect()
     }
 
     fn calls(events: &[Value]) -> Vec<Value> {
-        let done = events.iter().filter(|e| e["type"] == "response.output_item.done");
-        done.map(|e| e["item"].clone()).filter(|i| i["type"] == "function_call").collect()
+        let done = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done");
+        done.map(|e| e["item"].clone())
+            .filter(|i| i["type"] == "function_call")
+            .collect()
     }
 
     /// The next request of an app that got these calls.
     fn next(model: &str, calls: &[Value]) -> Vec<u8> {
-        let outputs = calls.iter().map(|c| json!({"type":"function_call_output","call_id":c["call_id"],"output":"ok"}));
+        let outputs = calls
+            .iter()
+            .map(|c| json!({"type":"function_call_output","call_id":c["call_id"],"output":"ok"}));
         let user = json!({"type":"message","role":"user","content":"go"});
-        let input: Vec<Value> = std::iter::once(user).chain(calls.iter().cloned()).chain(outputs).collect();
-        json!({"model":model,"input":input}).to_string().into_bytes()
+        let input: Vec<Value> = std::iter::once(user)
+            .chain(calls.iter().cloned())
+            .chain(outputs)
+            .collect();
+        json!({"model":model,"input":input})
+            .to_string()
+            .into_bytes()
     }
 
     #[test]
@@ -117,36 +146,67 @@ mod tests {
         };
         let (first, second) = (answer(), answer());
         assert_eq!(first.len(), 2);
-        assert_ne!(first[0]["call_id"], second[0]["call_id"], "ids never repeat in a chat");
+        assert_ne!(
+            first[0]["call_id"], second[0]["call_id"],
+            "ids never repeat in a chat"
+        );
         let ask = |model: &str, calls: &[Value]| -> Value {
-            serde_json::from_slice(&gemini::from_responses(&next(model, calls), model).unwrap()).unwrap()
+            serde_json::from_slice(&gemini::from_responses(&next(model, calls), model).unwrap())
+                .unwrap()
         };
         let parts = &ask("gemini-3-pro", &first)["contents"][1]["parts"];
-        assert_eq!((&parts[0]["thoughtSignature"], &parts[1]["thoughtSignature"]), (&json!("SIG-A"), &Value::Null));
+        assert_eq!(
+            (&parts[0]["thoughtSignature"], &parts[1]["thoughtSignature"]),
+            (&json!("SIG-A"), &Value::Null)
+        );
 
         let whole: Value = serde_json::from_str(line.strip_prefix("data: ").unwrap()).unwrap();
-        let output = gemini::answer_to_responses(&whole, "m")["output"].as_array().unwrap().clone();
-        assert_eq!(ask("gemini-3-pro", &output)["contents"][1]["parts"][0]["thoughtSignature"], "SIG-A");
+        let output = gemini::answer_to_responses(&whole, "m")["output"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            ask("gemini-3-pro", &output)["contents"][1]["parts"][0]["thoughtSignature"],
+            "SIG-A"
+        );
 
         // Calls that another model made.
-        let other = [json!({"type":"function_call","call_id":"toolu_x","name":"f","arguments":"{}"})];
-        assert_eq!(ask("gemini-3-pro", &other)["contents"][1]["parts"][0]["thoughtSignature"], STAND_IN);
-        assert!(ask("gemini-2.5-pro", &other)["contents"][1]["parts"][0]["thoughtSignature"].is_null());
+        let other =
+            [json!({"type":"function_call","call_id":"toolu_x","name":"f","arguments":"{}"})];
+        assert_eq!(
+            ask("gemini-3-pro", &other)["contents"][1]["parts"][0]["thoughtSignature"],
+            STAND_IN
+        );
+        assert!(
+            ask("gemini-2.5-pro", &other)["contents"][1]["parts"][0]["thoughtSignature"].is_null()
+        );
     }
 
     #[test]
     fn google_chat_address_gets_its_signatures_back_and_others_do_not() {
         let call = |id: &str| json!({"index":0,"id":id,"type":"function","function":{"name":"f","arguments":"{}"},"extra_content":{"google":{"thought_signature":"SIG-B"}}});
         let mut chat = ChatToResponsesSse::new("m");
-        chat.push_line(&format!("data: {}", json!({"choices":[{"delta":{"tool_calls":[call("sig-1")]}}]})));
+        chat.push_line(&format!(
+            "data: {}",
+            json!({"choices":[{"delta":{"tool_calls":[call("sig-1")]}}]})
+        ));
         let streamed = calls(&events(chat.finish()));
-        let whole = chat_json_to_responses_json(&json!({"choices":[{"message":{"tool_calls":[call("sig-2")]}}]}), "m");
+        let whole = chat_json_to_responses_json(
+            &json!({"choices":[{"message":{"tool_calls":[call("sig-2")]}}]}),
+            "m",
+        );
         for calls in [streamed, whole["output"].as_array().unwrap().clone()] {
             let sent = |model: &str| -> Value {
-                serde_json::from_slice(&responses_to_chat_completions(&next(model, &calls)).unwrap()).unwrap()
+                serde_json::from_slice(
+                    &responses_to_chat_completions(&next(model, &calls)).unwrap(),
+                )
+                .unwrap()
             };
             let at = "/messages/1/tool_calls/0/extra_content";
-            assert_eq!(sent("gemini-3-flash").pointer(at).unwrap()["google"]["thought_signature"], "SIG-B");
+            assert_eq!(
+                sent("gemini-3-flash").pointer(at).unwrap()["google"]["thought_signature"],
+                "SIG-B"
+            );
             assert!(sent("deepseek-v4").pointer(at).is_none());
         }
     }

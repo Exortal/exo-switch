@@ -24,7 +24,8 @@ fn read(path: &Path) -> String {
 /// An empty profile where every app has been started once.
 fn all_apps() -> PathBuf {
     let home = fresh_profile();
-    APPS.iter().for_each(|(app, _)| fs::create_dir_all(app_dir(app)).unwrap());
+    APPS.iter()
+        .for_each(|(app, _)| fs::create_dir_all(app_dir(app)).unwrap());
     home
 }
 
@@ -96,7 +97,8 @@ fn a_server_reaches_every_app_and_undo_takes_it_back() {
     run("a_server_reaches_every_app_and_undo_takes_it_back", || {
         for spec in [stdio(), http()] {
             let home = all_apps();
-            APPS.iter().for_each(|(app, _)| write(&files(app)[0], &own_text(app)));
+            APPS.iter()
+                .for_each(|(app, _)| write(&files(app)[0], &own_text(app)));
             let before = snapshot(&home);
 
             add("shared-1", spec.clone(), &all_ids()).unwrap();
@@ -106,9 +108,18 @@ fn a_server_reaches_every_app_and_undo_takes_it_back() {
                 assert!(text.contains("own"), "{app}: {text}");
             }
             let toml = read(&files("codex")[0]);
-            assert!(toml.starts_with("# mine\r\nmodel = \"m\" # keep\r\n"), "{toml}");
-            assert!(toml.contains("command = \"own\" # yes\r\nstartup_timeout_sec = 5\r\n"), "{toml}");
-            assert!(!toml.replace("\r\n", "").contains('\n'), "line ends stay the same");
+            assert!(
+                toml.starts_with("# mine\r\nmodel = \"m\" # keep\r\n"),
+                "{toml}"
+            );
+            assert!(
+                toml.contains("command = \"own\" # yes\r\nstartup_timeout_sec = 5\r\n"),
+                "{toml}"
+            );
+            assert!(
+                !toml.replace("\r\n", "").contains('\n'),
+                "line ends stay the same"
+            );
             assert!(read(&files("deepseek")[0]).contains("name: \"y\" # keep\n"));
 
             ok(json!({ "do": "undo" }));
@@ -119,7 +130,10 @@ fn a_server_reaches_every_app_and_undo_takes_it_back() {
             ok(json!({ "do": "delete_server", "name": "shared-1" }));
             for (app, _) in APPS {
                 let text = read(&files(app)[0]);
-                assert!(!text.contains("shared-1") && text.contains("own"), "{app}: {text}");
+                assert!(
+                    !text.contains("shared-1") && text.contains("own"),
+                    "{app}: {text}"
+                );
             }
         }
     });
@@ -135,14 +149,25 @@ fn every_app_gets_its_own_format() {
         let toml_of = |app: &str| -> toml::Value { toml::from_str(&read(&files(app)[0])).unwrap() };
 
         let codex = toml_of("codex");
-        assert_eq!(codex["mcp_servers"]["s"]["env"]["KEY"].as_str(), Some("v=1 'q' ü"));
-        assert_eq!(codex["mcp_servers"]["s"]["args"][2].as_str(), Some("C:\\x \"y\""));
-        assert!(codex["mcp_servers"]["h"]["http_headers"].get("Authorization").is_some());
+        assert_eq!(
+            codex["mcp_servers"]["s"]["env"]["KEY"].as_str(),
+            Some("v=1 'q' ü")
+        );
+        assert_eq!(
+            codex["mcp_servers"]["s"]["args"][2].as_str(),
+            Some("C:\\x \"y\"")
+        );
+        assert!(codex["mcp_servers"]["h"]["http_headers"]
+            .get("Authorization")
+            .is_some());
         assert!(codex["mcp_servers"]["h"].get("type").is_none());
         assert!(toml_of("grok")["mcp_servers"]["h"].get("headers").is_some());
 
         let gemini = json_of("gemini");
-        assert!(gemini["mcpServers"]["h"]["httpUrl"].is_string() && gemini["mcpServers"]["h"]["url"].is_null());
+        assert!(
+            gemini["mcpServers"]["h"]["httpUrl"].is_string()
+                && gemini["mcpServers"]["h"]["url"].is_null()
+        );
         let opencode = json_of("opencode");
         assert_eq!(opencode["mcp"]["s"]["command"][0], "npx");
         assert_eq!(opencode["mcp"]["s"]["type"], "local");
@@ -154,7 +179,8 @@ fn every_app_gets_its_own_format() {
         assert!(json_of("pi")["mcpServers"]["s"]["enabled"].is_null());
 
         let line = read(&files("deepseek")[0]);
-        let first: Value = serde_json::from_str(line.lines().next().unwrap().strip_prefix("- ").unwrap()).unwrap();
+        let first: Value =
+            serde_json::from_str(line.lines().next().unwrap().strip_prefix("- ").unwrap()).unwrap();
         assert_eq!(first["insert"][0]["id"], "exo-mcp-s");
         assert_eq!(first["insert"][0]["config"]["transport"], "stdio");
         assert_eq!(first["insert"][0]["config"]["serverName"], "s");
@@ -165,7 +191,10 @@ fn every_app_gets_its_own_format() {
 #[test]
 fn windows_scripts_are_started_through_the_command_line() {
     let args = ["-y".to_string()];
-    assert_eq!(wrap("npx", &args, true), ("cmd".into(), vec!["/c".into(), "npx".into(), "-y".into()]));
+    assert_eq!(
+        wrap("npx", &args, true),
+        ("cmd".into(), vec!["/c".into(), "npx".into(), "-y".into()])
+    );
     assert_eq!(wrap("npx", &args, false).0, "npx");
     for other in ["node", "uvx", "cmd", "C:\\tools\\npx.exe"] {
         assert_eq!(wrap(other, &args, true).0, other);
@@ -176,28 +205,45 @@ fn windows_scripts_are_started_through_the_command_line() {
 fn the_apps_own_servers_are_never_replaced() {
     run("the_apps_own_servers_are_never_replaced", || {
         let home = all_apps();
-        APPS.iter().for_each(|(app, _)| write(&files(app)[0], &own_text(app)));
+        APPS.iter()
+            .for_each(|(app, _)| write(&files(app)[0], &own_text(app)));
         let before = snapshot(&home);
         for (app, _) in APPS {
             // The other app must not be changed either.
             let other = if *app == "claude" { "gemini" } else { "claude" };
             let result = add("own", http(), &[other, app]);
-            assert!(result.unwrap_err().contains("already has its own server called own"), "{app}");
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("already has its own server called own"),
+                "{app}"
+            );
             assert_eq!(snapshot(&home), before, "{app}");
         }
         // The very same server is simply taken over, with the user's extra settings.
-        add("own", json!({ "type": "stdio", "command": "own" }), &["codex", "claude"]).unwrap();
+        add(
+            "own",
+            json!({ "type": "stdio", "command": "own" }),
+            &["codex", "claude"],
+        )
+        .unwrap();
         assert!(read(&files("codex")[0]).contains("startup_timeout_sec = 5"));
         assert_eq!(server_states("own")["gemini"], "own");
         // Renaming moves the entry and those settings.
         ok(json!({ "do": "save_server", "old": "own",
             "server": { "name": "renamed", "spec": http(), "apps": ["codex", "claude"] } }));
         let codex = read(&files("codex")[0]);
-        assert!(!codex.contains("mcp_servers.own") && !codex.contains("command"), "{codex}");
+        assert!(
+            !codex.contains("mcp_servers.own") && !codex.contains("command"),
+            "{codex}"
+        );
         assert!(codex.contains("startup_timeout_sec = 5"), "{codex}");
         let claude: Value = serde_json::from_str(&read(&files("claude")[0])).unwrap();
         assert_eq!(claude["mcpServers"]["renamed"]["timeout"], 5);
-        assert!(claude["mcpServers"]["own"].is_null() && claude["mcpServers"]["renamed"]["command"].is_null());
+        assert!(
+            claude["mcpServers"]["own"].is_null()
+                && claude["mcpServers"]["renamed"]["command"].is_null()
+        );
         assert_eq!(claude["theme"], "dark");
     });
 }
@@ -233,13 +279,20 @@ fn unreadable_files_are_left_alone() {
             "deepseek" => "plugins: {}",
             _ => "{ // note\n \"a\": 1 }",
         };
-        APPS.iter().for_each(|(app, _)| write(&files(app)[0], broken(app)));
+        APPS.iter()
+            .for_each(|(app, _)| write(&files(app)[0], broken(app)));
         for (app, _) in APPS {
             let result = add("s", stdio(), &[app]);
-            assert!(result.unwrap_err().starts_with("Nothing was changed."), "{app}");
+            assert!(
+                result.unwrap_err().starts_with("Nothing was changed."),
+                "{app}"
+            );
             assert_eq!(read(&files(app)[0]), broken(app));
         }
-        assert!(overview().unwrap()["servers"]["servers"].as_array().unwrap().is_empty());
+        assert!(overview().unwrap()["servers"]["servers"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         // One broken app doesn't stop the others.
         write(&files("claude")[0], "{}");
         add("s", stdio(), &["claude"]).unwrap();
@@ -280,23 +333,37 @@ fn servers_are_checked_first() {
         }
         let sse = json!({ "type": "sse", "url": "https://a.test/sse" });
         for app in ["codex", "pi", "deepseek"] {
-            assert!(add("ok", sse.clone(), &[app]).unwrap_err().contains("SSE"), "{app}");
+            assert!(
+                add("ok", sse.clone(), &[app]).unwrap_err().contains("SSE"),
+                "{app}"
+            );
         }
         assert!(add("node_repl", stdio(), &["codex"]).is_err());
         assert!(add("ok", stdio(), &["nope"]).is_err());
         let mut folder = stdio();
         folder["cwd"] = "D:\\work".into();
-        assert!(add("ok", folder, &["opencode"]).unwrap_err().contains("folder"));
+        assert!(add("ok", folder, &["opencode"])
+            .unwrap_err()
+            .contains("folder"));
         assert!(!home.join("ExoProxy").join("shared.json").exists());
 
-        add("a-b", sse, &["claude", "gemini", "opencode", "omp", "kimi", "grok", "mcode"]).unwrap();
+        add(
+            "a-b",
+            sse,
+            &[
+                "claude", "gemini", "opencode", "omp", "kimi", "grok", "mcode",
+            ],
+        )
+        .unwrap();
         let on = server_states("a-b").values().filter(|s| *s == "on").count();
         assert_eq!(on, 7, "{:?}", server_states("a-b"));
         assert!(add("A_b", stdio(), &[]).unwrap_err().contains("already"));
 
         // Nothing is created for an app that isn't there.
         fs::remove_dir_all(app_dir("grok")).unwrap();
-        assert!(add("x", stdio(), &["claude", "grok"]).unwrap_err().contains("isn't set up"));
+        assert!(add("x", stdio(), &["claude", "grok"])
+            .unwrap_err()
+            .contains("isn't set up"));
         assert!(!app_dir("grok").exists());
         // But a server can still be switched off there.
         ok(json!({ "do": "delete_server", "name": "a-b" }));
@@ -308,27 +375,54 @@ fn servers_from_the_apps_can_be_taken_over() {
     run("servers_from_the_apps_can_be_taken_over", || {
         let home = all_apps();
         write(&files("codex")[0], "[mcp_servers.one]\ncommand = \"x\"\n[mcp_servers.two]\nurl = \"https://a.test\"\n[mcp_servers.node_repl]\ncommand = \"n\"\n[mcp_servers.off]\ncommand = \"n\"\nenabled = false\n");
-        write(&files("claude")[0], &json!({ "mcpServers": {
+        write(
+            &files("claude")[0],
+            &json!({ "mcpServers": {
             "one": { "command": "x", "args": [] },
             "two": { "type": "http", "url": "https://b.test" },
             "has space": { "command": "x" },
-            "script": { "command": "cmd", "args": ["/c", "npx", "-y", "p"], "env": { "N": 1 } } } }).to_string());
-        write(&files("opencode")[0], &json!({ "mcp": { "one": { "type": "local", "command": ["x"], "enabled": true } } }).to_string());
+            "script": { "command": "cmd", "args": ["/c", "npx", "-y", "p"], "env": { "N": 1 } } } })
+            .to_string(),
+        );
+        write(
+            &files("opencode")[0],
+            &json!({ "mcp": { "one": { "type": "local", "command": ["x"], "enabled": true } } })
+                .to_string(),
+        );
         write(&files("gemini")[0], "{ // broken\n}");
         let before = snapshot(&home);
         assert_eq!(overview().unwrap()["servers"]["waiting"], 3);
 
         let message = ok(json!({ "do": "import_servers" }));
-        assert!(message.starts_with("Added 3 servers from your apps (left alone: "), "{message}");
-        for part in ["Claude Code has a different two", "has space can't be shared", "Gemini CLI's file"] {
+        assert!(
+            message.starts_with("Added 3 servers from your apps (left alone: "),
+            "{message}"
+        );
+        for part in [
+            "Claude Code has a different two",
+            "has space can't be shared",
+            "Gemini CLI's file",
+        ] {
             assert!(message.contains(part), "{message}");
         }
         let states = server_states("one");
-        assert_eq!([&states["codex"], &states["claude"], &states["opencode"]], ["on"; 3]);
-        assert_eq!((server_states("two")["codex"].as_str(), server_states("two")["claude"].as_str()), ("on", "own"));
+        assert_eq!(
+            [&states["codex"], &states["claude"], &states["opencode"]],
+            ["on"; 3]
+        );
+        assert_eq!(
+            (
+                server_states("two")["codex"].as_str(),
+                server_states("two")["claude"].as_str()
+            ),
+            ("on", "own")
+        );
         let all = overview().unwrap();
         let script = &all["servers"]["servers"][2];
-        assert_eq!((&script["name"], &script["spec"]["command"]), (&json!("script"), &json!("npx")));
+        assert_eq!(
+            (&script["name"], &script["spec"]["command"]),
+            (&json!("script"), &json!("npx"))
+        );
         assert_eq!(script["spec"]["env"]["N"], "1");
         assert_eq!(all["servers"]["waiting"], 0);
         // Only Exo's own list was written, and importing twice adds nothing.
@@ -353,60 +447,91 @@ fn undo_keeps_what_the_app_changed_since() {
         write(&files("claude")[0], &doc.to_string());
         ok(json!({ "do": "undo" }));
         let doc: Value = serde_json::from_str(&read(&files("claude")[0])).unwrap();
-        assert_eq!(doc, json!({ "startups": 2, "mcpServers": { "later": { "command": "z" } } }));
+        assert_eq!(
+            doc,
+            json!({ "startups": 2, "mcpServers": { "later": { "command": "z" } } })
+        );
         assert!(!files("codex")[0].exists());
-        assert!(go(json!({ "do": "undo" })).unwrap_err().contains("nothing to undo"));
+        assert!(go(json!({ "do": "undo" }))
+            .unwrap_err()
+            .contains("nothing to undo"));
     });
 }
 
 fn instructions() -> Vec<Value> {
-    overview().unwrap()["instructions"]["instructions"].as_array().unwrap().clone()
+    overview().unwrap()["instructions"]["instructions"]
+        .as_array()
+        .unwrap()
+        .clone()
 }
 
 fn text_state(app: &str) -> String {
-    overview().unwrap()["instructions"]["states"][app].as_str().unwrap().to_string()
+    overview().unwrap()["instructions"]["states"][app]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 fn add_text(name: &str, text: &str) -> String {
     ok(json!({ "do": "save_instructions", "name": name, "text": text }));
-    instructions().last().unwrap()["id"].as_str().unwrap().to_string()
+    instructions().last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[test]
 fn instructions_are_shared_and_never_lose_the_users_text() {
-    run("instructions_are_shared_and_never_lose_the_users_text", || {
-        let home = all_apps();
-        write(&texts::file("claude"), "my own rules\r\n");
-        let before = snapshot(&home);
-        let id = add_text("Style", "Be brief.");
-        assert_eq!((text_state("claude").as_str(), text_state("codex").as_str()), ("own", "off"));
+    run(
+        "instructions_are_shared_and_never_lose_the_users_text",
+        || {
+            let home = all_apps();
+            write(&texts::file("claude"), "my own rules\r\n");
+            let before = snapshot(&home);
+            let id = add_text("Style", "Be brief.");
+            assert_eq!(
+                (text_state("claude").as_str(), text_state("codex").as_str()),
+                ("own", "off")
+            );
 
-        for (app, _) in APPS {
-            ok(json!({ "do": "toggle_instructions", "id": id, "app": app, "on": true }));
-            assert_eq!(text_state(app), "on", "{app}");
-            assert_eq!(read(&texts::file(app)).trim_end(), "Be brief.");
-        }
-        assert!(texts::file("claude").ends_with("CLAUDE.md") && texts::file("gemini").ends_with("GEMINI.md"));
-        // What was there before is in the list now, and can be switched back on.
-        let saved = instructions().into_iter().find(|i| i["name"] == "From Claude Code").unwrap();
-        assert_eq!(saved["text"], "my own rules\r\n");
-        ok(json!({ "do": "toggle_instructions", "id": saved["id"], "app": "claude", "on": true }));
-        assert_eq!(read(&texts::file("claude")).trim_end(), "my own rules");
-        let style = &instructions()[0]["apps"];
-        assert!(!style.as_array().unwrap().contains(&json!("claude")), "only one at a time");
+            for (app, _) in APPS {
+                ok(json!({ "do": "toggle_instructions", "id": id, "app": app, "on": true }));
+                assert_eq!(text_state(app), "on", "{app}");
+                assert_eq!(read(&texts::file(app)).trim_end(), "Be brief.");
+            }
+            assert!(
+                texts::file("claude").ends_with("CLAUDE.md")
+                    && texts::file("gemini").ends_with("GEMINI.md")
+            );
+            // What was there before is in the list now, and can be switched back on.
+            let saved = instructions()
+                .into_iter()
+                .find(|i| i["name"] == "From Claude Code")
+                .unwrap();
+            assert_eq!(saved["text"], "my own rules\r\n");
+            ok(
+                json!({ "do": "toggle_instructions", "id": saved["id"], "app": "claude", "on": true }),
+            );
+            assert_eq!(read(&texts::file("claude")).trim_end(), "my own rules");
+            let style = &instructions()[0]["apps"];
+            assert!(
+                !style.as_array().unwrap().contains(&json!("claude")),
+                "only one at a time"
+            );
 
-        // Editing reaches every app where it is on, and nowhere else.
-        ok(json!({ "do": "save_instructions", "id": id, "name": "Style", "text": "Be kind." }));
-        assert_eq!(read(&texts::file("codex")), "Be kind.\n");
-        assert_eq!(read(&texts::file("claude")).trim_end(), "my own rules");
+            // Editing reaches every app where it is on, and nowhere else.
+            ok(json!({ "do": "save_instructions", "id": id, "name": "Style", "text": "Be kind." }));
+            assert_eq!(read(&texts::file("codex")), "Be kind.\n");
+            assert_eq!(read(&texts::file("claude")).trim_end(), "my own rules");
 
-        // Undo goes back to the very start, although only ten steps are kept.
-        for _ in 0..10 {
-            ok(json!({ "do": "undo" }));
-        }
-        assert_eq!(snapshot(&home), before);
-        assert!(go(json!({ "do": "undo" })).is_err());
-    });
+            // Undo goes back to the very start, although only ten steps are kept.
+            for _ in 0..10 {
+                ok(json!({ "do": "undo" }));
+            }
+            assert_eq!(snapshot(&home), before);
+            assert!(go(json!({ "do": "undo" })).is_err());
+        },
+    );
 }
 
 #[test]
@@ -414,7 +539,9 @@ fn text_edited_in_an_app_is_kept() {
     run("text_edited_in_an_app_is_kept", || {
         all_apps();
         let id = add_text("Style", "Be brief.");
-        let on = |app: &str, on: bool| ok(json!({ "do": "toggle_instructions", "id": id, "app": app, "on": on }));
+        let on = |app: &str, on: bool| {
+            ok(json!({ "do": "toggle_instructions", "id": id, "app": app, "on": on }))
+        };
         on("codex", true);
         on("grok", true);
         write(&texts::file("codex"), "Be brief. And polite.");
@@ -425,11 +552,16 @@ fn text_edited_in_an_app_is_kept() {
         on("grok", true);
         ok(json!({ "do": "save_instructions", "id": id, "name": "Style", "text": "Be quick." }));
         assert_eq!(read(&texts::file("codex")), "Be quick.\n");
-        let kept = instructions().into_iter().find(|i| i["name"] == "From Codex").unwrap();
+        let kept = instructions()
+            .into_iter()
+            .find(|i| i["name"] == "From Codex")
+            .unwrap();
         assert_eq!(kept["text"], "Be brief. And polite.");
 
         write(&texts::file("codex"), "Changed again");
-        assert!(go(json!({ "do": "undo" })).unwrap_err().contains("changed after Exo wrote it"));
+        assert!(go(json!({ "do": "undo" }))
+            .unwrap_err()
+            .contains("changed after Exo wrote it"));
         assert_eq!(read(&texts::file("codex")), "Changed again");
         assert_eq!(read(&texts::file("grok")), "Be quick.\n", "all or nothing");
         // Switching off leaves an edited file, and removes an unedited one.
@@ -459,13 +591,22 @@ fn the_rules_of_each_app_are_counted() {
         write(&claude.join("agents/planner.md"), "x");
         write(&dir_of("claude").join("one/SKILL.md"), "x");
         fs::create_dir_all(dir_of("claude").join("not-a-skill")).unwrap();
-        write(&claude.join("settings.json"), r#"{"hooks":{"Stop":[{},{}],"SessionStart":[{}]}}"#);
+        write(
+            &claude.join("settings.json"),
+            r#"{"hooks":{"Stop":[{},{}],"SessionStart":[{}]}}"#,
+        );
         let block = "<!-- BEGIN CC-SWITCH ECC MANAGED -->\n### ECC Context: dev\n### ECC Rule (a.md)\nx\n### ECC Rule (b.md)\n<!-- END CC-SWITCH ECC MANAGED -->";
         write(&texts::file("codex"), &format!("Mine\n\n{block}\n"));
         add("docs", http(), &["codex"]).unwrap();
         let now = all();
-        assert_eq!(now["claude"], json!({ "ecc": true, "ecc_rules": 2, "instructions": false, "skills": 1, "agents": 1, "servers": 0, "hooks": 3 }));
-        assert_eq!(now["codex"], json!({ "ecc": true, "ecc_rules": 2, "instructions": true, "skills": 0, "agents": 0, "servers": 1, "hooks": 0 }));
+        assert_eq!(
+            now["claude"],
+            json!({ "ecc": true, "ecc_rules": 2, "instructions": false, "skills": 1, "agents": 1, "servers": 0, "hooks": 3 })
+        );
+        assert_eq!(
+            now["codex"],
+            json!({ "ecc": true, "ecc_rules": 2, "instructions": true, "skills": 0, "agents": 0, "servers": 1, "hooks": 0 })
+        );
         assert_eq!(now["gemini"], nothing);
 
         // One broken file is explained, and the other apps still show.
@@ -482,12 +623,19 @@ fn rules_that_cc_switch_put_there_stay() {
         let block = "<!-- BEGIN CC-SWITCH ECC MANAGED -->\r\n### ECC Rule\r\n<!-- END CC-SWITCH ECC MANAGED -->";
         let file = texts::file("codex");
         write(&file, &format!("{block}\r\n"));
-        assert_eq!(text_state("codex"), "off", "there is nothing of the user's own");
+        assert_eq!(
+            text_state("codex"),
+            "off",
+            "there is nothing of the user's own"
+        );
         assert!(go(json!({ "do": "copy_instructions", "app": "codex" })).is_err());
 
         write(&file, &format!("Mine\r\n\r\n{block}\r\n\r\nMore"));
         ok(json!({ "do": "copy_instructions", "app": "codex" }));
-        assert_eq!((text_state("codex").as_str(), &instructions()[0]["text"]), ("on", &json!("Mine\n\nMore")));
+        assert_eq!(
+            (text_state("codex").as_str(), &instructions()[0]["text"]),
+            ("on", &json!("Mine\n\nMore"))
+        );
 
         let id = add_text("Style", "Be brief.");
         ok(json!({ "do": "toggle_instructions", "id": id, "app": "codex", "on": true }));
@@ -496,10 +644,16 @@ fn rules_that_cc_switch_put_there_stay() {
         write(&file, &read(&file).replace("ECC Rule", "New rule"));
         assert_eq!(text_state("codex"), "on");
         ok(json!({ "do": "toggle_instructions", "id": id, "app": "codex", "on": false }));
-        assert_eq!(read(&file), format!("{}\r\n", block.replace("ECC Rule", "New rule")));
+        assert_eq!(
+            read(&file),
+            format!("{}\r\n", block.replace("ECC Rule", "New rule"))
+        );
 
         // Half a block isn't one.
-        write(&file, "<!-- END CC-SWITCH ECC MANAGED -->\nx\n<!-- BEGIN CC-SWITCH ECC MANAGED -->");
+        write(
+            &file,
+            "<!-- END CC-SWITCH ECC MANAGED -->\nx\n<!-- BEGIN CC-SWITCH ECC MANAGED -->",
+        );
         assert_eq!(text_state("codex"), "own");
     });
 }
@@ -523,7 +677,8 @@ fn instructions_can_be_copied_from_an_app() {
             assert!(go(json!({ "do": "save_instructions", "name": name, "text": text })).is_err());
         }
         let long = add_text("Long", &"x".repeat(40_000));
-        let error = go(json!({ "do": "toggle_instructions", "id": long, "app": "mcode", "on": true }));
+        let error =
+            go(json!({ "do": "toggle_instructions", "id": long, "app": "mcode", "on": true }));
         assert!(error.unwrap_err().contains("32 KB"));
         ok(json!({ "do": "delete_instructions", "id": all[0]["id"] }));
         assert!(!texts::file("codex").exists() && !texts::file("gemini").exists());
@@ -542,7 +697,12 @@ fn set_skill(name: &str, app: &str, on: bool) -> Result<String, String> {
 
 fn skill_states(name: &str) -> Value {
     let all = super::skills::list().unwrap();
-    let found = all["skills"].as_array().unwrap().iter().find(|s| s["name"] == name).cloned();
+    let found = all["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .cloned();
     found.map_or(Value::Null, |s| s["states"].clone())
 }
 
@@ -550,14 +710,27 @@ fn skill_states(name: &str) -> Value {
 fn skills_are_linked_and_unlinked() {
     run("skills_are_linked_and_unlinked", || {
         let home = all_apps();
-        skill("claude", "review", "---\nname: review\ndescription: Reviews code\n---\nv1");
-        write(&dir_of("claude").join("review").join("sub").join("a.txt"), "part");
+        skill(
+            "claude",
+            "review",
+            "---\nname: review\ndescription: Reviews code\n---\nv1",
+        );
+        write(
+            &dir_of("claude").join("review").join("sub").join("a.txt"),
+            "part",
+        );
         assert_eq!(skill_states("review"), json!({ "claude": "own" }));
         for app in ["codex", "grok"] {
             set_skill("review", app, true).unwrap();
         }
-        assert_eq!(skill_states("review"), json!({ "claude": "own", "codex": "on", "grok": "on" }));
-        assert_eq!(read(&dir_of("codex").join("review").join("sub").join("a.txt")), "part");
+        assert_eq!(
+            skill_states("review"),
+            json!({ "claude": "own", "codex": "on", "grok": "on" })
+        );
+        assert_eq!(
+            read(&dir_of("codex").join("review").join("sub").join("a.txt")),
+            "part"
+        );
         // One copy: an edit through one app shows in the other. The original is separate.
         skill("codex", "review", "v2");
         assert_eq!(read(&dir_of("grok").join("review").join("SKILL.md")), "v2");
@@ -567,12 +740,17 @@ fn skills_are_linked_and_unlinked() {
         set_skill("review", "codex", false).unwrap();
         assert!(!dir_of("codex").join("review").exists());
         assert_eq!(read(&shared_dir().join("review").join("SKILL.md")), "v2");
-        assert!(set_skill("review", "claude", false).unwrap_err().contains("own copy"));
+        assert!(set_skill("review", "claude", false)
+            .unwrap_err()
+            .contains("own copy"));
         assert!(dir_of("claude").join("review").join("SKILL.md").exists());
 
         ok(json!({ "do": "delete_skill", "name": "review" }));
         assert_eq!(skill_states("review"), json!({ "claude": "own" }));
-        let removed: Vec<_> = fs::read_dir(home.join("ExoProxy").join("removed_skills")).unwrap().flatten().collect();
+        let removed: Vec<_> = fs::read_dir(home.join("ExoProxy").join("removed_skills"))
+            .unwrap()
+            .flatten()
+            .collect();
         assert_eq!(read(&removed[0].path().join("SKILL.md")), "v2");
     });
 }
@@ -581,32 +759,96 @@ fn skills_are_linked_and_unlinked() {
 fn many_things_are_switched_in_many_apps_at_once() {
     run("many_things_are_switched_in_many_apps_at_once", || {
         all_apps();
-        let switch = |what: &str, on: bool, pairs: &[(&str, &str)]| go(json!({ "do": "switch", "what": what, "on": on, "pairs": pairs }));
+        let switch = |what: &str, on: bool, pairs: &[(&str, &str)]| {
+            go(json!({ "do": "switch", "what": what, "on": on, "pairs": pairs }))
+        };
         let sse = json!({ "type": "sse", "url": "https://example.test/sse" });
         add("one", http(), &[]).unwrap();
         add("old", sse, &[]).unwrap();
         // Codex can't use the older kind. The rest still goes through, as one step.
-        let said = switch("servers", true, &[("one", "codex"), ("one", "claude"), ("old", "codex"), ("old", "claude")]).unwrap();
-        assert!(said.starts_with("Switched 3 on. 1 left alone: Codex doesn't support SSE"), "{said}");
-        assert_eq!((server_states("one")["codex"].as_str(), server_states("one")["claude"].as_str()), ("on", "on"));
-        assert_eq!((server_states("old")["codex"].as_str(), server_states("old")["claude"].as_str()), ("off", "on"));
+        let said = switch(
+            "servers",
+            true,
+            &[
+                ("one", "codex"),
+                ("one", "claude"),
+                ("old", "codex"),
+                ("old", "claude"),
+            ],
+        )
+        .unwrap();
+        assert!(
+            said.starts_with("Switched 3 on. 1 left alone: Codex doesn't support SSE"),
+            "{said}"
+        );
+        assert_eq!(
+            (
+                server_states("one")["codex"].as_str(),
+                server_states("one")["claude"].as_str()
+            ),
+            ("on", "on")
+        );
+        assert_eq!(
+            (
+                server_states("old")["codex"].as_str(),
+                server_states("old")["claude"].as_str()
+            ),
+            ("off", "on")
+        );
         ok(json!({ "do": "undo" }));
-        assert!(server_states("one").values().chain(server_states("old").values()).all(|s| s == "off"));
-        assert!(switch("servers", true, &[("old", "codex")]).unwrap_err().contains("SSE"));
+        assert!(server_states("one")
+            .values()
+            .chain(server_states("old").values())
+            .all(|s| s == "off"));
+        assert!(switch("servers", true, &[("old", "codex")])
+            .unwrap_err()
+            .contains("SSE"));
 
         let id = add_text("Style", "Be brief.");
-        switch("texts", true, &[(id.as_str(), "codex"), (id.as_str(), "gemini")]).unwrap();
-        assert_eq!((text_state("codex").as_str(), text_state("gemini").as_str()), ("on", "on"));
+        switch(
+            "texts",
+            true,
+            &[(id.as_str(), "codex"), (id.as_str(), "gemini")],
+        )
+        .unwrap();
+        assert_eq!(
+            (text_state("codex").as_str(), text_state("gemini").as_str()),
+            ("on", "on")
+        );
         switch("texts", false, &[(id.as_str(), "codex")]).unwrap();
-        assert_eq!((text_state("codex").as_str(), text_state("gemini").as_str()), ("off", "on"));
+        assert_eq!(
+            (text_state("codex").as_str(), text_state("gemini").as_str()),
+            ("off", "on")
+        );
 
         skill("claude", "a", "one");
         skill("claude", "b", "two");
-        let said = switch("skills", true, &[("a", "codex"), ("b", "codex"), ("a", "grok"), ("a", "claude")]).unwrap();
-        assert!(said.starts_with("Switched 3 on. 1 left alone: Claude Code has its own copy"), "{said}");
-        assert_eq!(skill_states("a"), json!({ "claude": "own", "codex": "on", "grok": "on" }));
+        let said = switch(
+            "skills",
+            true,
+            &[
+                ("a", "codex"),
+                ("b", "codex"),
+                ("a", "grok"),
+                ("a", "claude"),
+            ],
+        )
+        .unwrap();
+        assert!(
+            said.starts_with("Switched 3 on. 1 left alone: Claude Code has its own copy"),
+            "{said}"
+        );
+        assert_eq!(
+            skill_states("a"),
+            json!({ "claude": "own", "codex": "on", "grok": "on" })
+        );
 
-        for (what, pairs) in [("skills", vec![]), ("skills", vec![("../x", "codex")]), ("servers", vec![("gone", "codex")]), ("servers", vec![("one", "nothing")])] {
+        for (what, pairs) in [
+            ("skills", vec![]),
+            ("skills", vec![("../x", "codex")]),
+            ("servers", vec![("gone", "codex")]),
+            ("servers", vec![("one", "nothing")]),
+        ] {
             assert!(switch(what, true, &pairs).is_err(), "{what} {pairs:?}");
         }
     });
@@ -626,14 +868,33 @@ fn sync_puts_back_what_is_switched_on() {
         assert_eq!(sync().unwrap(), "Everything is already in sync");
 
         // Someone empties one app's settings, edits another's text, and deletes the shared copy.
-        files("codex").iter().for_each(|f| fs::write(f, "").unwrap());
+        files("codex")
+            .iter()
+            .for_each(|f| fs::write(f, "").unwrap());
         write(&texts::file("gemini"), "My own words");
         fs::remove_dir_all(shared_dir().join("a")).unwrap();
-        assert_eq!((server_states("docs")["codex"].as_str(), text_state("gemini").as_str()), ("missing", "changed"));
+        assert_eq!(
+            (
+                server_states("docs")["codex"].as_str(),
+                text_state("gemini").as_str()
+            ),
+            ("missing", "changed")
+        );
         assert_eq!(sync().unwrap(), "Put 3 back in place");
-        assert_eq!((server_states("docs")["codex"].as_str(), text_state("gemini").as_str()), ("on", "on"));
+        assert_eq!(
+            (
+                server_states("docs")["codex"].as_str(),
+                text_state("gemini").as_str()
+            ),
+            ("on", "on")
+        );
         assert_eq!(skill_states("a")["codex"], "on");
-        assert!(instructions().iter().any(|i| i["text"].as_str().unwrap().trim() == "My own words"), "the edit is kept");
+        assert!(
+            instructions()
+                .iter()
+                .any(|i| i["text"].as_str().unwrap().trim() == "My own words"),
+            "the edit is kept"
+        );
         ok(json!({ "do": "undo" }));
         assert_eq!(read(&texts::file("gemini")), "My own words");
         // What is switched off stays off.
@@ -645,8 +906,14 @@ fn sync_puts_back_what_is_switched_on() {
         write(&broken, "{ not json");
         write(&texts::file("gemini"), "Changed again");
         let problem = sync().unwrap_err();
-        assert!(problem.contains("Put 1 back") && problem.contains("can't read Claude"), "{problem}");
-        assert_eq!((read(&broken).as_str(), text_state("gemini").as_str()), ("{ not json", "on"));
+        assert!(
+            problem.contains("Put 1 back") && problem.contains("can't read Claude"),
+            "{problem}"
+        );
+        assert_eq!(
+            (read(&broken).as_str(), text_state("gemini").as_str()),
+            ("{ not json", "on")
+        );
     });
 }
 
@@ -658,32 +925,73 @@ fn skills_never_replace_or_leave_their_folder() {
         skill("claude", "b", "one");
         skill("codex", "b", "different");
         write(&home.join("secret").join("SKILL.md"), "secret");
-        for name in ["", ".", "..", "../secret", "a/b", "a\\b", "C:", ".hidden", "a.", "a%b", "a\nb"] {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "C:",
+            ".hidden",
+            "a.",
+            "a%b",
+            "a\nb",
+        ] {
             assert!(set_skill(name, "codex", true).is_err(), "{name:?}");
-            assert!(go(json!({ "do": "delete_skill", "name": name })).is_err(), "{name:?}");
+            assert!(
+                go(json!({ "do": "delete_skill", "name": name })).is_err(),
+                "{name:?}"
+            );
         }
-        assert!(set_skill("nothing", "codex", true).unwrap_err().contains("No app has"));
-        assert!(set_skill("b", "codex", true).unwrap_err().contains("own copy"));
-        let message = ok(json!({ "do": "set_skills", "names": ["a", "b"], "app": "codex", "on": true }));
-        assert!(message.starts_with("Switched 1 of 2 skills on for Codex"), "{message}");
-        assert_eq!(read(&dir_of("codex").join("b").join("SKILL.md")), "different");
+        assert!(set_skill("nothing", "codex", true)
+            .unwrap_err()
+            .contains("No app has"));
+        assert!(set_skill("b", "codex", true)
+            .unwrap_err()
+            .contains("own copy"));
+        let message =
+            ok(json!({ "do": "set_skills", "names": ["a", "b"], "app": "codex", "on": true }));
+        assert!(
+            message.starts_with("Switched 1 of 2 skills on for Codex"),
+            "{message}"
+        );
+        assert_eq!(
+            read(&dir_of("codex").join("b").join("SKILL.md")),
+            "different"
+        );
         // Folders that aren't skills, and links whose copy is gone.
         fs::create_dir_all(dir_of("claude").join("notes")).unwrap();
         assert_eq!(skill_states("notes"), Value::Null);
         fs::remove_dir_all(shared_dir().join("a")).unwrap();
         set_skill("a", "codex", true).unwrap();
-        assert_eq!(read(&dir_of("codex").join("a").join("SKILL.md")), "one", "made again");
+        assert_eq!(
+            read(&dir_of("codex").join("a").join("SKILL.md")),
+            "one",
+            "made again"
+        );
         fs::remove_dir_all(app_dir("grok")).unwrap();
-        assert!(set_skill("a", "grok", true).unwrap_err().contains("isn't set up"));
+        assert!(set_skill("a", "grok", true)
+            .unwrap_err()
+            .contains("isn't set up"));
     });
 }
 
 #[test]
 fn descriptions_are_read_from_the_top_of_a_skill() {
     let cases = [
-        ("---\nname: x\ndescription: Plain: text\n---\n", "Plain: text"),
-        ("\u{feff}---\r\ndescription: \"Quoted\"\r\nname: x\r\n---\r\n", "Quoted"),
-        ("---\ndescription: >-\n  Two\n  lines\nname: x\n---\n", "Two lines"),
+        (
+            "---\nname: x\ndescription: Plain: text\n---\n",
+            "Plain: text",
+        ),
+        (
+            "\u{feff}---\r\ndescription: \"Quoted\"\r\nname: x\r\n---\r\n",
+            "Quoted",
+        ),
+        (
+            "---\ndescription: >-\n  Two\n  lines\nname: x\n---\n",
+            "Two lines",
+        ),
         ("---\nname: x\n---\ndescription: not this", ""),
         ("no header", ""),
         ("---\ndescription: never ends", ""),
@@ -692,7 +1000,12 @@ fn descriptions_are_read_from_the_top_of_a_skill() {
     for (text, wanted) in cases {
         assert_eq!(description(text), wanted, "{text:?}");
     }
-    assert_eq!(description(&format!("---\ndescription: {}\n---", "é".repeat(999))).chars().count(), 300);
+    assert_eq!(
+        description(&format!("---\ndescription: {}\n---", "é".repeat(999)))
+            .chars()
+            .count(),
+        300
+    );
 }
 
 /// Reads this computer's own files and prints only counts. Changes nothing.
@@ -705,5 +1018,9 @@ fn real_apps() {
     println!("instructions: {}", all["instructions"]["states"]);
     println!("overview took {:?}", started.elapsed());
     let skills = super::skills::list().unwrap();
-    println!("skills: {}, {:?}", skills["skills"].as_array().unwrap().len(), started.elapsed());
+    println!(
+        "skills: {}, {:?}",
+        skills["skills"].as_array().unwrap().len(),
+        started.elapsed()
+    );
 }

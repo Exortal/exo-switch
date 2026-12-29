@@ -55,7 +55,11 @@ fn lists() -> Lists {
         return lists;
     }
     reload();
-    LISTS.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+    LISTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
 }
 
 /// The app's list, with its default model first. Empty if it uses one provider.
@@ -64,7 +68,9 @@ pub fn models(app: &str) -> Vec<String> {
 }
 
 pub fn is_listed(id: &str) -> bool {
-    lists().values().any(|ids| ids.iter().any(|m| crate::aggregation::same_model(m, id)))
+    lists()
+        .values()
+        .any(|ids| ids.iter().any(|m| crate::aggregation::same_model(m, id)))
 }
 
 /// Every app's models, so a saved choice shows up before its provider is scanned.
@@ -75,14 +81,18 @@ pub fn all_listed() -> Vec<String> {
 fn check(app: &str, cfg: &ProxyConfig, ids: &[String]) -> Result<Vec<String>, String> {
     let name = label(app)?;
     if ids.is_empty() {
-        return Err(format!("Pick at least one model for {name}, or use Remove Exo."));
+        return Err(format!(
+            "Pick at least one model for {name}, or use Remove Exo."
+        ));
     }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for id in ids {
         let (pid, model) = parse(id)
             .filter(|(pid, model)| usable(cfg, pid, model))
-            .ok_or_else(|| format!("{id} isn't available. Its provider needs an address and an API key."))?;
+            .ok_or_else(|| {
+                format!("{id} isn't available. Its provider needs an address and an API key.")
+            })?;
         if app != "codex" {
             wiring::reject_session_only(cfg, pid, &cfg.providers[pid], name)?;
         }
@@ -98,13 +108,22 @@ fn check(app: &str, cfg: &ProxyConfig, ids: &[String]) -> Result<Vec<String>, St
 }
 
 /// Gives the app exactly these models, from any number of providers.
-pub fn set(app: &str, cfg: &mut ProxyConfig, ids: &[String], restart: bool) -> Result<String, String> {
+pub fn set(
+    app: &str,
+    cfg: &mut ProxyConfig,
+    ids: &[String],
+    restart: bool,
+) -> Result<String, String> {
     let ids = check(app, cfg, ids)?;
     let name = label(app)?;
     run(app, true, &ids, || {
         let pid = parse(&ids[0]).map(|(pid, _)| pid.to_string());
         wire(app, cfg, pid.as_deref(), None, restart, &ids)?;
-        let providers: HashSet<_> = ids.iter().filter_map(|id| parse(id)).map(|(pid, _)| pid).collect();
+        let providers: HashSet<_> = ids
+            .iter()
+            .filter_map(|id| parse(id))
+            .map(|(pid, _)| pid)
+            .collect();
         let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
         Ok(format!(
             "{name} now has {} from {}.",

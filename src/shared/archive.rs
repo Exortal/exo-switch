@@ -29,8 +29,13 @@ pub struct Source {
 }
 
 fn plain(text: &str, extra: &[char]) -> bool {
-    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') || extra.contains(&c);
-    !text.is_empty() && text.len() <= 200 && !text.starts_with(['-', '.', '/']) && !text.contains("..") && text.chars().all(ok)
+    let ok =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') || extra.contains(&c);
+    !text.is_empty()
+        && text.len() <= 200
+        && !text.starts_with(['-', '.', '/'])
+        && !text.contains("..")
+        && text.chars().all(ok)
 }
 
 impl Source {
@@ -38,35 +43,56 @@ impl Source {
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim().trim_end_matches('/');
         let wrong = || format!("\"{text}\" isn't a GitHub repository. Write it as owner/name.");
-        let link = ["https://github.com/", "http://github.com/", "github.com/"].iter().find_map(|p| text.strip_prefix(p));
+        let link = ["https://github.com/", "http://github.com/", "github.com/"]
+            .iter()
+            .find_map(|p| text.strip_prefix(p));
         let (repo, branch) = match link {
-            Some(rest) => rest.split_once("/tree/").map_or((rest, None), |(repo, branch)| (repo, Some(branch))),
-            None => text.split_once('@').map_or((text, None), |(repo, branch)| (repo, Some(branch))),
+            Some(rest) => rest
+                .split_once("/tree/")
+                .map_or((rest, None), |(repo, branch)| (repo, Some(branch))),
+            None => text
+                .split_once('@')
+                .map_or((text, None), |(repo, branch)| (repo, Some(branch))),
         };
         let repo = repo.strip_suffix(".git").unwrap_or(repo);
         let (owner, name) = repo.split_once('/').ok_or_else(wrong)?;
         if !plain(owner, &[]) || !plain(name, &[]) || !branch.is_none_or(|b| plain(b, &['/'])) {
             return Err(wrong());
         }
-        Ok(Self { repo: repo.to_string(), branch: branch.map(str::to_string) })
+        Ok(Self {
+            repo: repo.to_string(),
+            branch: branch.map(str::to_string),
+        })
     }
 
     pub fn id(&self) -> String {
-        self.branch.as_ref().map_or_else(|| self.repo.clone(), |b| format!("{}@{b}", self.repo))
+        self.branch
+            .as_ref()
+            .map_or_else(|| self.repo.clone(), |b| format!("{}@{b}", self.repo))
     }
 
     fn address(&self) -> String {
-        format!("https://github.com/{}/archive/{}.tar.gz", self.repo, self.branch.as_deref().unwrap_or("HEAD"))
+        format!(
+            "https://github.com/{}/archive/{}.tar.gz",
+            self.repo,
+            self.branch.as_deref().unwrap_or("HEAD")
+        )
     }
 
     /// Where people can read a skill before they install it.
     pub fn page(&self, path: &str) -> String {
-        format!("https://github.com/{}/tree/{}/{path}", self.repo, self.branch.as_deref().unwrap_or("HEAD"))
+        format!(
+            "https://github.com/{}/tree/{}/{path}",
+            self.repo,
+            self.branch.as_deref().unwrap_or("HEAD")
+        )
     }
 
     pub fn cached(&self) -> PathBuf {
         let name = self.id().to_ascii_lowercase().replace('/', "--");
-        data_dir().join("skill_downloads").join(format!("{name}.tar.gz"))
+        data_dir()
+            .join("skill_downloads")
+            .join(format!("{name}.tar.gz"))
     }
 }
 
@@ -74,8 +100,15 @@ fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         let only_github = Policy::custom(|to| {
-            let known = matches!(to.url().host_str(), Some("github.com" | "codeload.github.com"));
-            if known && to.previous().len() < 6 { to.follow() } else { to.error("GitHub sent Exo somewhere else") }
+            let known = matches!(
+                to.url().host_str(),
+                Some("github.com" | "codeload.github.com")
+            );
+            if known && to.previous().len() < 6 {
+                to.follow()
+            } else {
+                to.error("GitHub sent Exo somewhere else")
+            }
         });
         reqwest::Client::builder()
             .https_only(true)
@@ -90,7 +123,10 @@ fn client() -> &'static reqwest::Client {
 }
 
 fn is_fresh(file: &Path) -> bool {
-    let age = fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    let age = fs::metadata(file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
     age.is_some_and(|age| age < FRESH_FOR)
 }
 
@@ -104,7 +140,8 @@ pub async fn fetch(source: &Source, again: bool) -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|e| format!("Exo couldn't create {}: {e}.", dir.display()))?;
     let part = dir.join(format!(".part-{}", uuid::Uuid::new_v4()));
     let done = match download(source, &part).await {
-        Ok(()) => fs::rename(&part, &file).map_err(|e| format!("Exo couldn't save {}: {e}.", file.display())),
+        Ok(()) => fs::rename(&part, &file)
+            .map_err(|e| format!("Exo couldn't save {}: {e}.", file.display())),
         Err(why) => Err(why),
     };
     if done.is_err() {
@@ -117,18 +154,24 @@ pub async fn fetch(source: &Source, again: bool) -> Result<PathBuf, String> {
 async fn download(source: &Source, to: &Path) -> Result<(), String> {
     let id = source.id();
     let answer = client().get(source.address()).send().await;
-    let answer = answer.map_err(|e| format!("Exo couldn't reach GitHub for {id}: {}.", e.without_url()))?;
+    let answer =
+        answer.map_err(|e| format!("Exo couldn't reach GitHub for {id}: {}.", e.without_url()))?;
     match answer.status().as_u16() {
         200 => {}
         404 => return Err(format!("GitHub has no public repository {id}.")),
-        429 | 403 => return Err(format!("GitHub is limiting downloads right now. Try {id} again later.")),
+        429 | 403 => {
+            return Err(format!(
+                "GitHub is limiting downloads right now. Try {id} again later."
+            ))
+        }
         code => return Err(format!("GitHub answered {code} for {id}.")),
     }
     let disk = |e: std::io::Error| format!("Exo couldn't save {}: {e}.", to.display());
     let mut file = tokio::fs::File::create(to).await.map_err(disk)?;
     let (mut body, mut size) = (answer.bytes_stream(), 0u64);
     while let Some(piece) = body.next().await {
-        let piece = piece.map_err(|e| format!("The download of {id} stopped: {}.", e.without_url()))?;
+        let piece =
+            piece.map_err(|e| format!("The download of {id} stopped: {}.", e.without_url()))?;
         size += piece.len() as u64;
         if size > MAX_DOWNLOAD {
             return Err(format!("{id} is too big to download."));
@@ -150,7 +193,11 @@ pub struct Found {
 impl Found {
     /// The folder name it gets on this computer.
     pub fn name(&self, source: &Source) -> String {
-        let all = if self.path.is_empty() { &source.repo } else { &self.path };
+        let all = if self.path.is_empty() {
+            &source.repo
+        } else {
+            &self.path
+        };
         all.rsplit('/').next().unwrap_or_default().to_string()
     }
 }
@@ -160,9 +207,14 @@ impl Found {
 fn inside(path: &Path) -> Option<String> {
     let mut names = Vec::new();
     for part in path.components().skip(1) {
-        let Component::Normal(name) = part else { return None };
+        let Component::Normal(name) = part else {
+            return None;
+        };
         let name = name.to_str()?;
-        if name.contains([':', '\\']) || name.ends_with(['.', ' ']) || name.chars().any(char::is_control) {
+        if name.contains([':', '\\'])
+            || name.ends_with(['.', ' '])
+            || name.chars().any(char::is_control)
+        {
             return None;
         }
         names.push(name);
@@ -171,10 +223,14 @@ fn inside(path: &Path) -> Option<String> {
 }
 
 /// Calls `each` with every ordinary file. Links are left out: they could lead anywhere.
-fn walk(file: &Path, mut each: impl FnMut(&str, bool, &mut dyn Read) -> Result<(), String>) -> Result<(), String> {
+fn walk(
+    file: &Path,
+    mut each: impl FnMut(&str, bool, &mut dyn Read) -> Result<(), String>,
+) -> Result<(), String> {
     let broken = |e: std::io::Error| format!("The download {} can't be read: {e}.", file.display());
     let raw = fs::File::open(file).map_err(broken)?;
-    let mut archive = tar::Archive::new(GzDecoder::new(std::io::BufReader::new(raw)).take(MAX_UNPACKED));
+    let mut archive =
+        tar::Archive::new(GzDecoder::new(std::io::BufReader::new(raw)).take(MAX_UNPACKED));
     for entry in archive.entries().map_err(broken)? {
         let mut entry = entry.map_err(broken)?;
         if !entry.header().entry_type().is_file() {
@@ -200,16 +256,25 @@ pub fn skills_in(file: &Path, source: &Source) -> Result<Vec<Found>, String> {
             _ => return Ok(()),
         };
         let mut head = Vec::new();
-        content.take(MAX_HEAD).read_to_end(&mut head).map_err(|e| e.to_string())?;
+        content
+            .take(MAX_HEAD)
+            .read_to_end(&mut head)
+            .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&head);
-        all.push(Found { path: path.to_string(), title: field(&text, "name"), about: field(&text, "description") });
+        all.push(Found {
+            path: path.to_string(),
+            title: field(&text, "name"),
+            about: field(&text, "description"),
+        });
         Ok(())
     })?;
     all.sort_by_key(|f| (f.path.split('/').count(), f.path.clone()));
     let mut kept: BTreeMap<String, Found> = BTreeMap::new();
     let mut paths: Vec<String> = Vec::new();
     for found in all {
-        let nested = paths.iter().any(|p| !p.is_empty() && found.path.starts_with(&format!("{p}/")));
+        let nested = paths
+            .iter()
+            .any(|p| !p.is_empty() && found.path.starts_with(&format!("{p}/")));
         let name = found.name(source).to_ascii_lowercase();
         if !nested && !kept.contains_key(&name) {
             paths.push(found.path.clone());
@@ -233,17 +298,32 @@ pub fn files_of(file: &Path, paths: &[String]) -> Result<Vec<Files>, String> {
     let mut sizes = vec![0u64; paths.len()];
     walk(file, |name, runs, content| {
         let place = paths.iter().enumerate().find_map(|(i, path)| {
-            if path.is_empty() { Some((i, name)) } else { Some((i, name.strip_prefix(path.as_str())?.strip_prefix('/')?)) }
+            if path.is_empty() {
+                Some((i, name))
+            } else {
+                Some((i, name.strip_prefix(path.as_str())?.strip_prefix('/')?))
+            }
         });
-        let Some((i, rest)) = place else { return Ok(()) };
+        let Some((i, rest)) = place else {
+            return Ok(());
+        };
         let left = MAX_SKILL_BYTES - sizes[i];
         let mut bytes = Vec::new();
-        content.take(left + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        content
+            .take(left + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
         if bytes.len() as u64 > left || all[i].len() >= MAX_SKILL_FILES {
             return Err(format!("The skill in {} is too big.", paths[i]));
         }
         sizes[i] += bytes.len() as u64;
-        all[i].insert(rest.to_string(), Item { runs, content: bytes });
+        all[i].insert(
+            rest.to_string(),
+            Item {
+                runs,
+                content: bytes,
+            },
+        );
         Ok(())
     })?;
     Ok(all)

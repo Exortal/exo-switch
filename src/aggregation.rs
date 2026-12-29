@@ -47,7 +47,9 @@ fn split(id: &str) -> Option<(&str, &str)> {
 }
 
 fn without_level(provider: &str) -> (&str, Option<&'static str>) {
-    let level = provider.rsplit_once('@').and_then(|(pid, name)| Some((pid, crate::thinking::level(name)?)));
+    let level = provider
+        .rsplit_once('@')
+        .and_then(|(pid, name)| Some((pid, crate::thinking::level(name)?)));
     level.map_or((provider, None), |(pid, level)| (pid, Some(level)))
 }
 
@@ -133,9 +135,9 @@ pub fn app_model_list(cfg: &ProxyConfig, ids: &[String]) -> Value {
 
 pub fn resolve<'a>(cfg: &ProxyConfig, id: &'a str) -> Option<(&'a str, &'a str)> {
     let (pid, model) = parse(id)?;
-    let listed = cfg.aggregated_models.iter().any(|s| same_model(s, id)) || crate::app_settings::is_listed(id);
-    (listed && usable(cfg, pid, model))
-        .then_some((pid, model))
+    let listed = cfg.aggregated_models.iter().any(|s| same_model(s, id))
+        || crate::app_settings::is_listed(id);
+    (listed && usable(cfg, pid, model)).then_some((pid, model))
 }
 
 pub fn selected(cfg: &ProxyConfig) -> impl Iterator<Item = &String> {
@@ -246,12 +248,21 @@ mod tests {
         assert!(parse("org/model").is_none());
         // A level is part of the ID, and never of the provider or model.
         let id = "exo/a@xhigh/org/model@v2";
-        assert_eq!((parse(id), thinking(id)), (Some(("a", "org/model@v2")), Some("xhigh")));
+        assert_eq!(
+            (parse(id), thinking(id)),
+            (Some(("a", "org/model@v2")), Some("xhigh"))
+        );
         assert_eq!(for_claude_code(id), "exo-claude/a@xhigh/org/model@v2");
         assert_eq!(canonical(&for_claude_code(id)).as_deref(), Some(id));
         assert_eq!(label(id), "org/model@v2 (a, xhigh)");
-        assert_eq!((parse("exo/a@home/m"), thinking("exo/a@home/m")), (Some(("a@home", "m")), None));
-        assert_eq!(resolve(&cfg, "exo/a@low/org/model"), Some(("a", "org/model")));
+        assert_eq!(
+            (parse("exo/a@home/m"), thinking("exo/a@home/m")),
+            (Some(("a@home", "m")), None)
+        );
+        assert_eq!(
+            resolve(&cfg, "exo/a@low/org/model"),
+            Some(("a", "org/model"))
+        );
         assert!(resolve(&cfg, "exo/a@low/other").is_none());
     }
 }

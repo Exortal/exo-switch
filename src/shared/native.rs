@@ -14,8 +14,17 @@ use toml_edit::{Item, Table, TableLike};
 /// Everything that says how to reach a server. The rest of an entry, such as a
 /// time limit, is the user's and stays.
 const CONNECTION: &[&str] = &[
-    "type", "transport", "command", "args", "env", "environment", "cwd", "url", "httpUrl",
-    "headers", "http_headers",
+    "type",
+    "transport",
+    "command",
+    "args",
+    "env",
+    "environment",
+    "cwd",
+    "url",
+    "httpUrl",
+    "headers",
+    "http_headers",
 ];
 /// Servers that Codex adds and updates by itself.
 const CODEX_OWN: &[&str] = &["node_repl", "computer-use"];
@@ -32,7 +41,11 @@ pub(super) fn files(app: &str) -> Vec<PathBuf> {
         "claude" => {
             let dir = app_dir(app);
             let usual = Some(dir.as_path()) == claude_settings_path().parent();
-            if usual { dir.with_file_name(".claude.json") } else { dir.join(".claude.json") }
+            if usual {
+                dir.with_file_name(".claude.json")
+            } else {
+                dir.join(".claude.json")
+            }
         }
         "deepseek" => return crate::wiring::dsh_patch_targets(),
         _ => app_dir(app).join("mcp.json"),
@@ -60,13 +73,19 @@ fn section(app: &str) -> &'static str {
 pub fn check(app: &str, name: &str, spec: &Spec) -> Result<(), String> {
     let app_name = app_name(app)?;
     if matches!(spec, Spec::Sse { .. }) && matches!(app, "codex" | "pi" | "deepseek") {
-        return Err(format!("{app_name} doesn't support SSE servers. Use the server's HTTP address."));
+        return Err(format!(
+            "{app_name} doesn't support SSE servers. Use the server's HTTP address."
+        ));
     }
     if matches!(spec, Spec::Stdio { cwd: Some(_), .. }) && app == "opencode" {
-        return Err(format!("{app_name} can't start a server in a chosen folder. Leave the folder empty."));
+        return Err(format!(
+            "{app_name} can't start a server in a chosen folder. Leave the folder empty."
+        ));
     }
     if app == "codex" && CODEX_OWN.contains(&name) {
-        return Err(format!("Codex uses the name {name} for a server of its own. Choose another name."));
+        return Err(format!(
+            "Codex uses the name {name} for a server of its own. Choose another name."
+        ));
     }
     Ok(())
 }
@@ -80,18 +99,30 @@ pub(super) fn wrap(command: &str, args: &[String], windows: bool) -> (String, Ve
         return (command.to_string(), args.to_vec());
     }
     let first = ["/c".to_string(), command.to_string()];
-    ("cmd".to_string(), first.into_iter().chain(args.iter().cloned()).collect())
+    (
+        "cmd".to_string(),
+        first.into_iter().chain(args.iter().cloned()).collect(),
+    )
 }
 
 fn unwrap(spec: Spec) -> Spec {
     match spec {
-        Spec::Stdio { command, args, env, cwd }
-            if command.eq_ignore_ascii_case("cmd")
-                && args.len() > 1
-                && args[0].eq_ignore_ascii_case("/c")
-                && wrap(&args[1], &[], true).0 == "cmd" =>
+        Spec::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } if command.eq_ignore_ascii_case("cmd")
+            && args.len() > 1
+            && args[0].eq_ignore_ascii_case("/c")
+            && wrap(&args[1], &[], true).0 == "cmd" =>
         {
-            Spec::Stdio { command: args[1].clone(), args: args[2..].to_vec(), env, cwd }
+            Spec::Stdio {
+                command: args[1].clone(),
+                args: args[2..].to_vec(),
+                env,
+                cwd,
+            }
         }
         other => other,
     }
@@ -110,13 +141,20 @@ fn entry(app: &str, spec: &Spec) -> Map<String, Value> {
     // Apps that want to be told; the others see it from `command` or `url`.
     let says_type = matches!(app, "claude" | "mcode" | "pi" | "omp");
     match spec {
-        Spec::Stdio { command, args, env, .. } if app == "opencode" => {
+        Spec::Stdio {
+            command, args, env, ..
+        } if app == "opencode" => {
             put("type", json!("local"));
             let all: Vec<&String> = std::iter::once(command).chain(args).collect();
             put("command", json!(all));
             put("environment", json!(env));
         }
-        Spec::Stdio { command, args, env, cwd } => {
+        Spec::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
             let (command, args) = wrap(command, args, cfg!(windows) && app == "claude");
             if says_type {
                 put("type", json!("stdio"));
@@ -137,8 +175,22 @@ fn entry(app: &str, spec: &Spec) -> Map<String, Value> {
                 _ if says_type => put("type", json!(kind)),
                 _ => {}
             }
-            put(if app == "gemini" && !sse { "httpUrl" } else { "url" }, json!(url));
-            put(if app == "codex" { "http_headers" } else { "headers" }, json!(headers));
+            put(
+                if app == "gemini" && !sse {
+                    "httpUrl"
+                } else {
+                    "url"
+                },
+                json!(url),
+            );
+            put(
+                if app == "codex" {
+                    "http_headers"
+                } else {
+                    "headers"
+                },
+                json!(headers),
+            );
         }
     }
     out
@@ -175,9 +227,10 @@ fn parse(app: &str, entry: &Map<String, Value>) -> Option<Spec> {
 pub fn as_seen(app: &str, spec: &Spec) -> Spec {
     match spec {
         // These two find out by themselves which kind a web server is.
-        Spec::Sse { url, headers } if matches!(app, "opencode" | "grok") => {
-            Spec::Http { url: url.clone(), headers: headers.clone() }
-        }
+        Spec::Sse { url, headers } if matches!(app, "opencode" | "grok") => Spec::Http {
+            url: url.clone(),
+            headers: headers.clone(),
+        },
         other => other.clone(),
     }
 }
@@ -213,7 +266,11 @@ fn entries(draft: &mut Draft, app: &str, file: &Path) -> Result<Entries, String>
             object(doc.as_object().unwrap_or(&Map::new()), section(app), file)
         }
         Format::Yaml => Ok(deepseek_entries(&text)),
-        _ => object(&parse_json(&text).map_err(|why| problem(file, &why))?, section(app), file),
+        _ => object(
+            &parse_json(&text).map_err(|why| problem(file, &why))?,
+            section(app),
+            file,
+        ),
     }
 }
 
@@ -222,7 +279,9 @@ pub fn found(draft: &mut Draft, app: &str) -> Result<Vec<(String, Spec)>, String
     let mut out: Vec<(String, Spec)> = Vec::new();
     for file in files(app) {
         for (name, entry) in entries(draft, app, &file)? {
-            let Some(entry) = entry.as_object().filter(|e| is_enabled(e)) else { continue };
+            let Some(entry) = entry.as_object().filter(|e| is_enabled(e)) else {
+                continue;
+            };
             let skip = app == "codex" && CODEX_OWN.contains(&name.as_str());
             if let Some(spec) = parse(app, entry).filter(|_| !skip) {
                 if !out.iter().any(|(n, _)| *n == name) {
@@ -238,7 +297,9 @@ pub fn found(draft: &mut Draft, app: &str) -> Result<Vec<(String, Spec)>, String
 pub fn shown(draft: &mut Draft, app: &str, name: &str, spec: &Spec, on: bool) -> Shown {
     let mut all = Vec::new();
     for file in files(app) {
-        let Ok(entries) = entries(draft, app, &file) else { return Shown::Unknown };
+        let Ok(entries) = entries(draft, app, &file) else {
+            return Shown::Unknown;
+        };
         let state = match entries.get(name).and_then(Value::as_object) {
             None => Shown::Missing,
             Some(entry) if same(app, entry, spec) && is_enabled(entry) => Shown::On,
@@ -265,7 +326,11 @@ pub fn write(
     old: Option<&str>,
     new: Option<(&str, &Spec)>,
 ) -> Result<(), String> {
-    let app_name = if new.is_some() { need_installed(app)? } else { app_name(app)? };
+    let app_name = if new.is_some() {
+        need_installed(app)?
+    } else {
+        app_name(app)?
+    };
     for file in files(app) {
         let entries = entries(draft, app, &file)?;
         if let Some((name, spec)) = new.filter(|(name, _)| old != Some(*name)) {
@@ -280,7 +345,10 @@ pub fn write(
             continue;
         }
         // Settings the app or the user added to the entry move along with it.
-        let base = [old, new.map(|(name, _)| name)].into_iter().flatten().find_map(|n| entries.get(n));
+        let base = [old, new.map(|(name, _)| name)]
+            .into_iter()
+            .flatten()
+            .find_map(|n| entries.get(n));
         let next = new.map(|(name, spec)| {
             let mut next = base.and_then(Value::as_object).cloned().unwrap_or_default();
             next.retain(|key, _| !CONNECTION.contains(&key.as_str()));
@@ -312,7 +380,10 @@ fn write_file(
         _ => {
             let mut doc = parse_json(&text).map_err(|why| problem(file, &why))?;
             let mut all = object(&doc, section(app), file)?;
-            let names: Vec<&str> = [old, new.as_ref().map(|(n, _)| *n)].into_iter().flatten().collect();
+            let names: Vec<&str> = [old, new.as_ref().map(|(n, _)| *n)]
+                .into_iter()
+                .flatten()
+                .collect();
             if app == "omp" {
                 for key in ["disabledServers", "enabledServers"] {
                     if let Some(Value::Array(list)) = doc.get_mut(key) {
@@ -348,18 +419,29 @@ fn toml_text(
         doc.insert(section, Item::Table(empty));
     }
     let not_a_table = || format!("\"{section}\" isn't a list of servers");
-    let all = doc.get_mut(section).and_then(Item::as_table_like_mut).ok_or_else(not_a_table)?;
-    let mut entry = old.or(new.as_ref().map(|(n, _)| *n)).and_then(|n| all.get(n).cloned());
+    let all = doc
+        .get_mut(section)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(not_a_table)?;
+    let mut entry = old
+        .or(new.as_ref().map(|(n, _)| *n))
+        .and_then(|n| all.get(n).cloned());
     if let Some(old) = old.filter(|old| new.as_ref().is_none_or(|(name, _)| name != old)) {
         all.remove(old);
     }
     if let Some((name, values)) = new {
         // Edits the entry that is there, so its comments stay.
-        let mut item = entry.take().filter(Item::is_table_like).unwrap_or_else(toml_edit::table);
+        let mut item = entry
+            .take()
+            .filter(Item::is_table_like)
+            .unwrap_or_else(toml_edit::table);
         if let Some(table) = item.as_table_like_mut() {
-            CONNECTION.iter().filter(|key| !values.contains_key(**key)).for_each(|key| {
-                table.remove(key);
-            });
+            CONNECTION
+                .iter()
+                .filter(|key| !values.contains_key(**key))
+                .for_each(|key| {
+                    table.remove(key);
+                });
             let changed = CONNECTION.iter().chain(&["enabled", "disabled"]);
             for (key, value) in changed.filter_map(|key| Some((*key, values.get(*key)?))) {
                 put_toml(table, key, value);
@@ -381,7 +463,9 @@ fn put_toml(table: &mut dyn TableLike, key: &str, value: &Value) {
             toml_edit::value(texts.collect::<toml_edit::Array>())
         }
         Value::Object(map) => {
-            let pairs = map.iter().filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)));
+            let pairs = map
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)));
             toml_edit::value(pairs.collect::<toml_edit::InlineTable>())
         }
         other => toml_edit::value(other.as_str().unwrap_or_default()),
@@ -393,17 +477,24 @@ fn put_toml(table: &mut dyn TableLike, key: &str, value: &Value) {
 /// find again without rewriting the rest of the file.
 fn deepseek_line(name: &str, entry: &Map<String, Value>) -> String {
     let mut config = entry.clone();
-    let transport = if entry.contains_key("url") { "streamable-http" } else { "stdio" };
+    let transport = if entry.contains_key("url") {
+        "streamable-http"
+    } else {
+        "stdio"
+    };
     config.insert("serverName".to_string(), json!(name));
     config.insert("transport".to_string(), json!(transport));
-    let plugin = json!({ "id": format!("exo-mcp-{name}"), "name": DEEPSEEK_CLIENT, "config": config });
+    let plugin =
+        json!({ "id": format!("exo-mcp-{name}"), "name": DEEPSEEK_CLIENT, "config": config });
     format!("- {}", json!({ "insert": [plugin] }))
 }
 
 fn deepseek_own(line: &str) -> Option<(String, Value)> {
     let patch: Value = serde_json::from_str(line.strip_prefix("- ")?).ok()?;
     let plugin = &patch["insert"][0];
-    plugin["id"].as_str().filter(|id| id.starts_with("exo-mcp-"))?;
+    plugin["id"]
+        .as_str()
+        .filter(|id| id.starts_with("exo-mcp-"))?;
     let mut config = plugin["config"].as_object()?.clone();
     config.shift_remove("transport");
     let name = config.shift_remove("serverName")?.as_str()?.to_string();
@@ -428,16 +519,26 @@ fn deepseek_text(
     new: Option<(&str, Map<String, Value>)>,
 ) -> Result<String, String> {
     let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    let first = text.lines().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    let first = text
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
     if first.is_some_and(|l| !l.starts_with("- ")) {
         return Err("it isn't a list of plugins".to_string());
     }
     let names = [old, new.as_ref().map(|(n, _)| *n)];
-    let ours = |line: &str| deepseek_own(line).is_some_and(|(n, _)| names.contains(&Some(n.as_str())));
-    let mut lines: Vec<String> =
-        text.lines().filter(|line| !ours(line)).map(str::to_string).collect();
+    let ours =
+        |line: &str| deepseek_own(line).is_some_and(|(n, _)| names.contains(&Some(n.as_str())));
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|line| !ours(line))
+        .map(str::to_string)
+        .collect();
     if let Some((name, entry)) = new {
         lines.push(deepseek_line(name, &entry));
     }
-    Ok(if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) })
+    Ok(if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    })
 }

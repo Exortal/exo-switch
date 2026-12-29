@@ -15,8 +15,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The same places CC Switch starts with.
-const FIRST_SOURCES: [&str; 4] =
-    ["anthropics/skills", "ComposioHQ/awesome-claude-skills", "cexll/myclaude", "JimLiu/baoyu-skills"];
+const FIRST_SOURCES: [&str; 4] = [
+    "anthropics/skills",
+    "ComposioHQ/awesome-claude-skills",
+    "cexll/myclaude",
+    "JimLiu/baoyu-skills",
+];
 const DIRECTORY: &str = "https://skills.sh/api/search";
 const RESULTS: &str = "100";
 const AT_ONCE: usize = 4;
@@ -39,7 +43,10 @@ struct Kept {
 
 impl Default for Kept {
     fn default() -> Self {
-        Self { sources: FIRST_SOURCES.map(str::to_string).to_vec(), installed: BTreeMap::new() }
+        Self {
+            sources: FIRST_SOURCES.map(str::to_string).to_vec(),
+            installed: BTreeMap::new(),
+        }
     }
 }
 
@@ -50,7 +57,8 @@ fn kept_path() -> PathBuf {
 fn load() -> Result<Kept, String> {
     let path = kept_path();
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("Exo can't read {}: {e}.", path.display())),
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Exo can't read {}: {e}.", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
         Err(e) => Err(format!("Exo can't read {}: {e}.", path.display())),
     }
@@ -63,7 +71,11 @@ fn save(kept: &Kept) -> Result<(), String> {
 }
 
 pub fn origins() -> Result<BTreeMap<String, String>, String> {
-    Ok(load()?.installed.into_iter().map(|(name, o)| (name, o.source)).collect())
+    Ok(load()?
+        .installed
+        .into_iter()
+        .map(|(name, o)| (name, o.source))
+        .collect())
 }
 
 /// Call with the lock held.
@@ -97,11 +109,17 @@ pub fn remove_source(id: &str) -> Result<String, String> {
         return Err(format!("{id} isn't in the list."));
     }
     save(&kept)?;
-    Ok(format!("Removed {id} from the list. Skills installed from it stay."))
+    Ok(format!(
+        "Removed {id} from the list. Skills installed from it stay."
+    ))
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("Something went wrong in Exo.".to_string()))
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| Err("Something went wrong in Exo.".to_string()))
 }
 
 /// `yes` when it is installed, `other` when a different skill has its name.
@@ -109,9 +127,10 @@ fn have(kept: &Kept, name: &str, source: &str, path: Option<&str>) -> Option<&'s
     if !is_skill(&shared_dir().join(name)) {
         return None;
     }
-    let same = kept.installed.get(name).is_some_and(|o| {
-        o.source.eq_ignore_ascii_case(source) && path.is_none_or(|p| p == o.path)
-    });
+    let same = kept
+        .installed
+        .get(name)
+        .is_some_and(|o| o.source.eq_ignore_ascii_case(source) && path.is_none_or(|p| p == o.path));
     Some(if same { "yes" } else { "other" })
 }
 
@@ -130,11 +149,19 @@ pub fn sources() -> Result<Value, String> {
 pub async fn browse(again: bool, only: Option<String>) -> Result<Value, String> {
     let kept = blocking(load).await?;
     let wanted = |id: &String| only.as_ref().is_none_or(|o| o == id);
-    let looks = kept.sources.clone().into_iter().filter(wanted).map(|id| async move {
-        let found = look(&id, again).await;
-        (id, found)
-    });
-    let mut looked: Vec<_> = futures_util::stream::iter(looks).buffer_unordered(AT_ONCE).collect().await;
+    let looks = kept
+        .sources
+        .clone()
+        .into_iter()
+        .filter(wanted)
+        .map(|id| async move {
+            let found = look(&id, again).await;
+            (id, found)
+        });
+    let mut looked: Vec<_> = futures_util::stream::iter(looks)
+        .buffer_unordered(AT_ONCE)
+        .collect()
+        .await;
     looked.sort_by_key(|(id, _)| kept.sources.iter().position(|s| s == id));
     let (mut sources, mut rows) = (Vec::new(), Vec::new());
     for (id, found) in looked {
@@ -167,7 +194,9 @@ struct Listed {
 /// What skills.sh found, without anything that isn't on GitHub.
 pub fn directory_rows(answer: &Value) -> Result<Vec<Value>, String> {
     let kept = load()?;
-    let listed = answer["skills"].as_array().ok_or("skills.sh gave an answer Exo can't read.")?;
+    let listed = answer["skills"]
+        .as_array()
+        .ok_or("skills.sh gave an answer Exo can't read.")?;
     let rows = listed.iter().filter_map(|item| {
         let item: Listed = serde_json::from_value(item.clone()).ok()?;
         let source = Source::parse(&item.source).ok()?;
@@ -184,17 +213,33 @@ pub async fn search(words: &str) -> Result<Value, String> {
     if words.chars().count() < 2 {
         return Err("Type at least two letters.".to_string());
     }
-    let problem = |e: reqwest::Error| format!("Exo couldn't search skills.sh: {}.", e.without_url());
-    let client = reqwest::Client::builder().https_only(true).timeout(Duration::from_secs(15)).user_agent("exo-switch");
+    let problem =
+        |e: reqwest::Error| format!("Exo couldn't search skills.sh: {}.", e.without_url());
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(15))
+        .user_agent("exo-switch");
     let client = client.build().map_err(problem)?;
-    let sent = client.get(DIRECTORY).query(&[("q", words), ("limit", RESULTS)]).send().await;
-    let answer: Value = sent.and_then(|a| a.error_for_status()).map_err(problem)?.json().await.map_err(problem)?;
+    let sent = client
+        .get(DIRECTORY)
+        .query(&[("q", words), ("limit", RESULTS)])
+        .send()
+        .await;
+    let answer: Value = sent
+        .and_then(|a| a.error_for_status())
+        .map_err(problem)?
+        .json()
+        .await
+        .map_err(problem)?;
     let rows = blocking(move || directory_rows(&answer)).await?;
     Ok(json!({ "ok": true, "skills": rows }))
 }
 
 fn fingerprint(files: &Files) -> String {
-    let lines: Vec<String> = files.iter().map(|(name, item)| format!("{name}\n{}\n", sha256_hex(&item.content))).collect();
+    let lines: Vec<String> = files
+        .iter()
+        .map(|(name, item)| format!("{name}\n{}\n", sha256_hex(&item.content)))
+        .collect();
     sha256_hex(lines.concat().as_bytes())
 }
 
@@ -207,7 +252,13 @@ fn local_files(dir: &Path, below: &str, out: &mut Files) -> std::io::Result<()> 
         if kind.is_dir() {
             local_files(&entry.path(), &format!("{name}/"), out)?;
         } else if kind.is_file() {
-            out.insert(name, Item { runs: false, content: fs::read(entry.path())? });
+            out.insert(
+                name,
+                Item {
+                    runs: false,
+                    content: fs::read(entry.path())?,
+                },
+            );
         }
     }
     Ok(())
@@ -236,12 +287,19 @@ fn write_files(dir: &Path, files: &Files) -> Result<(), String> {
 
 /// Puts the files in place in one go. An older copy is kept with the removed skills.
 fn put(name: &str, files: &Files, origin: Origin) -> Result<(), String> {
-    let (copy, unfinished) = (shared_dir().join(name), shared_dir().join(format!(".new-{}", uuid::Uuid::new_v4())));
+    let (copy, unfinished) = (
+        shared_dir().join(name),
+        shared_dir().join(format!(".new-{}", uuid::Uuid::new_v4())),
+    );
     let done = write_files(&unfinished, files).and_then(|()| {
         let old = copy.exists().then(|| set_aside(name)).transpose()?;
         fs::rename(&unfinished, &copy).map_err(|e| {
             let back = old.map(|old| fs::rename(old, &copy));
-            let note = if matches!(back, Some(Err(_))) { " The old copy is in removed_skills." } else { "" };
+            let note = if matches!(back, Some(Err(_))) {
+                " The old copy is in removed_skills."
+            } else {
+                ""
+            };
             format!("Exo couldn't create {}: {e}.{note}", copy.display())
         })
     });
@@ -256,26 +314,48 @@ fn put(name: &str, files: &Files, origin: Origin) -> Result<(), String> {
 }
 
 /// Finds the skill in the download: by its folder, or by name for skills.sh.
-fn pick<'a>(all: &'a [Found], source: &Source, path: Option<&str>, name: &str) -> Result<&'a Found, String> {
+fn pick<'a>(
+    all: &'a [Found],
+    source: &Source,
+    path: Option<&str>,
+    name: &str,
+) -> Result<&'a Found, String> {
     let found = match path {
         Some(path) => all.iter().find(|f| f.path == path),
-        None => all.iter().find(|f| f.name(source) == name).or_else(|| all.iter().find(|f| f.title == name)),
+        None => all
+            .iter()
+            .find(|f| f.name(source) == name)
+            .or_else(|| all.iter().find(|f| f.title == name)),
     };
     found.ok_or_else(|| format!("{} doesn't have the skill {name} any more.", source.id()))
 }
 
-fn take(file: &Path, source: &Source, path: Option<&str>, name: &str) -> Result<(String, Files, Origin), String> {
+fn take(
+    file: &Path,
+    source: &Source,
+    path: Option<&str>,
+    name: &str,
+) -> Result<(String, Files, Origin), String> {
     let all = skills_in(file, source)?;
     let found = pick(&all, source, path, name)?;
     let files = files_of(file, std::slice::from_ref(&found.path))?.remove(0);
-    let origin = Origin { source: source.id(), path: found.path.clone(), hash: fingerprint(&files) };
+    let origin = Origin {
+        source: source.id(),
+        path: found.path.clone(),
+        hash: fingerprint(&files),
+    };
     // skills.sh may use another name than the folder has. Then that is the one to look for later.
     let called = path.map_or_else(|| name.to_string(), |_| found.name(source));
     Ok((called, files, origin))
 }
 
 /// Installs a skill and switches it on for the chosen apps.
-pub async fn install(id: &str, path: Option<String>, name: String, apps: Vec<String>) -> Result<String, String> {
+pub async fn install(
+    id: &str,
+    path: Option<String>,
+    name: String,
+    apps: Vec<String>,
+) -> Result<String, String> {
     let source = Source::parse(id)?;
     apps.iter().try_for_each(|app| app_name(app).map(|_| ()))?;
     let file = fetch(&source, false).await?;
@@ -307,14 +387,20 @@ pub async fn updates(again: bool) -> Result<Value, String> {
     let mut by_source: BTreeMap<String, Vec<(String, Origin)>> = BTreeMap::new();
     for (name, origin) in kept.installed {
         if is_skill(&shared_dir().join(&name)) {
-            by_source.entry(origin.source.clone()).or_default().push((name, origin));
+            by_source
+                .entry(origin.source.clone())
+                .or_default()
+                .push((name, origin));
         }
     }
     let looks = by_source.into_iter().map(|(id, installed)| async move {
         let file = fetch(&Source::parse(&id)?, again).await?;
         blocking(move || compare(&file, &installed)).await
     });
-    let looked: Vec<Result<Vec<Value>, String>> = futures_util::stream::iter(looks).buffer_unordered(AT_ONCE).collect().await;
+    let looked: Vec<Result<Vec<Value>, String>> = futures_util::stream::iter(looks)
+        .buffer_unordered(AT_ONCE)
+        .collect()
+        .await;
     let (mut newer, mut problems) = (Vec::new(), Vec::new());
     for result in looked {
         match result {
@@ -328,11 +414,14 @@ pub async fn updates(again: bool) -> Result<Value, String> {
 fn compare(file: &Path, installed: &[(String, Origin)]) -> Result<Vec<Value>, String> {
     let paths: Vec<String> = installed.iter().map(|(_, o)| o.path.clone()).collect();
     let now = files_of(file, &paths)?;
-    let rows = installed.iter().zip(now).filter_map(|((name, origin), files)| {
-        // Gone online: the copy here keeps working, and there is nothing to update to.
-        let newer = files.contains_key("SKILL.md") && fingerprint(&files) != origin.hash;
-        newer.then(|| json!({ "name": name, "edited": changed_here(name, origin) }))
-    });
+    let rows = installed
+        .iter()
+        .zip(now)
+        .filter_map(|((name, origin), files)| {
+            // Gone online: the copy here keeps working, and there is nothing to update to.
+            let newer = files.contains_key("SKILL.md") && fingerprint(&files) != origin.hash;
+            newer.then(|| json!({ "name": name, "edited": changed_here(name, origin) }))
+        });
     Ok(rows.collect())
 }
 
@@ -346,7 +435,9 @@ pub async fn update(name: String) -> Result<String, String> {
         let (_, files, origin) = take(&file, &source, Some(&origin.path), &name)?;
         let _guard = one_at_a_time();
         put(&name, &files, origin)?;
-        Ok(format!("Updated the skill {name}. The old one is in removed_skills."))
+        Ok(format!(
+            "Updated the skill {name}. The old one is in removed_skills."
+        ))
     })
     .await
 }

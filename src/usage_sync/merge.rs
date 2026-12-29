@@ -23,15 +23,21 @@ pub fn without_repeats(events: Vec<CompactEvent>, models: &StringInterner) -> Ve
     }
     let turns = Turns::new(&proxy, models);
     let mut out = proxy;
-    let mut unmatched: Vec<_> =
-        own.iter().copied().filter(|e| !seen.take(e) && !turns.covers(e, models)).collect();
+    let mut unmatched: Vec<_> = own
+        .iter()
+        .copied()
+        .filter(|e| !seen.take(e) && !turns.covers(e, models))
+        .collect();
 
     // CC Switch reads the same logs, so its copies are compared with all of them.
     let mut seen = Requests::default();
     for (i, e) in own.iter().chain(&out).enumerate() {
         seen.add(i, e);
     }
-    let kept: Vec<_> = one_per_id(imported).into_iter().filter(|e| !seen.take(e)).collect();
+    let kept: Vec<_> = one_per_id(imported)
+        .into_iter()
+        .filter(|e| !seen.take(e))
+        .collect();
     left.add(&kept);
     unmatched.extend(kept);
     out.extend(unmatched);
@@ -42,8 +48,11 @@ pub fn without_repeats(events: Vec<CompactEvent>, models: &StringInterner) -> Ve
 /// Keeps the most complete copy of each request: a streamed answer is logged as it
 /// grows, and forked or resumed chats copy their history into a new file.
 fn one_per_id(events: Vec<CompactEvent>) -> Vec<CompactEvent> {
-    let known: HashSet<(u8, u64)> =
-        events.iter().filter(|e| e.id != 0).map(|e| (e.source_id, e.id)).collect();
+    let known: HashSet<(u8, u64)> = events
+        .iter()
+        .filter(|e| e.id != 0)
+        .map(|e| (e.source_id, e.id))
+        .collect();
     let mut place: HashMap<(u8, u64), usize> = HashMap::new();
     let mut out: Vec<CompactEvent> = Vec::with_capacity(events.len());
     for e in events {
@@ -55,7 +64,12 @@ fn one_per_id(events: Vec<CompactEvent>) -> Vec<CompactEvent> {
             continue;
         }
         match place.get(&(e.source_id, e.id)) {
-            Some(&i) if size(&e) > size(&out[i]) => out[i] = CompactEvent { ts: out[i].ts.min(e.ts), ..e },
+            Some(&i) if size(&e) > size(&out[i]) => {
+                out[i] = CompactEvent {
+                    ts: out[i].ts.min(e.ts),
+                    ..e
+                }
+            }
             Some(&i) => out[i].ts = out[i].ts.min(e.ts),
             None => {
                 place.insert((e.source_id, e.id), out.len());
@@ -84,13 +98,18 @@ struct Requests {
 impl Requests {
     fn add(&mut self, i: usize, e: &CompactEvent) {
         if e.output_tokens + input(e) > 0 {
-            self.by_output.entry(e.output_tokens).or_default().push((i, e.ts, input(e)));
+            self.by_output
+                .entry(e.output_tokens)
+                .or_default()
+                .push((i, e.ts, input(e)));
         }
     }
 
     /// Finds the closest unused request with the same numbers, and uses it up.
     fn take(&mut self, e: &CompactEvent) -> bool {
-        let Some(same_output) = self.by_output.get(&e.output_tokens) else { return false };
+        let Some(same_output) = self.by_output.get(&e.output_tokens) else {
+            return false;
+        };
         let best = same_output
             .iter()
             .filter(|(i, ts, read)| {
@@ -113,16 +132,24 @@ impl Turns {
     fn new(proxy: &[CompactEvent], models: &StringInterner) -> Self {
         let mut by_model: HashMap<String, Vec<i64>> = HashMap::new();
         for e in proxy {
-            by_model.entry(bare(models.resolve(e.model_id))).or_default().push(e.ts);
+            by_model
+                .entry(bare(models.resolve(e.model_id)))
+                .or_default()
+                .push(e.ts);
         }
         Turns(by_model)
     }
 
     fn covers(&self, e: &CompactEvent, models: &StringInterner) -> bool {
         e.source_id == super::GROK
-            && self.0.get(&bare(models.resolve(e.model_id))).is_some_and(|times| {
-                times.iter().any(|ts| (e.ts - SAME_REQUEST_SECONDS..=e.ts + 5).contains(ts))
-            })
+            && self
+                .0
+                .get(&bare(models.resolve(e.model_id)))
+                .is_some_and(|times| {
+                    times
+                        .iter()
+                        .any(|ts| (e.ts - SAME_REQUEST_SECONDS..=e.ts + 5).contains(ts))
+                })
     }
 }
 
@@ -143,7 +170,9 @@ impl Days {
 
     fn add(&mut self, events: &[CompactEvent]) {
         for e in events {
-            let Some(at) = Local.timestamp_opt(e.ts, 0).single() else { continue };
+            let Some(at) = Local.timestamp_opt(e.ts, 0).single() else {
+                continue;
+            };
             let sum = self.0.entry((at.date_naive(), e.source_id)).or_default();
             for (sum, n) in sum.iter_mut().zip(numbers(e)) {
                 *sum += n;
@@ -176,5 +205,11 @@ impl Days {
 }
 
 fn numbers(e: &CompactEvent) -> [u64; 5] {
-    [e.requests as u64, e.fresh_input, e.written, e.cached_input, e.output_tokens]
+    [
+        e.requests as u64,
+        e.fresh_input,
+        e.written,
+        e.cached_input,
+        e.output_tokens,
+    ]
 }

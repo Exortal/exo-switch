@@ -48,7 +48,8 @@ fn connect() -> rusqlite::Result<Connection> {
 }
 
 fn is_current(db: &Connection) -> bool {
-    db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).is_ok_and(|v| v == VERSION)
+    db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .is_ok_and(|v| v == VERSION)
         && db.prepare("SELECT key FROM chats LIMIT 1").is_ok()
 }
 
@@ -75,8 +76,10 @@ pub fn open() -> Result<Connection, String> {
         let only_me = std::fs::Permissions::from_mode(0o600);
         std::fs::set_permissions(path(), only_me).map_err(|e| problem(&e))?;
     }
-    db.execute_batch(&format!("BEGIN;{TABLES} PRAGMA user_version = {VERSION}; COMMIT;"))
-        .map_err(|e| problem(&e))?;
+    db.execute_batch(&format!(
+        "BEGIN;{TABLES} PRAGMA user_version = {VERSION}; COMMIT;"
+    ))
+    .map_err(|e| problem(&e))?;
     Ok(db)
 }
 
@@ -108,7 +111,8 @@ pub fn refresh(progress: impl Fn(usize, usize)) -> Result<(), String> {
                     changed.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
                     // A chat that makes its reader panic must not stop the others.
-                    let chats = std::panic::catch_unwind(|| (source.read)(&source.path)).unwrap_or(None);
+                    let chats =
+                        std::panic::catch_unwind(|| (source.read)(&source.path)).unwrap_or(None);
                     if send.send((source, *stamp, chats)).is_err() {
                         return;
                     }
@@ -139,15 +143,19 @@ fn forget_deleted(
     known: &HashMap<String, (i64, i64)>,
     found: &[Source],
 ) -> rusqlite::Result<()> {
-    let found: std::collections::HashSet<_> =
-        found.iter().map(|s| s.path.to_string_lossy().into_owned()).collect();
+    let found: std::collections::HashSet<_> = found
+        .iter()
+        .map(|s| s.path.to_string_lossy().into_owned())
+        .collect();
     let gone = |path: &&String| {
         !found.contains(*path) && matches!(PathBuf::from(path).try_exists(), Ok(false))
     };
     let tx = db.transaction()?;
     for path in known.keys().filter(gone) {
         let mut query = tx.prepare("SELECT key FROM chats WHERE path = ?1")?;
-        let keys = query.query_map([path], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+        let keys = query
+            .query_map([path], |r| r.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?;
         for key in keys {
             drop_lines(&tx, key)?;
         }
@@ -162,18 +170,29 @@ fn drop_lines(db: &Connection, key: i64) -> rusqlite::Result<()> {
     let last = ((key + 1) << LINE_BITS) - 1;
     db.execute("DELETE FROM skill_uses WHERE chat = ?1", [key])?;
     db.execute("DELETE FROM skill_lists WHERE chat = ?1", [key])?;
-    db.execute("DELETE FROM lines WHERE rowid BETWEEN ?1 AND ?2", [first, last]).map(|_| ())
+    db.execute(
+        "DELETE FROM lines WHERE rowid BETWEEN ?1 AND ?2",
+        [first, last],
+    )
+    .map(|_| ())
 }
 
 fn store_skills(db: &Connection, key: i64, chat: &Chat) -> rusqlite::Result<()> {
-    for used in skill_use::find(&chat.messages).into_iter().map(skill_use::without_other_output) {
+    for used in skill_use::find(&chat.messages)
+        .into_iter()
+        .map(skill_use::without_other_output)
+    {
         let at = if used.at > 0 { used.at } else { chat.active };
         db.execute(
             "INSERT INTO skill_uses (chat, name, at, tokens) VALUES (?1, ?2, ?3, ?4)",
             params![key, used.name, at, used.tokens],
         )?;
     }
-    if let Some(list) = chat.skill_list.clone().or_else(|| skill_use::listed(&chat.messages)) {
+    if let Some(list) = chat
+        .skill_list
+        .clone()
+        .or_else(|| skill_use::listed(&chat.messages))
+    {
         db.execute(
             "INSERT INTO skill_lists (chat, skills, tokens) VALUES (?1, ?2, ?3)",
             params![key, list.skills, list.tokens],
@@ -191,22 +210,35 @@ fn store(
     let path = source.path.to_string_lossy();
     let tx = db.transaction()?;
     let mut old: HashMap<String, (i64, i64, i64)> = {
-        let mut query = tx.prepare("SELECT id, key, active, messages FROM chats WHERE path = ?1")?;
-        let rows = query.query_map([&path], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
+        let mut query =
+            tx.prepare("SELECT id, key, active, messages FROM chats WHERE path = ?1")?;
+        let rows = query.query_map([&path], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+        })?;
         rows.collect::<Result<_, _>>()?
     };
     for chat in chats {
         let count = chat.messages.len() as i64;
         let before = old.remove(&chat.id);
         // A database app has every chat in one file, so most didn't change.
-        let same = chats.len() > 1 && before.is_some_and(|(_, a, n)| (a, n) == (chat.active, count));
+        let same =
+            chats.len() > 1 && before.is_some_and(|(_, a, n)| (a, n) == (chat.active, count));
         let key: i64 = tx.query_row(
             "INSERT INTO chats (path, app, id, title, folder, started, active, messages)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (path, id) DO UPDATE SET title = excluded.title, folder = excluded.folder,
                 started = excluded.started, active = excluded.active, messages = excluded.messages
              RETURNING key",
-            params![path, source.app, chat.id, chat.title, chat.folder, chat.started, chat.active, count],
+            params![
+                path,
+                source.app,
+                chat.id,
+                chat.title,
+                chat.folder,
+                chat.started,
+                chat.active,
+                count
+            ],
             |r| r.get(0),
         )?;
         if same {
@@ -222,7 +254,12 @@ fn store(
                 Kind::Assistant => "assistant",
                 _ => continue,
             };
-            add.execute(params![(key << LINE_BITS) | i as i64, message.text, kind, message.at])?;
+            add.execute(params![
+                (key << LINE_BITS) | i as i64,
+                message.text,
+                kind,
+                message.at
+            ])?;
         }
     }
     for (key, ..) in old.into_values() {
@@ -297,7 +334,10 @@ pub struct Page {
 }
 
 fn like(word: &str) -> String {
-    let safe = word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let safe = word
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
     format!("%{safe}%")
 }
 
@@ -313,8 +353,15 @@ impl Search {
         let is_long = |w: &&&str| w.chars().count() >= MIN_LETTERS;
         let quoted = |w: &&str| format!("\"{}\"", w.replace('"', "\"\""));
         let long: Vec<String> = words.iter().filter(is_long).map(quoted).collect();
-        let short = words.iter().filter(|w| !is_long(w)).map(|w| like(w)).collect();
-        Self { long: (!long.is_empty()).then(|| long.join(" AND ")), short }
+        let short = words
+            .iter()
+            .filter(|w| !is_long(w))
+            .map(|w| like(w))
+            .collect();
+        Self {
+            long: (!long.is_empty()).then(|| long.join(" AND ")),
+            short,
+        }
     }
 
     /// The condition, and the values it needs in order.
@@ -348,7 +395,10 @@ fn find(db: &Connection, query: &Query) -> rusqlite::Result<Page> {
     }
     let mut wanted = vec!["1".to_string()];
     if !words.is_empty() {
-        let title = vec!["(coalesce(title, '') || ' ' || coalesce(folder, '')) LIKE ? ESCAPE '\\'"; words.len()];
+        let title = vec![
+            "(coalesce(title, '') || ' ' || coalesce(folder, '')) LIKE ? ESCAPE '\\'";
+            words.len()
+        ];
         wanted.push(format!("(hits > 0 OR ({}))", title.join(" AND ")));
         values.extend(words.iter().map(|w| Box::new(like(w)) as Box<dyn ToSql>));
     }
@@ -369,7 +419,11 @@ fn find(db: &Connection, query: &Query) -> rusqlite::Result<Page> {
     )?;
     let pages = ((total + PAGE - 1) / PAGE).max(1);
     let page = query.page.clamp(1, pages);
-    let order = if query.by_folder { "max(active) OVER (PARTITION BY folder) DESC, folder, " } else { "" };
+    let order = if query.by_folder {
+        "max(active) OVER (PARTITION BY folder) DESC, folder, "
+    } else {
+        ""
+    };
     let sql = format!(
         "{with} SELECT key, app, id, title, folder, started, active, messages, coalesce(hits, 0)
          {from} ORDER BY {order}active DESC, key DESC LIMIT {PAGE} OFFSET {}",
@@ -394,7 +448,14 @@ fn find(db: &Connection, query: &Query) -> rusqlite::Result<Page> {
         rows.collect()
     };
     let (apps, folders) = (count("app", FOLDERS)?, count("folder", FOLDERS)?);
-    Ok(Page { chats: rows, total, page, pages, apps, folders })
+    Ok(Page {
+        chats: rows,
+        total,
+        page,
+        pages,
+        apps,
+        folders,
+    })
 }
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
@@ -431,7 +492,12 @@ fn snippets(
     );
     let mut query = db.prepare(&sql)?;
     let rows = query.query_map(params_from_iter(values), |r| {
-        Ok(Snippet { message: r.get(0)?, kind: r.get(1)?, at: r.get(2)?, text: r.get(3)? })
+        Ok(Snippet {
+            message: r.get(0)?,
+            kind: r.get(1)?,
+            at: r.get(2)?,
+            text: r.get(3)?,
+        })
     })?;
     rows.collect()
 }
@@ -442,8 +508,10 @@ pub fn get(key: i64) -> Result<(Row, PathBuf), String> {
     let db = open()?;
     let sql = "SELECT key, app, id, title, folder, started, active, messages, 0, path
         FROM chats WHERE key = ?1";
-    db.query_row(sql, [key], |r| Ok((row(r)?, PathBuf::from(r.get::<_, String>(9)?))))
-        .optional()
-        .map_err(|e| format!("Exo couldn't look up this chat: {e}."))?
-        .ok_or_else(|| "This chat isn't there any more.".to_string())
+    db.query_row(sql, [key], |r| {
+        Ok((row(r)?, PathBuf::from(r.get::<_, String>(9)?)))
+    })
+    .optional()
+    .map_err(|e| format!("Exo couldn't look up this chat: {e}."))?
+    .ok_or_else(|| "This chat isn't there any more.".to_string())
 }

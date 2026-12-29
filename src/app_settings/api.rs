@@ -24,7 +24,9 @@ pub(super) fn status() -> Vec<Value> {
                 Ok(steps) => (steps, None),
                 Err(e) => (Vec::new(), Some(e)),
             };
-            let last = steps.last().map(|(_, s)| json!({ "time": s.time, "what": s.what }));
+            let last = steps
+                .last()
+                .map(|(_, s)| json!({ "time": s.time, "what": s.what }));
             json!({
                 "id": id,
                 "name": name,
@@ -49,7 +51,9 @@ pub fn undo_last(app: &str) -> Result<String, String> {
     if app == super::SHARED {
         return Ok(format!("Undone: {what}. Restart the apps that are open."));
     }
-    Ok(format!("Undone for {name}: {what}. Restart it if it's open."))
+    Ok(format!(
+        "Undone for {name}: {what}. Restart it if it's open."
+    ))
 }
 
 /// The newest change that can be undone: when, and what.

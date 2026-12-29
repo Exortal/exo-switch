@@ -34,7 +34,11 @@ pub fn opencode(path: &Path) -> Option<Vec<Chat>> {
         if !has_table(&db, table)? {
             continue;
         }
-        let own = if has_column(&db, table, "parent_id")? { "WHERE parent_id IS NULL" } else { "" };
+        let own = if has_column(&db, table, "parent_id")? {
+            "WHERE parent_id IS NULL"
+        } else {
+            ""
+        };
         let sql =
             format!("SELECT id, title, directory, time_created, time_updated FROM {table} {own}");
         let found = rows(&db, &sql, |r| {
@@ -79,7 +83,12 @@ fn opencode_v1(db: &Connection) -> Option<HashMap<String, Log>> {
         ORDER BY m.time_created, m.id, p.time_created, p.id";
     let parts = rows(db, sql, |r| {
         let role = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? / 1000, role, r.get::<_, String>(3)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? / 1000,
+            role,
+            r.get::<_, String>(3)?,
+        ))
     })?;
     for (chat, at, role, data) in parts {
         opencode_part(logs.entry(chat).or_default(), &role, at, &json(&data));
@@ -96,7 +105,11 @@ fn opencode_v2(db: &Connection) -> Option<HashMap<String, Log>> {
     if has_table(db, "session_part")? {
         let sql = "SELECT message_id, type, data FROM session_part ORDER BY message_id, ordinal";
         let found = rows(db, sql, |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         for (message, kind, data) in found {
             let mut part = json(&data);
@@ -111,7 +124,13 @@ fn opencode_v2(db: &Connection) -> Option<HashMap<String, Log>> {
     let messages = rows(db, sql, |r| {
         let at = r.get::<_, i64>(3)? / 1000;
         let ids = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
-        Ok((ids.0, ids.1, r.get::<_, String>(2)?, at, r.get::<_, String>(4)?))
+        Ok((
+            ids.0,
+            ids.1,
+            r.get::<_, String>(2)?,
+            at,
+            r.get::<_, String>(4)?,
+        ))
     })?;
     for (chat, id, role, at, data) in messages {
         let log = logs.entry(chat).or_default();
@@ -121,7 +140,9 @@ fn opencode_v2(db: &Connection) -> Option<HashMap<String, Log>> {
         }
         match (&data["content"], &data["text"]) {
             (Value::Array(parts), _) => {
-                parts.iter().for_each(|part| opencode_part(log, &role, at, part));
+                parts
+                    .iter()
+                    .for_each(|part| opencode_part(log, &role, at, part));
             }
             (content, text) => {
                 let text = if text.is_string() { text } else { content };
@@ -142,10 +163,16 @@ fn opencode_part(log: &mut Log, role: &str, at: i64, part: &Value) {
         ("text", _) => log.add(Kind::Note, at, None, text()),
         ("reasoning", _) => log.add(Kind::Thinking, at, None, text()),
         ("tool", _) => {
-            let name = if part["tool"].is_string() { &part["tool"] } else { &part["name"] };
+            let name = if part["tool"].is_string() {
+                &part["tool"]
+            } else {
+                &part["name"]
+            };
             let state = &part["state"];
             log.tool(at, name, &state["input"]);
-            let output = ["output", "error", "content"].iter().map(|key| &state[*key]);
+            let output = ["output", "error", "content"]
+                .iter()
+                .map(|key| &state[*key]);
             let output = output.map(result_text).find(|t| !t.is_empty());
             log.add(Kind::Result, at, None, output.unwrap_or_default());
         }
@@ -155,7 +182,11 @@ fn opencode_part(log: &mut Log, role: &str, at: i64, part: &Value) {
 
 fn result_text(v: &Value) -> String {
     let text = text_of(v);
-    if text.is_empty() && v.is_object() { input_of(v) } else { text }
+    if text.is_empty() && v.is_object() {
+        input_of(v)
+    } else {
+        text
+    }
 }
 
 pub fn mcode(path: &Path) -> Option<Vec<Chat>> {
@@ -180,7 +211,8 @@ pub fn mcode(path: &Path) -> Option<Vec<Chat>> {
     let mut messages: Vec<(String, i64, Value)> = Vec::new();
     let moved = has_table(&db, "local_runtime_message_row_migrations")?;
     if moved && has_table(&db, "local_runtime_message_rows")? {
-        let sql = "SELECT session_id, created_at_ms, role, data_json FROM local_runtime_message_rows
+        let sql =
+            "SELECT session_id, created_at_ms, role, data_json FROM local_runtime_message_rows
             WHERE session_id IN (SELECT session_id FROM local_runtime_message_row_migrations)
             ORDER BY id";
         messages.extend(rows(&db, sql, |r| {
@@ -188,7 +220,11 @@ pub fn mcode(path: &Path) -> Option<Vec<Chat>> {
             if let Value::Object(fields) = &mut data {
                 fields.insert("role".to_string(), r.get::<_, String>(2)?.into());
             }
-            Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0) / 1000, data))
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0) / 1000,
+                data,
+            ))
         })?);
     }
     if has_table(&db, "local_runtime_messages")? {
@@ -200,8 +236,12 @@ pub fn mcode(path: &Path) -> Option<Vec<Chat>> {
         let sql = format!(
             "SELECT session_id, display_messages_json FROM local_runtime_messages {not_moved}"
         );
-        for (chat, list) in rows(&db, &sql, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let Value::Array(list) = json(&list) else { continue };
+        for (chat, list) in rows(&db, &sql, |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let Value::Array(list) = json(&list) else {
+                continue;
+            };
             messages.extend(list.into_iter().map(|m| (chat.clone(), 0, m)));
         }
     }
@@ -210,7 +250,9 @@ pub fn mcode(path: &Path) -> Option<Vec<Chat>> {
         let log = logs.entry(chat).or_default();
         let at = Some(at).filter(|t| *t > 0).unwrap_or_else(|| {
             let time = |key: &str| super::readers::time(&data[key]);
-            Some(time("timestamp")).filter(|t| *t > 0).unwrap_or_else(|| time("created_at"))
+            Some(time("timestamp"))
+                .filter(|t| *t > 0)
+                .unwrap_or_else(|| time("created_at"))
         });
         match data["role"].as_str() {
             Some("user") => log.user(at, text_of(&data["msg_content"])),

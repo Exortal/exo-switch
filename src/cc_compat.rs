@@ -642,8 +642,18 @@ fn read_db_providers(conn: &Connection) -> Result<Vec<RawCcRow>, String> {
 fn read_usage_days(conn: &Connection) -> rusqlite::Result<Vec<DailyTokenBucket>> {
     let mut days: BTreeMap<String, DailyTokenBucket> = BTreeMap::new();
     for (table, date, requests, good) in [
-        ("usage_daily_rollups", "date", "request_count", "success_count"),
-        ("proxy_request_logs", "date(created_at, 'unixepoch', 'localtime')", "1", "status_code BETWEEN 200 AND 299"),
+        (
+            "usage_daily_rollups",
+            "date",
+            "request_count",
+            "success_count",
+        ),
+        (
+            "proxy_request_logs",
+            "date(created_at, 'unixepoch', 'localtime')",
+            "1",
+            "status_code BETWEEN 200 AND 299",
+        ),
     ] {
         let there = conn
             .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
@@ -809,9 +819,15 @@ pub fn import_from_cc_switch_db(
                     if add_req > 0 || add_in > 0 || add_out > 0 {
                         state.total_requests.fetch_add(add_req, Ordering::Relaxed);
                         state.failed_requests.fetch_add(add_fail, Ordering::Relaxed);
-                        state.total_input_tokens.fetch_add(add_in, Ordering::Relaxed);
-                        state.total_output_tokens.fetch_add(add_out, Ordering::Relaxed);
-                        state.total_cached_tokens.fetch_add(add_cache, Ordering::Relaxed);
+                        state
+                            .total_input_tokens
+                            .fetch_add(add_in, Ordering::Relaxed);
+                        state
+                            .total_output_tokens
+                            .fetch_add(add_out, Ordering::Relaxed);
+                        state
+                            .total_cached_tokens
+                            .fetch_add(add_cache, Ordering::Relaxed);
                         state.usage_dirty.store(true, Ordering::Relaxed);
                     }
                 }
@@ -1274,7 +1290,10 @@ mod tests {
             assert_eq!((day.input_tokens, day.cached_tokens), (100, 10), "{d}");
         }
         let mixed = days.iter().find(|b| b.date == "mixed").unwrap();
-        assert_eq!((mixed.requests, mixed.failed, mixed.input_tokens), (3, 1, 200));
+        assert_eq!(
+            (mixed.requests, mixed.failed, mixed.input_tokens),
+            (3, 1, 200)
+        );
     }
 
     #[test]
@@ -1287,8 +1306,12 @@ mod tests {
         )
         .unwrap();
         let days = read_usage_days(&db).unwrap();
-        assert!(days.iter().all(|d| d.input_tokens == 90 && d.cached_tokens == 10));
-        assert!(read_usage_days(&Connection::open_in_memory().unwrap()).unwrap().is_empty());
+        assert!(days
+            .iter()
+            .all(|d| d.input_tokens == 90 && d.cached_tokens == 10));
+        assert!(read_usage_days(&Connection::open_in_memory().unwrap())
+            .unwrap()
+            .is_empty());
     }
 
     use super::*;

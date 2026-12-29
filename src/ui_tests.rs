@@ -28,11 +28,19 @@ const SCRIPTS: [&str; 19] = [
 ];
 
 fn found(pattern: &str, text: &str) -> BTreeSet<String> {
-    Regex::new(pattern).unwrap().captures_iter(text).map(|c| c[1].to_string()).collect()
+    Regex::new(pattern)
+        .unwrap()
+        .captures_iter(text)
+        .map(|c| c[1].to_string())
+        .collect()
 }
 
 fn ids() -> Vec<String> {
-    Regex::new(r#"\bid="([\w-]+)""#).unwrap().captures_iter(PAGE).map(|c| c[1].to_string()).collect()
+    Regex::new(r#"\bid="([\w-]+)""#)
+        .unwrap()
+        .captures_iter(PAGE)
+        .map(|c| c[1].to_string())
+        .collect()
 }
 
 #[test]
@@ -40,7 +48,10 @@ fn every_linked_file_is_served() {
     let files = found(r#"(?:src|href)="(/_ui/[\w.]+)""#, PAGE);
     assert!(files.len() >= 12, "{files:?}");
     for file in files {
-        assert!(SERVER.contains(&format!(".route(\"{file}\"")), "{file} is linked but not served");
+        assert!(
+            SERVER.contains(&format!(".route(\"{file}\"")),
+            "{file} is linked but not served"
+        );
     }
 }
 
@@ -50,11 +61,20 @@ fn every_menu_button_and_shortcut_opens_a_page() {
     let menu = found(r#"data-view="(\w+)""#, PAGE);
     let everything = [&[PAGE][..], &SCRIPTS[..]].concat().join("\n");
     let opened = found(r"switchView\('(\w+)'\)", &everything);
-    let keys = PAGE.split("const tabMap = {").nth(1).unwrap().split('}').next().unwrap();
+    let keys = PAGE
+        .split("const tabMap = {")
+        .nth(1)
+        .unwrap()
+        .split('}')
+        .next()
+        .unwrap();
     let keys = found(r"'\d': '(\w+)'", keys);
 
     assert_eq!(menu, keys, "each menu button has a number key");
-    assert!(menu.is_subset(&pages) && opened.is_subset(&pages), "{pages:?} {menu:?} {opened:?}");
+    assert!(
+        menu.is_subset(&pages) && opened.is_subset(&pages),
+        "{pages:?} {menu:?} {opened:?}"
+    );
     // The release notes are opened from the footer.
     assert_eq!(pages.difference(&menu).collect::<Vec<_>>(), ["changelog"]);
 }
@@ -62,16 +82,25 @@ fn every_menu_button_and_shortcut_opens_a_page() {
 #[test]
 fn no_id_is_used_twice() {
     let mut seen = BTreeSet::new();
-    let twice: Vec<_> = ids().into_iter().filter(|id| !seen.insert(id.clone())).collect();
+    let twice: Vec<_> = ids()
+        .into_iter()
+        .filter(|id| !seen.insert(id.clone()))
+        .collect();
     assert!(twice.is_empty(), "{twice:?}");
 }
 
 #[test]
 fn buttons_and_fields_call_functions_that_exist() {
     let code = [&[PAGE][..], &SCRIPTS[..]].concat().join("\n");
-    let called = found(r#"on(?:click|change|submit|keydown)="(?:event\.preventDefault\(\);)?([A-Za-z_]\w*)[.(]"#, PAGE);
+    let called = found(
+        r#"on(?:click|change|submit|keydown)="(?:event\.preventDefault\(\);)?([A-Za-z_]\w*)[.(]"#,
+        PAGE,
+    );
     assert!(called.len() > 30);
-    for name in called.iter().filter(|n| !["document", "event", "window", "if", "fetch"].contains(&n.as_str())) {
+    for name in called
+        .iter()
+        .filter(|n| !["document", "event", "window", "if", "fetch"].contains(&n.as_str()))
+    {
         let defined = Regex::new(&format!(r"(?:function|const|let) {name}\b")).unwrap();
         assert!(defined.is_match(&code), "{name} is called but not defined");
     }
@@ -80,8 +109,14 @@ fn buttons_and_fields_call_functions_that_exist() {
 #[test]
 fn usage_and_settings_only_use_elements_on_the_page() {
     let ids: BTreeSet<_> = ids().into_iter().collect();
-    for script in [include_str!("../ui/usage.js"), include_str!("../ui/settings.js")] {
-        for id in found(r#"(?:byId|getElementById|\bel|show|select)\('([\w-]+)'[,)]"#, script) {
+    for script in [
+        include_str!("../ui/usage.js"),
+        include_str!("../ui/settings.js"),
+    ] {
+        for id in found(
+            r#"(?:byId|getElementById|\bel|show|select)\('([\w-]+)'[,)]"#,
+            script,
+        ) {
             assert!(ids.contains(&id), "#{id} isn't on the page");
         }
     }

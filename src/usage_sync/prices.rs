@@ -23,7 +23,12 @@ pub struct Price {
 
 impl From<[f64; 4]> for Price {
     fn from([input, output, cache_read, cache_write]: [f64; 4]) -> Self {
-        Price { input, output, cache_read, cache_write }
+        Price {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        }
     }
 }
 
@@ -50,7 +55,11 @@ impl Price {
     pub fn parts(&self, t: &Tokens) -> [f64; 4] {
         let written = t.written.min(t.fresh);
         // Most vendors don't charge extra for writing to the cache and list no price.
-        let write_price = if self.cache_write > 0.0 { self.cache_write } else { self.input };
+        let write_price = if self.cache_write > 0.0 {
+            self.cache_write
+        } else {
+            self.input
+        };
         [
             (t.fresh - written) as f64 * self.input,
             written as f64 * write_price,
@@ -78,11 +87,22 @@ fn names(model: &str) -> Vec<String> {
     }
     loop {
         let shorter = without_date(&name).or_else(|| {
-            ["-latest", "-preview", "-thinking", "-minimal", "-low", "-medium", "-high", "-xhigh"]
-                .iter()
-                .find_map(|end| name.strip_suffix(end).map(str::to_string))
+            [
+                "-latest",
+                "-preview",
+                "-thinking",
+                "-minimal",
+                "-low",
+                "-medium",
+                "-high",
+                "-xhigh",
+            ]
+            .iter()
+            .find_map(|end| name.strip_suffix(end).map(str::to_string))
         });
-        let Some(shorter) = shorter.filter(|s| !s.is_empty()) else { break };
+        let Some(shorter) = shorter.filter(|s| !s.is_empty()) else {
+            break;
+        };
         name = shorter;
         out.push(name.clone());
     }
@@ -105,7 +125,9 @@ fn built_in() -> &'static HashMap<String, Price> {
     static LIST: OnceLock<HashMap<String, Price>> = OnceLock::new();
     LIST.get_or_init(|| {
         let list: BTreeMap<String, Price> = serde_json::from_str(BUILT_IN).unwrap_or_default();
-        list.into_iter().map(|(model, price)| (key(&model), price)).collect()
+        list.into_iter()
+            .map(|(model, price)| (key(&model), price))
+            .collect()
     })
 }
 
@@ -153,14 +175,32 @@ pub struct Book {
 impl Book {
     pub fn open() -> Self {
         let own = own().unwrap_or_default();
-        Book { own: own.into_iter().map(|(model, price)| (key(&model), price)).collect() }
+        Book {
+            own: own
+                .into_iter()
+                .map(|(model, price)| (key(&model), price))
+                .collect(),
+        }
     }
 
     /// The price and whether the person set it. `None` when nobody knows it.
     pub fn find(&self, model: &str) -> Option<(Price, bool)> {
         let names = names(model);
-        let own = names.iter().find_map(|n| self.own.get(n)).map(|p| (*p, true));
-        own.or_else(|| names.iter().find_map(|n| built_in().get(n)).map(|p| (*p, false)))
-            .or_else(|| names.iter().any(|n| n.ends_with("-free")).then(|| ([0.0; 4].into(), false)))
+        let own = names
+            .iter()
+            .find_map(|n| self.own.get(n))
+            .map(|p| (*p, true));
+        own.or_else(|| {
+            names
+                .iter()
+                .find_map(|n| built_in().get(n))
+                .map(|p| (*p, false))
+        })
+        .or_else(|| {
+            names
+                .iter()
+                .any(|n| n.ends_with("-free"))
+                .then(|| ([0.0; 4].into(), false))
+        })
     }
 }

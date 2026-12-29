@@ -149,7 +149,11 @@ pub async fn forward(
     }
 
     let current = Arc::new(Current {
-        client: if crate::b3code::is_asking(&uri) { crate::b3code::APP } else { classify_client(&headers) },
+        client: if crate::b3code::is_asking(&uri) {
+            crate::b3code::APP
+        } else {
+            classify_client(&headers)
+        },
         rec: AtomicU64::new(0),
         route: Mutex::new(None),
     });

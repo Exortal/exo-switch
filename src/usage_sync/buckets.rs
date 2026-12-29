@@ -85,7 +85,13 @@ pub fn build_buckets(
             } else {
                 None
             };
-            out.push(bucket_to_json(&key, &label, map.get(&key), Some(wd), month_lbl));
+            out.push(bucket_to_json(
+                &key,
+                &label,
+                map.get(&key),
+                Some(wd),
+                month_lbl,
+            ));
             d += ChronoDuration::days(1);
         }
         return out;

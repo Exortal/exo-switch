@@ -14,7 +14,9 @@ type Reader = fn(&Path, i64) -> Option<Vec<RawParsedEvent>>;
 const MAX_LOG_BYTES: u64 = 512 * 1024 * 1024;
 
 pub fn env_or(var: &str, fallback: PathBuf) -> PathBuf {
-    std::env::var_os(var).filter(|v| !v.is_empty()).map_or(fallback, PathBuf::from)
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map_or(fallback, PathBuf::from)
 }
 
 pub fn log_files() -> Vec<(PathBuf, Reader)> {
@@ -23,42 +25,86 @@ pub fn log_files() -> Vec<(PathBuf, Reader)> {
     let mut add = |ext: &str, dir: PathBuf, wanted: fn(&str) -> bool, read: Reader| {
         let mut files = Vec::new();
         collect_files_by_ext(&dir, ext, &mut files, 0);
-        let name = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        out.extend(files.into_iter().filter(|p| wanted(&name(p))).map(|p| (p, read)));
+        let name = |p: &PathBuf| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        out.extend(
+            files
+                .into_iter()
+                .filter(|p| wanted(&name(p)))
+                .map(|p| (p, read)),
+        );
     };
     let any = |_: &str| true;
 
     let codex = env_or("CODEX_HOME", home.join(".codex"));
     for dir in ["sessions", "archived_sessions"] {
-        add("jsonl", codex.join(dir), any, |p, ts| Some(logs::codex(p, ts)));
+        add("jsonl", codex.join(dir), any, |p, ts| {
+            Some(logs::codex(p, ts))
+        });
     }
     let claude = env_or("CLAUDE_CONFIG_DIR", home.join(".claude"));
     for dir in [claude, home.join(".config").join("claude")] {
-        add("jsonl", dir.join("projects"), any, |p, ts| Some(logs::claude(p, ts)));
+        add("jsonl", dir.join("projects"), any, |p, ts| {
+            Some(logs::claude(p, ts))
+        });
     }
     let gemini = home.join(".gemini").join("tmp");
-    add("json", gemini, |n| n.starts_with("session-"), |p, ts| Some(logs::gemini(p, ts)));
+    add(
+        "json",
+        gemini,
+        |n| n.starts_with("session-"),
+        |p, ts| Some(logs::gemini(p, ts)),
+    );
 
     let dsh = dsh_home_dir().join("sessions");
-    add("zstd", dsh.clone(), |n| n == "session.v4.jsonl.zstd", deepseek);
+    add(
+        "zstd",
+        dsh.clone(),
+        |n| n == "session.v4.jsonl.zstd",
+        deepseek,
+    );
     add("jsonl", dsh, |n| n == "session.v4.jsonl", deepseek);
-    let pi = env_or("PI_CODING_AGENT_SESSION_DIR", pi_agent_dir().join("sessions"));
+    let pi = env_or(
+        "PI_CODING_AGENT_SESSION_DIR",
+        pi_agent_dir().join("sessions"),
+    );
     add("jsonl", pi, any, pi_family);
     add("jsonl", omp_agent_dir().join("sessions"), any, pi_family);
-    let kimi = std::env::var_os("KIMI_CODE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let kimi = kimi.map_or(kimi_config_path().with_file_name("sessions"), |dir| dir.join("sessions"));
+    let kimi = std::env::var_os("KIMI_CODE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let kimi = kimi.map_or(kimi_config_path().with_file_name("sessions"), |dir| {
+        dir.join("sessions")
+    });
     add("jsonl", kimi, |n| n == "wire.jsonl", kimi_code);
     let grok = env_or("GROK_HOME", home.join(".grok"));
     for dir in ["sessions", "archived_sessions"] {
-        add("jsonl", grok.join(dir), |n| n == "updates.jsonl", grok_updates);
+        add(
+            "jsonl",
+            grok.join(dir),
+            |n| n == "updates.jsonl",
+            grok_updates,
+        );
     }
     for dir in ["agent-host", "agent-host-daemon"] {
-        add("json", grok.join(dir).join("sessions"), |n| n == "usage.json", grok_host);
+        add(
+            "json",
+            grok.join(dir).join("sessions"),
+            |n| n == "usage.json",
+            grok_host,
+        );
     }
 
     let share = env_or("XDG_DATA_HOME", home.join(".local").join("share"));
     out.push((share.join("opencode").join("opencode.db"), opencode));
-    let mcode_db = mcode_config_path().with_file_name("v2").join("sqlite").join("runtime-state.sqlite");
+    let mcode_db = mcode_config_path()
+        .with_file_name("v2")
+        .join("sqlite")
+        .join("runtime-state.sqlite");
     out.push((mcode_db, mcode));
     out.push((proxy_events_log_path(), |p, _| Some(logs::proxy(p))));
     out.push((cc_history::path(), cc_history::read));
@@ -69,7 +115,10 @@ pub fn log_files() -> Vec<(PathBuf, Reader)> {
 pub fn signature(path: &Path) -> Option<(u64, u64)> {
     let one = |path: &Path| {
         let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
-        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
         Some((modified.map_or(0, |d| d.as_secs()), meta.len()))
     };
     let (mtime, len) = one(path)?;
@@ -82,11 +131,18 @@ pub fn signature(path: &Path) -> Option<(u64, u64)> {
 pub fn millis(v: &Value) -> Option<i64> {
     let n = v.as_i64().or_else(|| v.as_f64().map(|n| n as i64));
     n.map(|n| if n > 10_000_000_000 { n / 1000 } else { n })
-        .or_else(|| DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|t| t.timestamp()))
+        .or_else(|| {
+            DateTime::parse_from_rfc3339(v.as_str()?)
+                .ok()
+                .map(|t| t.timestamp())
+        })
 }
 
 fn name(v: &Value) -> Option<String> {
-    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn is_empty(e: &RawParsedEvent) -> bool {
@@ -95,7 +151,8 @@ fn is_empty(e: &RawParsedEvent) -> bool {
 
 /// Every whole JSON line. The last one may still be half written.
 pub fn json_lines(text: &str) -> impl Iterator<Item = Value> + '_ {
-    text.lines().filter_map(|line| serde_json::from_str(line).ok())
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
 }
 
 /// A log as text, also when it is compressed. DeepSeek Harness adds one compressed
@@ -108,7 +165,9 @@ pub fn plain_text(path: &Path) -> Option<String> {
     let mut out = Vec::new();
     let mut rest = raw.as_slice();
     while !rest.is_empty() {
-        let Ok(block) = ruzstd::decoding::StreamingDecoder::new(&mut rest) else { break };
+        let Ok(block) = ruzstd::decoding::StreamingDecoder::new(&mut rest) else {
+            break;
+        };
         let before = out.len();
         let room = MAX_LOG_BYTES.saturating_sub(before as u64);
         if block.take(room).read_to_end(&mut out).is_err() || room == 0 {
@@ -150,10 +209,19 @@ fn pi_family(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
     let text = fs::read_to_string(path).ok()?;
     let mut lines = json_lines(&text).peekable();
     let titled = lines.peek().is_some_and(|line| line["type"] == "title");
-    let source_id = if titled || path.starts_with(omp_agent_dir()) { OMP } else { PI };
+    let source_id = if titled || path.starts_with(omp_agent_dir()) {
+        OMP
+    } else {
+        PI
+    };
     let events = lines.filter_map(|line| {
         let carrier = match line["type"].as_str()? {
-            "message" if matches!(line["message"]["role"].as_str(), Some("assistant" | "toolResult")) => {
+            "message"
+                if matches!(
+                    line["message"]["role"].as_str(),
+                    Some("assistant" | "toolResult")
+                ) =>
+            {
                 &line["message"]
             }
             "compaction" | "branch_summary" | "model_usage" => &line,
@@ -164,7 +232,9 @@ fn pi_family(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
         let ts = millis(&line["timestamp"]).or_else(|| millis(&carrier["timestamp"]));
         let failed = matches!(carrier["stopReason"].as_str(), Some("error" | "aborted"));
         // Entry IDs are short, so they are only unique together with their time.
-        let id = line["id"].as_str().map_or(0, |id| hash(&(id, line["timestamp"].to_string())));
+        let id = line["id"]
+            .as_str()
+            .map_or(0, |id| hash(&(id, line["timestamp"].to_string())));
         Some(RawParsedEvent {
             ts: ts.unwrap_or(fallback),
             source_id,
@@ -188,7 +258,13 @@ fn pi_family(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
 fn kimi_code(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
     let text = fs::read_to_string(path).ok()?;
     let counts = |usage: &Value| {
-        ["inputOther", "output", "inputCacheRead", "inputCacheCreation"].map(|f| count(usage, f))
+        [
+            "inputOther",
+            "output",
+            "inputCacheRead",
+            "inputCacheCreation",
+        ]
+        .map(|f| count(usage, f))
     };
     // The model is only in a separate record, which comes just before its step ends.
     let mut models: Vec<([u64; 4], Option<String>)> = Vec::new();
@@ -208,7 +284,9 @@ fn kimi_code(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
                 models.clear();
                 continue;
             }
-            "context.append_loop_event" if event["type"] == "step.end" => (&event["messageId"], &event["usage"]),
+            "context.append_loop_event" if event["type"] == "step.end" => {
+                (&event["messageId"], &event["usage"])
+            }
             "agent.message.appended" | "human.agent.message.appended"
                 if line["message"]["message"]["role"] == "assistant" =>
             {
@@ -219,12 +297,17 @@ fn kimi_code(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
         };
         let numbers = counts(usage);
         let [fresh, output, cached, written] = numbers;
-        let model = models.iter().find(|(n, _)| *n == numbers).and_then(|(_, m)| m.clone());
+        let model = models
+            .iter()
+            .find(|(n, _)| *n == numbers)
+            .and_then(|(_, m)| m.clone());
         out.push(RawParsedEvent {
             ts: millis(&line["time"]).unwrap_or(fallback),
             source_id: KIMI,
             id: text_id(Some(id)),
-            model: model.or_else(|| last_model.clone()).unwrap_or_else(|| "unknown".into()),
+            model: model
+                .or_else(|| last_model.clone())
+                .unwrap_or_else(|| "unknown".into()),
             fresh_input: fresh + written,
             written,
             cached_input: cached,
@@ -244,7 +327,11 @@ fn grok_turn(ts: i64, turn: &str, usage: &Value) -> Vec<RawParsedEvent> {
         RawParsedEvent {
             ts,
             source_id: GROK,
-            id: if turn.is_empty() { 0 } else { hash(&(turn, model)) },
+            id: if turn.is_empty() {
+                0
+            } else {
+                hash(&(turn, model))
+            },
             model: model.to_string(),
             fresh_input: input - cached,
             cached_input: cached,
@@ -269,7 +356,11 @@ fn grok_updates(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
             return None;
         }
         let ts = millis(&line["timestamp"]).unwrap_or(fallback);
-        Some(grok_turn(ts, update["prompt_id"].as_str().unwrap_or(""), &update["usage"]))
+        Some(grok_turn(
+            ts,
+            update["prompt_id"].as_str().unwrap_or(""),
+            &update["usage"],
+        ))
     });
     Some(turns.flatten().collect())
 }
@@ -289,7 +380,11 @@ fn grok_host(path: &Path, fallback: i64) -> Option<Vec<RawParsedEvent>> {
         if moved_in.is_some_and(|start| ts < start) {
             return None;
         }
-        let usage = if turn["usage"].is_object() { &turn["usage"] } else { turn };
+        let usage = if turn["usage"].is_object() {
+            &turn["usage"]
+        } else {
+            turn
+        };
         Some(grok_turn(ts, turn["turnId"].as_str().unwrap_or(""), usage))
     });
     Some(turns.flatten().collect())
@@ -309,12 +404,19 @@ pub fn rows<T>(
     read: impl FnMut(&Row) -> rusqlite::Result<T>,
 ) -> Option<Vec<T>> {
     let mut query = db.prepare(sql).ok()?;
-    let events = query.query_map([], read).ok()?.collect::<Result<Vec<_>, _>>().ok()?;
+    let events = query
+        .query_map([], read)
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
     Some(events)
 }
 
 pub fn has_table(db: &Connection, table: &str) -> Option<bool> {
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1").ok()?.exists([table]).ok()
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")
+        .ok()?
+        .exists([table])
+        .ok()
 }
 
 /// A number that may be missing, fractional or negative.
@@ -327,8 +429,18 @@ fn opencode(path: &Path, _: i64) -> Option<Vec<RawParsedEvent>> {
     let db = open_read_only(path)?;
     let mut out = Vec::new();
     for (table, of_assistant, model, provider) in [
-        ("message", "json_extract(data, '$.role') = 'assistant'", "$.modelID", "$.providerID"),
-        ("session_message", "type = 'assistant'", "$.model.id", "$.model.providerID"),
+        (
+            "message",
+            "json_extract(data, '$.role') = 'assistant'",
+            "$.modelID",
+            "$.providerID",
+        ),
+        (
+            "session_message",
+            "type = 'assistant'",
+            "$.model.id",
+            "$.model.providerID",
+        ),
     ] {
         if !has_table(&db, table)? {
             continue;
@@ -342,7 +454,10 @@ fn opencode(path: &Path, _: i64) -> Option<Vec<RawParsedEvent>> {
         );
         out.extend(rows(&db, &sql, |r| {
             let written = number(r, 8)?;
-            let text = |i: usize| r.get::<_, Option<String>>(i).map(|s| s.filter(|s| !s.is_empty()));
+            let text = |i: usize| {
+                r.get::<_, Option<String>>(i)
+                    .map(|s| s.filter(|s| !s.is_empty()))
+            };
             Ok(RawParsedEvent {
                 ts: r.get::<_, i64>(1)? / 1000,
                 source_id: OPENCODE,
@@ -371,7 +486,9 @@ fn mcode(path: &Path, _: i64) -> Option<Vec<RawParsedEvent>> {
     let mut out = rows(&db, sql, |r| {
         let written = number(r, 7)?;
         let model: Option<String> = r.get(2)?;
-        let model = model.as_deref().map(|m| m.split_once('/').map_or(m, |(_, model)| model));
+        let model = model
+            .as_deref()
+            .map(|m| m.split_once('/').map_or(m, |(_, model)| model));
         Ok(RawParsedEvent {
             ts: r.get::<_, i64>(1)? / 1000,
             source_id: MCODE,

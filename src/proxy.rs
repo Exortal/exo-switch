@@ -60,7 +60,10 @@ pub fn combined_model_id(model: &str) -> Result<Option<String>, ()> {
     if let Some(id) = crate::aggregation::canonical(base) {
         return Ok(Some(id));
     }
-    let known = claude_alias_map().lock().ok().and_then(|m| m.get(base).cloned());
+    let known = claude_alias_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(base).cloned());
     match known.as_deref().and_then(crate::aggregation::canonical) {
         Some(id) => Ok(Some(id)),
         None if crate::wiring::is_lasting_claude_route(base) => Err(()),
@@ -1178,13 +1181,7 @@ impl AppState {
                 }
                 entry.last_call = now_ts;
             }
-            append_proxy_event(
-                &snap.provider,
-                &credited_model,
-                usage,
-                snap.ttft_ms,
-                status,
-            );
+            append_proxy_event(&snap.provider, &credited_model, usage, snap.ttft_ms, status);
             self.usage_dirty.store(true, Ordering::Relaxed);
             self.emit_event("activity", serde_json::to_value(&snap).unwrap_or_default());
             self.emit_event(
@@ -2566,7 +2563,8 @@ async fn forward_routed(
         .eq_ignore_ascii_case("responses/compact");
     let mut qualified = is_post && req_model_any.starts_with("exo/");
     // Picked in Exo with the model, so it counts more than what the app asks for.
-    let thinking = crate::aggregation::thinking(&req_model_any).filter(|_| qualified && track_inference);
+    let thinking =
+        crate::aggregation::thinking(&req_model_any).filter(|_| qualified && track_inference);
     let (synced_pid, sync_target) = if qualified {
         if let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) {
             let pid = pid.to_owned();
@@ -3303,10 +3301,25 @@ async fn forward_routed(
 
                             let err_lower = String::from_utf8_lossy(&err_bytes).to_lowercase();
                             if !retried_effort {
-                                let retry = chat_without_unsupported_effort(bridge_mode, status_u16, &err_lower, &req_body)
-                                    .or_else(|| if thinking.is_some() {
-                                        crate::thinking::retry(cand_pid, &sent_model, status_u16, &err_lower, &req_body)
-                                    } else { None });
+                                let retry = chat_without_unsupported_effort(
+                                    bridge_mode,
+                                    status_u16,
+                                    &err_lower,
+                                    &req_body,
+                                )
+                                .or_else(|| {
+                                    if thinking.is_some() {
+                                        crate::thinking::retry(
+                                            cand_pid,
+                                            &sent_model,
+                                            status_u16,
+                                            &err_lower,
+                                            &req_body,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                });
                                 if let Some(less) = retry {
                                     retried_effort = true;
                                     req_body = less;
@@ -3716,9 +3729,9 @@ async fn forward_routed(
                                     axum::http::header::CACHE_CONTROL,
                                     HeaderValue::from_static("no-cache"),
                                 )
-                                .body(Body::from_stream(ReceiverStream::new(rx).map(move |part| {
-                                    part.map(|events| shapes.restore_events(events))
-                                })))
+                                .body(Body::from_stream(ReceiverStream::new(rx).map(
+                                    move |part| part.map(|events| shapes.restore_events(events)),
+                                )))
                                 .unwrap_or_else(|_| {
                                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                                 });
@@ -3836,9 +3849,9 @@ async fn forward_routed(
                                     axum::http::header::CACHE_CONTROL,
                                     HeaderValue::from_static("no-cache"),
                                 )
-                                .body(Body::from_stream(ReceiverStream::new(rx).map(move |part| {
-                                    part.map(|events| shapes.restore_events(events))
-                                })))
+                                .body(Body::from_stream(ReceiverStream::new(rx).map(
+                                    move |part| part.map(|events| shapes.restore_events(events)),
+                                )))
                                 .unwrap_or_else(|_| {
                                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                                 });
@@ -3949,9 +3962,9 @@ async fn forward_routed(
                                     axum::http::header::CACHE_CONTROL,
                                     HeaderValue::from_static("no-cache"),
                                 )
-                                .body(Body::from_stream(ReceiverStream::new(rx).map(move |part| {
-                                    part.map(|events| shapes.restore_events(events))
-                                })))
+                                .body(Body::from_stream(ReceiverStream::new(rx).map(
+                                    move |part| part.map(|events| shapes.restore_events(events)),
+                                )))
                                 .unwrap_or_else(|_| {
                                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                                 });
@@ -4651,7 +4664,8 @@ async fn forward_routed(
                             }
                             match bridge_mode {
                                 BridgeMode::Chat => {
-                                    let mut wrapped = chat_json_to_responses_json(&val, &sent_model);
+                                    let mut wrapped =
+                                        chat_json_to_responses_json(&val, &sent_model);
                                     CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
@@ -4666,7 +4680,8 @@ async fn forward_routed(
                                     }
                                 }
                                 BridgeMode::Gemini => {
-                                    let mut wrapped = gemini::answer_to_responses(&val, &sent_model);
+                                    let mut wrapped =
+                                        gemini::answer_to_responses(&val, &sent_model);
                                     CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
@@ -4706,16 +4721,31 @@ async fn forward_routed(
 
                     let err_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
                     if !retried_effort {
-                                let retry = chat_without_unsupported_effort(bridge_mode, status_u16, &err_lower, &req_body)
-                                    .or_else(|| if thinking.is_some() {
-                                        crate::thinking::retry(cand_pid, &sent_model, status_u16, &err_lower, &req_body)
-                                    } else { None });
-                                if let Some(less) = retry {
-                                    retried_effort = true;
-                                    req_body = less;
-                                    continue;
-                                }
+                        let retry = chat_without_unsupported_effort(
+                            bridge_mode,
+                            status_u16,
+                            &err_lower,
+                            &req_body,
+                        )
+                        .or_else(|| {
+                            if thinking.is_some() {
+                                crate::thinking::retry(
+                                    cand_pid,
+                                    &sent_model,
+                                    status_u16,
+                                    &err_lower,
+                                    &req_body,
+                                )
+                            } else {
+                                None
                             }
+                        });
+                        if let Some(less) = retry {
+                            retried_effort = true;
+                            req_body = less;
+                            continue;
+                        }
+                    }
 
                     if !entry.stealth_mode
                         && track_inference

@@ -54,14 +54,21 @@ pub fn parse_toml(text: &str) -> Result<DocumentMut, String> {
     let text = clean(text);
     text.parse::<DocumentMut>().map_err(|e| {
         let at = e.span().map_or(0, |s| s.start.min(text.len()));
-        let line = text.as_bytes()[..at].iter().filter(|b| **b == b'\n').count() + 1;
+        let line = text.as_bytes()[..at]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count()
+            + 1;
         format!("it has a mistake on line {line}")
     })
 }
 
 pub fn write_json(map: &Map<String, Value>) -> String {
     // A map of JSON values always serializes.
-    format!("{}\n", serde_json::to_string_pretty(map).unwrap_or_default())
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(map).unwrap_or_default()
+    )
 }
 
 /// The file without Exo's change. `None` means the file or variable shouldn't exist.
@@ -113,7 +120,9 @@ fn rewind_map(
     before: &Map<String, Value>,
     after: &Map<String, Value>,
 ) {
-    let keys = after.keys().chain(before.keys().filter(|k| !after.contains_key(*k)));
+    let keys = after
+        .keys()
+        .chain(before.keys().filter(|k| !after.contains_key(*k)));
     for key in keys {
         let (was, wrote) = (before.get(key), after.get(key));
         if was == wrote {
@@ -251,7 +260,12 @@ fn rewind_blocks(current: &str, before: &str, after: &str) -> Result<String, Str
         a.as_deref().map(str::trim_end) == b.as_deref().map(str::trim_end)
     };
     let mut names: Vec<&String> = wrote_all.iter().map(|(n, _)| n).collect();
-    names.extend(was_all.iter().map(|(n, _)| n).filter(|n| find(&wrote_all, n).is_none()));
+    names.extend(
+        was_all
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| find(&wrote_all, n).is_none()),
+    );
     for name in names {
         let (was, wrote) = (find(&was_all, name), find(&wrote_all, name));
         if same(&was, &wrote) {

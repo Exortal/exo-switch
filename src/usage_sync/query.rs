@@ -46,12 +46,24 @@ impl Period {
         let (start_ts, end_ts, chart, start, end) = match range {
             "24h" => {
                 let start = (now - ChronoDuration::hours(23)).timestamp();
-                (start, until_now, "hourly", today - ChronoDuration::days(1), today)
+                (
+                    start,
+                    until_now,
+                    "hourly",
+                    today - ChronoDuration::days(1),
+                    today,
+                )
             }
             "7d" => days(7),
             "14d" => days(14),
             "30d" => days(30),
-            "all" => (0, until_now, "heatmap", today - ChronoDuration::days(370), today),
+            "all" => (
+                0,
+                until_now,
+                "heatmap",
+                today - ChronoDuration::days(370),
+                today,
+            ),
             "custom" => {
                 let a = parse_date_param(&q.start).unwrap_or(today);
                 let b = parse_date_param(&q.end).unwrap_or(today);
@@ -61,11 +73,24 @@ impl Period {
                     1..=45 => "daily",
                     _ => "heatmap",
                 };
-                (local_start_of_day(start), local_end_of_day(end), chart, start, end)
+                (
+                    local_start_of_day(start),
+                    local_end_of_day(end),
+                    chart,
+                    start,
+                    end,
+                )
             }
             _ => (local_start_of_day(today), until_now, "hourly", today, today),
         };
-        Period { range: range.to_string(), start_ts, end_ts, chart, start, end }
+        Period {
+            range: range.to_string(),
+            start_ts,
+            end_ts,
+            chart,
+            start,
+            end,
+        }
     }
 }
 
@@ -93,9 +118,15 @@ impl Snapshot {
     }
 
     fn select(&self, q: &UsageQuery, period: &Period) -> Selection<'_> {
-        let same = |wanted: &str, name: &str| wanted.trim().is_empty() || wanted.trim().eq_ignore_ascii_case(name);
+        let same = |wanted: &str, name: &str| {
+            wanted.trim().is_empty() || wanted.trim().eq_ignore_ascii_case(name)
+        };
         let mut found = Selection::default();
-        for ev in self.events.iter().filter(|ev| (period.start_ts..=period.end_ts).contains(&ev.ts)) {
+        for ev in self
+            .events
+            .iter()
+            .filter(|ev| (period.start_ts..=period.end_ts).contains(&ev.ts))
+        {
             let requests = ev.requests as u64;
             // Each choice only offers what the one before it left.
             let source = source_name(ev.source_id);
@@ -117,7 +148,9 @@ impl Snapshot {
                 *found.statuses.entry(ev.status).or_default() += requests;
             }
             if has_status(ev, q.status.trim()) {
-                let cost = self.price(ev).map_or(0, |(price, _)| price.micros(&ev.tokens()));
+                let cost = self
+                    .price(ev)
+                    .map_or(0, |(price, _)| price.micros(&ev.tokens()));
                 found.rows.push((ev, cost));
             }
         }
@@ -126,7 +159,11 @@ impl Snapshot {
 
     fn log_row(&self, ev: &CompactEvent, cost: u64) -> Value {
         let at = local_time(ev.ts);
-        let parts = self.price(ev).map(|(price, _)| price.parts(&ev.tokens()).map(|micros| dollars(micros.round() as u64)));
+        let parts = self.price(ev).map(|(price, _)| {
+            price
+                .parts(&ev.tokens())
+                .map(|micros| dollars(micros.round() as u64))
+        });
         json!({
             "ts": ev.ts,
             "time": at.format("%H:%M:%S").to_string(),
@@ -163,7 +200,10 @@ impl Snapshot {
             ev.output_tokens.to_string(),
             (ev.fresh_input + ev.cached_input + ev.output_tokens).to_string(),
             or_blank(ev.ttft_ms > 0, ev.ttft_ms.to_string()),
-            or_blank(self.price(ev).is_some(), format!("{:.6}", cost as f64 / 1e6)),
+            or_blank(
+                self.price(ev).is_some(),
+                format!("{:.6}", cost as f64 / 1e6),
+            ),
         ]
         .join(",")
     }
@@ -177,7 +217,12 @@ impl UsageSyncStore {
             events: Arc::clone(&guard.all_events),
             providers: guard.providers.clone(),
             models: guard.models.clone(),
-            prices: guard.models.items.iter().map(|model| book.find(model)).collect(),
+            prices: guard
+                .models
+                .items
+                .iter()
+                .map(|model| book.find(model))
+                .collect(),
         }
     }
 
@@ -250,7 +295,11 @@ fn summary(snapshot: &Snapshot, rows: &[(&CompactEvent, u64)]) -> Value {
             unpriced += ev.fresh_input + ev.cached_input + ev.output_tokens;
         }
     }
-    let success_rate = if all.requests > 0 { percent(all.requests - all.failed, all.requests) } else { 100.0 };
+    let success_rate = if all.requests > 0 {
+        percent(all.requests - all.failed, all.requests)
+    } else {
+        100.0
+    };
     json!({
         "total_cost": (all.cost_micros as f64 / 10_000.0).round() / 100.0,
         "total_requests": all.requests,
@@ -273,14 +322,21 @@ fn add_groups(answer: &mut Value, snapshot: &Snapshot, rows: &[(&CompactEvent, u
     for (ev, cost) in rows {
         sources.entry(ev.source_id).or_default().add(ev, *cost);
         providers.entry(ev.provider_id).or_default().add(ev, *cost);
-        models.entry((ev.provider_id, ev.model_id)).or_default().add(ev, *cost);
+        models
+            .entry((ev.provider_id, ev.model_id))
+            .or_default()
+            .add(ev, *cost);
     }
-    answer["sources"] = largest_first(sources.into_iter().map(|(id, totals)| {
-        totals.row(json!({ "source": source_name(id) }))
-    }));
-    answer["providers"] = largest_first(providers.into_iter().map(|(id, totals)| {
-        totals.row(json!({ "provider": snapshot.providers.resolve(id) }))
-    }));
+    answer["sources"] = largest_first(
+        sources
+            .into_iter()
+            .map(|(id, totals)| totals.row(json!({ "source": source_name(id) }))),
+    );
+    answer["providers"] = largest_first(
+        providers
+            .into_iter()
+            .map(|(id, totals)| totals.row(json!({ "provider": snapshot.providers.resolve(id) }))),
+    );
     answer["models"] = largest_first(models.into_iter().map(|((provider, model), totals)| {
         let price = snapshot.prices.get(model as usize).copied().flatten();
         totals.row(json!({
@@ -292,7 +348,12 @@ fn add_groups(answer: &mut Value, snapshot: &Snapshot, rows: &[(&CompactEvent, u
     }));
 }
 
-fn add_page(answer: &mut Value, snapshot: &Snapshot, rows: &[(&CompactEvent, u64)], q: &UsageQuery) {
+fn add_page(
+    answer: &mut Value,
+    snapshot: &Snapshot,
+    rows: &[(&CompactEvent, u64)],
+    q: &UsageQuery,
+) {
     let size = match q.page_size {
         0 => PAGE_SIZE,
         size => size.clamp(*PAGE_SIZES.start(), *PAGE_SIZES.end()),
@@ -300,7 +361,11 @@ fn add_page(answer: &mut Value, snapshot: &Snapshot, rows: &[(&CompactEvent, u64
     let total = rows.iter().filter(|(ev, _)| !ev.daily).count();
     let pages = total.div_ceil(size).max(1);
     let page = q.page.min(pages - 1);
-    let logs = rows.iter().filter(|(ev, _)| !ev.daily).skip(page * size).take(size);
+    let logs = rows
+        .iter()
+        .filter(|(ev, _)| !ev.daily)
+        .skip(page * size)
+        .take(size);
     answer["logs"] = logs.map(|(ev, cost)| snapshot.log_row(ev, *cost)).collect();
     answer["log_total"] = json!(total);
     answer["log_pages"] = json!(pages);
@@ -312,12 +377,19 @@ fn add_page(answer: &mut Value, snapshot: &Snapshot, rows: &[(&CompactEvent, u64
 fn options(counts: &BTreeMap<&str, u64>) -> Vec<Value> {
     let mut counts: Vec<_> = counts.iter().collect();
     counts.sort_by_key(|(_, requests)| std::cmp::Reverse(**requests));
-    counts.into_iter().map(|(name, requests)| json!({ "name": name, "requests": requests })).collect()
+    counts
+        .into_iter()
+        .map(|(name, requests)| json!({ "name": name, "requests": requests }))
+        .collect()
 }
 
 /// Names come from logs, so they are quoted, and never start a formula.
 fn csv_text(text: &str) -> String {
-    let safe = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text.to_string() };
+    let safe = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{text}")
+    } else {
+        text.to_string()
+    };
     if safe.contains([',', '"', '\n', '\r']) {
         return format!("\"{}\"", safe.replace('"', "\"\""));
     }
@@ -325,7 +397,10 @@ fn csv_text(text: &str) -> String {
 }
 
 fn local_time(ts: i64) -> DateTime<Local> {
-    Local.timestamp_opt(ts, 0).single().unwrap_or_else(Local::now)
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(Local::now)
 }
 
 fn dollars(micros: u64) -> f64 {

@@ -1,3 +1,4 @@
+use crate::aggregation::{connection_name, for_claude_code, is_qualified, label as model_label};
 use crate::config::{
     base_local_url, claude_desktop_dirs, claude_settings_path, codex_backup_path,
     codex_config_path, deepseek_config_path, dsh_home_dir, extract_host, gemini_env_path,
@@ -5,7 +6,6 @@ use crate::config::{
     trace_line, ProviderEntry, ProxyConfig, EXO_CLAUDE_DESKTOP_PROFILE_ID,
     EXO_CLAUDE_DESKTOP_PROFILE_NAME,
 };
-use crate::aggregation::{connection_name, for_claude_code, is_qualified, label as model_label};
 use axum::http::HeaderMap;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -158,7 +158,12 @@ fn codex_bundled_models(exe: &str) -> Option<Vec<Value>> {
         return None;
     }
     let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let models: Vec<Value> = val["models"].as_array()?.iter().filter(|m| m.is_object()).cloned().collect();
+    let models: Vec<Value> = val["models"]
+        .as_array()?
+        .iter()
+        .filter(|m| m.is_object())
+        .cloned()
+        .collect();
     (!models.is_empty()).then_some(models)
 }
 
@@ -326,7 +331,9 @@ fn write_codex_model_catalog(
     let entries: Vec<Value> = models
         .iter()
         .enumerate()
-        .map(|(i, slug)| build_codex_model_entry(&codex_template(&known, slug), slug, provider_name, i + 1))
+        .map(|(i, slug)| {
+            build_codex_model_entry(&codex_template(&known, slug), slug, provider_name, i + 1)
+        })
         .collect();
 
     let body = serde_json::to_string_pretty(&json!({ "models": entries }))
@@ -707,7 +714,7 @@ fn opencode_overrides() -> Result<std::collections::HashMap<String, OpenCodeOver
         Err(e) => return Err(format!("Cannot read opencode-overrides.json: {e}")),
     };
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|e| format!("Cannot parse opencode-overrides.json: {e}"))
+        .map_err(|e| format!("Cannot parse opencode-overrides.json: {e}"))
 }
 
 fn merge_model_fields(
@@ -738,7 +745,10 @@ fn opencode_model(id: &str, v2: bool) -> Value {
         entry["capabilities"] = json!({ "reasoning": { "supported": true, "effort": levels } });
     } else {
         entry["reasoning"] = json!(true);
-        entry["variants"] = levels.iter().map(|l| (l.to_string(), json!({ "reasoningEffort": l }))).collect();
+        entry["variants"] = levels
+            .iter()
+            .map(|l| (l.to_string(), json!({ "reasoningEffort": l })))
+            .collect();
     }
     entry
 }
@@ -823,15 +833,24 @@ pub fn wire_opencode(
             let qualified = crate::aggregation::parse(id);
             let (owner, slug) = qualified.unwrap_or((&pid, id));
             let overrides = all_overrides.get(owner).unwrap_or(&empty);
-            let fields = if section == "providers" { &overrides.models } else { &overrides.legacy_models };
-            let generated = || opencode_model(id,section == "providers").as_object().unwrap().clone();
+            let fields = if section == "providers" {
+                &overrides.models
+            } else {
+                &overrides.legacy_models
+            };
+            let generated = || {
+                opencode_model(id, section == "providers")
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            };
             let mut model = match catalog.remove(id).filter(|_| same || qualified.is_some()) {
                 Some(Value::Object(model)) if model.keys().any(|key| key != "name") => model,
                 Some(Value::Object(old)) => {
                     let mut model = generated();
                     model.extend(old);
                     model
-                },
+                }
                 Some(_) => {
                     return Err(format!(
                         "Expected an object for model '{id}' in opencode.json"
@@ -2228,7 +2247,10 @@ fn use_gemini_api_key() -> Result<(), String> {
     };
     let mut settings = crate::app_settings::merge::parse_json(&text)
         .map_err(|e| format!("Exo can't change {}: {e}.", path.display()))?;
-    let auth = crate::harnesses::ensure_obj(crate::harnesses::ensure_obj(&mut settings, "security"), "auth");
+    let auth = crate::harnesses::ensure_obj(
+        crate::harnesses::ensure_obj(&mut settings, "security"),
+        "auth",
+    );
     auth.insert("selectedType".to_string(), json!("gemini-api-key"));
     crate::harnesses::write_json_obj(&path, &settings)
 }
@@ -2400,7 +2422,10 @@ fn update_dsh_cordis_patch(
         for m in harness_models {
             let q = yaml_quote(m);
             let name = yaml_quote(&model_label(m));
-            pi_block.push_str(&format!("\n          - id: {}\n            name: {}", q, name));
+            pi_block.push_str(&format!(
+                "\n          - id: {}\n            name: {}",
+                q, name
+            ));
         }
     }
     new_blocks.push(pi_block);
@@ -2571,12 +2596,22 @@ mod codex_template_tests {
         let plain = json!({"slug":"gpt-old","visibility":"list","supported_in_api":true,"tool_mode":null,"use_responses_lite":false,"supports_search_tool":true});
         let known = [special.clone(), plain];
         assert_eq!(codex_template(&known, "exo/one/gpt-new"), special);
-        for slug in ["exo/two/claude-sonnet-5-6", "deepseek-v4", "exo/one/org/other:free"] {
+        for slug in [
+            "exo/two/claude-sonnet-5-6",
+            "deepseek-v4",
+            "exo/one/org/other:free",
+        ] {
             let got = codex_template(&known, slug);
-            assert_eq!((&got["slug"], &got["supports_search_tool"]), (&json!("gpt-old"), &json!(false)));
+            assert_eq!(
+                (&got["slug"], &got["supports_search_tool"]),
+                (&json!("gpt-old"), &json!(false))
+            );
         }
         // A Codex that only knows special models still gives a usable description.
         let got = codex_template(&known[..1], "deepseek-v4");
-        assert!(got.get("tool_mode").is_none() && got["use_responses_lite"] == false, "{got}");
+        assert!(
+            got.get("tool_mode").is_none() && got["use_responses_lite"] == false,
+            "{got}"
+        );
     }
 }

@@ -644,7 +644,10 @@ fn read_patiently(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// Moves damaged settings out of the way, so they can still be repaired by hand.
 fn set_aside(path: &std::path::Path) -> std::io::Result<PathBuf> {
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let aside = data_dir().join(format!("proxy_config.damaged-{stamp}-{}.json", uuid::Uuid::new_v4().simple()));
+    let aside = data_dir().join(format!(
+        "proxy_config.damaged-{stamp}-{}.json",
+        uuid::Uuid::new_v4().simple()
+    ));
     fs::rename(path, &aside).or_else(|_| fs::copy(path, &aside).map(|_| ()))?;
     Ok(aside)
 }
@@ -658,23 +661,50 @@ fn read_config() -> ProxyConfig {
         }
         raw => raw,
     };
-    if let Some((raw, cfg)) = raw.as_ref().ok().and_then(|raw| Some((raw, parse_config(raw)?))) {
+    if let Some((raw, cfg)) = raw
+        .as_ref()
+        .ok()
+        .and_then(|raw| Some((raw, parse_config(raw)?)))
+    {
         if fs::read(backup_path()).ok().as_ref() != Some(raw) {
             let _ = atomic_write_file(&backup_path(), raw);
         }
         return cfg;
     }
 
-    let backup = fs::read(backup_path()).ok().and_then(|raw| parse_config(&raw));
+    let backup = fs::read(backup_path())
+        .ok()
+        .and_then(|raw| parse_config(&raw));
     let (problem, safe) = match raw {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("Your settings file was missing.".to_string(), true),
-        Err(e) => (format!("Exo couldn't read {}: {e}.", path.display()), backup.is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ("Your settings file was missing.".to_string(), true)
+        }
+        Err(e) => (
+            format!("Exo couldn't read {}: {e}.", path.display()),
+            backup.is_some(),
+        ),
         Ok(_) => match set_aside(&path) {
-            Ok(aside) => (format!("Your settings file was damaged. It is kept as {}.", aside.display()), true),
-            Err(e) => (format!("Your settings file {} is damaged and couldn't be moved: {e}.", path.display()), backup.is_some()),
+            Ok(aside) => (
+                format!(
+                    "Your settings file was damaged. It is kept as {}.",
+                    aside.display()
+                ),
+                true,
+            ),
+            Err(e) => (
+                format!(
+                    "Your settings file {} is damaged and couldn't be moved: {e}.",
+                    path.display()
+                ),
+                backup.is_some(),
+            ),
         },
     };
-    let used = if backup.is_some() { "Exo is using the last good copy." } else { "Exo started with default settings." };
+    let used = if backup.is_some() {
+        "Exo is using the last good copy."
+    } else {
+        "Exo started with default settings."
+    };
     let notice = format!("{problem} {used}");
     trace_line(&format!("SETTINGS        | {notice}"));
     if !safe {
@@ -766,7 +796,9 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
 pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
     let saved = write_config(cfg);
     let problem = saved.as_ref().err().map(|e| {
-        format!("Exo couldn't save your settings, so the last change will be lost when it closes. {e}")
+        format!(
+            "Exo couldn't save your settings, so the last change will be lost when it closes. {e}"
+        )
     });
     if let Some(problem) = &problem {
         trace_line(&format!("SETTINGS        | {problem}"));
@@ -1352,63 +1384,87 @@ mod damaged_settings_tests {
 
     #[test]
     fn a_damaged_settings_file_never_loses_providers() {
-        isolated_at("config::damaged_settings_tests::a_damaged_settings_file_never_loses_providers", || {
-            for damage in ["", "{ \"providers\": {", "\0\0\0\0", "{\"providers\":\"not a list\"}"] {
-                fresh_profile();
-                with_provider();
-                fs::write(config_path(), damage).unwrap();
-                for start in 1..=2 {
-                    let cfg = load_config();
-                    assert_eq!(cfg.providers["mine"].keys, ["fixture-only"], "{damage:?}, start {start}");
-                    save_config(&cfg).unwrap();
+        isolated_at(
+            "config::damaged_settings_tests::a_damaged_settings_file_never_loses_providers",
+            || {
+                for damage in [
+                    "",
+                    "{ \"providers\": {",
+                    "\0\0\0\0",
+                    "{\"providers\":\"not a list\"}",
+                ] {
+                    fresh_profile();
+                    with_provider();
+                    fs::write(config_path(), damage).unwrap();
+                    for start in 1..=2 {
+                        let cfg = load_config();
+                        assert_eq!(
+                            cfg.providers["mine"].keys,
+                            ["fixture-only"],
+                            "{damage:?}, start {start}"
+                        );
+                        save_config(&cfg).unwrap();
+                    }
+                    assert_eq!(kept_aside(), [damage]);
                 }
-                assert_eq!(kept_aside(), [damage]);
-            }
-        });
+            },
+        );
     }
 
     #[test]
     fn a_damaged_file_without_a_backup_is_kept() {
-        isolated_at("config::damaged_settings_tests::a_damaged_file_without_a_backup_is_kept", || {
-            fresh_profile();
-            fs::create_dir_all(data_dir()).unwrap();
-            let damaged = "{ \"providers\": { \"mine\": { \"api_key\": \"fixture-only\"";
-            fs::write(config_path(), damaged).unwrap();
-            assert!(!load_config().providers.is_empty());
-            load_config();
-            assert_eq!(kept_aside(), [damaged]);
-        });
+        isolated_at(
+            "config::damaged_settings_tests::a_damaged_file_without_a_backup_is_kept",
+            || {
+                fresh_profile();
+                fs::create_dir_all(data_dir()).unwrap();
+                let damaged = "{ \"providers\": { \"mine\": { \"api_key\": \"fixture-only\"";
+                fs::write(config_path(), damaged).unwrap();
+                assert!(!load_config().providers.is_empty());
+                load_config();
+                assert_eq!(kept_aside(), [damaged]);
+            },
+        );
     }
 
     #[test]
     fn settings_that_cant_be_read_are_not_replaced() {
-        isolated_at("config::damaged_settings_tests::settings_that_cant_be_read_are_not_replaced", || {
-            for has_backup in [true, false] {
-                fresh_profile();
-                with_provider();
-                if !has_backup {
-                    fs::remove_file(backup_path()).unwrap();
+        isolated_at(
+            "config::damaged_settings_tests::settings_that_cant_be_read_are_not_replaced",
+            || {
+                for has_backup in [true, false] {
+                    fresh_profile();
+                    with_provider();
+                    if !has_backup {
+                        fs::remove_file(backup_path()).unwrap();
+                    }
+                    let locked = lock(&config_path());
+                    let cfg = load_config();
+                    drop(locked);
+                    unlock(&config_path());
+                    assert!(settings_notice().is_some());
+                    assert_eq!(cfg.providers.contains_key("mine"), has_backup);
+                    assert_eq!(save_config(&cfg).is_ok(), has_backup);
+                    assert!(fs::read_to_string(config_path())
+                        .unwrap()
+                        .contains("fixture-only"));
+                    // Everything is normal again once the file can be read.
+                    assert!(load_config().providers.contains_key("mine"));
+                    assert_eq!(settings_notice(), None);
+                    save_config(&cfg).unwrap();
                 }
-                let locked = lock(&config_path());
-                let cfg = load_config();
-                drop(locked);
-                unlock(&config_path());
-                assert!(settings_notice().is_some());
-                assert_eq!(cfg.providers.contains_key("mine"), has_backup);
-                assert_eq!(save_config(&cfg).is_ok(), has_backup);
-                assert!(fs::read_to_string(config_path()).unwrap().contains("fixture-only"));
-                // Everything is normal again once the file can be read.
-                assert!(load_config().providers.contains_key("mine"));
-                assert_eq!(settings_notice(), None);
-                save_config(&cfg).unwrap();
-            }
-        });
+            },
+        );
     }
 
     #[cfg(windows)]
     fn lock(path: &std::path::Path) -> fs::File {
         use std::os::windows::fs::OpenOptionsExt;
-        OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
     }
     #[cfg(windows)]
     fn unlock(_: &std::path::Path) {}
@@ -1426,14 +1482,19 @@ mod damaged_settings_tests {
 
     #[test]
     fn a_removed_provider_stays_removed() {
-        isolated_at("config::damaged_settings_tests::a_removed_provider_stays_removed", || {
-            fresh_profile();
-            let mut cfg = with_provider();
-            cfg.providers.remove("mine");
-            save_config(&cfg).unwrap();
-            fs::write(config_path(), "{").unwrap();
-            assert!(!load_config().providers.contains_key("mine"));
-            assert!(!fs::read_to_string(backup_path()).unwrap().contains("fixture-only"));
-        });
+        isolated_at(
+            "config::damaged_settings_tests::a_removed_provider_stays_removed",
+            || {
+                fresh_profile();
+                let mut cfg = with_provider();
+                cfg.providers.remove("mine");
+                save_config(&cfg).unwrap();
+                fs::write(config_path(), "{").unwrap();
+                assert!(!load_config().providers.contains_key("mine"));
+                assert!(!fs::read_to_string(backup_path())
+                    .unwrap()
+                    .contains("fixture-only"));
+            },
+        );
     }
 }

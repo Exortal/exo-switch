@@ -2,8 +2,8 @@
 //! models there are, so its settings only hold an address. That address is b3 code's
 //! own (`/p/<provider>/b3code/v1`), so Exo knows who is asking.
 
-use crate::config::{atomic_write_file, base_local_url, home_dir};
 use crate::app_settings::merge;
+use crate::config::{atomic_write_file, base_local_url, home_dir};
 use crate::proxy::AppState;
 use crate::{aggregation, app_settings, wire};
 use axum::body::Bytes;
@@ -43,21 +43,31 @@ fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub fn settings_paths() -> Vec<PathBuf> {
-    data_dirs().iter().map(|dir| dir.join("userdata").join("settings.json")).collect()
+    data_dirs()
+        .iter()
+        .map(|dir| dir.join("userdata").join("settings.json"))
+        .collect()
 }
 
-fn object<'a>(parent: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Map<String, Value>, String> {
+fn object<'a>(
+    parent: &'a mut Map<String, Value>,
+    key: &str,
+) -> Result<&'a mut Map<String, Value>, String> {
     parent
         .entry(key)
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or_else(|| format!("Nothing was changed. \"{key}\" in b3 code's settings isn't an object."))
+        .ok_or_else(|| {
+            format!("Nothing was changed. \"{key}\" in b3 code's settings isn't an object.")
+        })
 }
 
 /// Points b3 code at Exo in every data folder it has.
 pub fn wire(pid: &str) -> Result<(), String> {
     let address = format!("{}/p/{pid}/{APP}/v1", base_local_url());
-    settings_paths().iter().try_for_each(|path| wire_file(path, &address))
+    settings_paths()
+        .iter()
+        .try_for_each(|path| wire_file(path, &address))
 }
 
 fn wire_file(path: &Path, address: &str) -> Result<(), String> {
@@ -81,8 +91,17 @@ fn wire_file(path: &Path, address: &str) -> Result<(), String> {
 
 /// Removes the entry if it still points at Exo.
 pub fn strip(settings: &mut Map<String, Value>, is_exo: impl Fn(&str) -> bool) {
-    let Some(all) = settings.get_mut("providerInstances").and_then(Value::as_object_mut) else { return };
-    if all.get(INSTANCE).and_then(|e| e["config"]["baseUrl"].as_str()).is_some_and(is_exo) {
+    let Some(all) = settings
+        .get_mut("providerInstances")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if all
+        .get(INSTANCE)
+        .and_then(|e| e["config"]["baseUrl"].as_str())
+        .is_some_and(is_exo)
+    {
         all.shift_remove(INSTANCE);
         if all.is_empty() {
             settings.shift_remove("providerInstances");
@@ -91,7 +110,10 @@ pub fn strip(settings: &mut Map<String, Value>, is_exo: impl Fn(&str) -> bool) {
 }
 
 pub fn is_asking(uri: &Uri) -> bool {
-    uri.path().strip_prefix("/p/").and_then(|rest| rest.split('/').nth(1)) == Some(APP)
+    uri.path()
+        .strip_prefix("/p/")
+        .and_then(|rest| rest.split('/').nth(1))
+        == Some(APP)
 }
 
 /// Like the plain route, but the list of models is the one picked for b3 code.
@@ -105,7 +127,11 @@ pub async fn route(
 ) -> Response {
     let picked = app_settings::models(APP);
     if method == Method::GET && subpath.trim_matches('/') == "models" && !picked.is_empty() {
-        return Json(aggregation::app_model_list(&state.config_snapshot(), &picked)).into_response();
+        return Json(aggregation::app_model_list(
+            &state.config_snapshot(),
+            &picked,
+        ))
+        .into_response();
     }
     wire::serve(state, Some(pid), subpath, method, uri, headers, body).await
 }

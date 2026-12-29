@@ -27,11 +27,11 @@ use query::local_start_of_day;
 
 use crate::config::data_dir;
 use buckets::build_buckets;
-use prices::{Book, Price, Tokens};
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone,
     Timelike,
 };
+use prices::{Book, Price, Tokens};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -74,8 +74,20 @@ pub const ZCODE: u8 = 12;
 pub const OTHER: u8 = 13;
 
 const SOURCES: [&str; 14] = [
-    "Exo Proxy", "Codex", "Claude", "Gemini", "OpenCode", "DeepSeek", "Pi", "Oh My Pi",
-    "Kimi Code", "Grok Build", "MCode", "Antigravity", "ZCode", "Other apps",
+    "Exo Proxy",
+    "Codex",
+    "Claude",
+    "Gemini",
+    "OpenCode",
+    "DeepSeek",
+    "Pi",
+    "Oh My Pi",
+    "Kimi Code",
+    "Grok Build",
+    "MCode",
+    "Antigravity",
+    "ZCode",
+    "Other apps",
 ];
 
 fn source_name(id: u8) -> &'static str {
@@ -293,7 +305,9 @@ impl UsageSyncStore {
         let mut parsed_updates: Vec<(PathBuf, u64, u64, Vec<RawParsedEvent>)> = Vec::new();
         let mut files_scanned = 0usize;
         for (path, read) in apps::log_files() {
-            let Some((mtime, len)) = apps::signature(&path) else { continue };
+            let Some((mtime, len)) = apps::signature(&path) else {
+                continue;
+            };
             if !active_paths.insert(path.clone()) {
                 continue;
             }
@@ -349,7 +363,10 @@ impl UsageSyncStore {
                 );
             }
 
-            let everything = guard.file_cache.values().flat_map(|c| c.events.iter().copied());
+            let everything = guard
+                .file_cache
+                .values()
+                .flat_map(|c| c.events.iter().copied());
             let mut merged = merge::without_repeats(everything.collect(), &guard.models);
             merged.sort_unstable_by_key(|e| std::cmp::Reverse(e.ts));
             merged.shrink_to_fit();

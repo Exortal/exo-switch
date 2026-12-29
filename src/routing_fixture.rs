@@ -68,7 +68,10 @@ fn check_opencode_wiring() {
     assert_eq!(v2["settings"]["timeout"], 10000);
     assert_eq!(v2["settings"]["apiKey"], "exo-local-key");
     let levels = ["low", "medium", "high"];
-    assert_eq!(v2["models"], json!({(model): {"name": model, "capabilities": {"reasoning": {"supported": true, "effort": levels}}}}));
+    assert_eq!(
+        v2["models"],
+        json!({(model): {"name": model, "capabilities": {"reasoning": {"supported": true, "effort": levels}}}})
+    );
     let v1 = &saved["provider"]["exoproxy"]["models"][model];
     assert_eq!(v1["variants"]["high"], json!({"reasoningEffort": "high"}));
     assert_eq!(saved["model"], format!("exoproxy/{model}"));
@@ -382,15 +385,21 @@ async fn check_cut_streams_are_not_whole() {
         let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
         let late = v["model"] == "late";
         let stream = cut_stream(first, late.then_some(text));
-        ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream)).into_response()
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+            .into_response()
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
     let provider = |protocol: &str| json!({"name":protocol,"base_url":format!("http://{addr}/v1"),"protocol":protocol,"keys":["fixture"]});
     let state = AppState::new(
-        serde_json::from_value(json!({"default_provider":"r","max_retries":1,"notify_luna":false,
-            "providers":{"r":provider("responses"),"c":provider("chat_completions")}}))
+        serde_json::from_value(
+            json!({"default_provider":"r","max_retries":1,"notify_luna":false,
+            "providers":{"r":provider("responses"),"c":provider("chat_completions")}}),
+        )
         .unwrap(),
     );
     for (pid, sub, model) in [
@@ -409,8 +418,12 @@ async fn check_cut_streams_are_not_whole() {
             Bytes::from(json!({"model":model,"stream":true,"input":"x","messages":[{"role":"user","content":"x"}]}).to_string()),
         )
         .await;
-        let whole = res.status() == StatusCode::OK && to_bytes(res.into_body(), 1 << 18).await.is_ok();
-        assert!(!whole, "{sub} {model}: a cut stream ended as if it were whole");
+        let whole =
+            res.status() == StatusCode::OK && to_bytes(res.into_body(), 1 << 18).await.is_ok();
+        assert!(
+            !whole,
+            "{sub} {model}: a cut stream ended as if it were whole"
+        );
         assert_eq!(
             state.failed_requests.load(Ordering::Relaxed),
             failed + 1,

@@ -18,17 +18,25 @@ fn markdown_files(dir: &Path, depth: usize) -> usize {
         .map(|e| match e.file_type() {
             Ok(kind) if kind.is_dir() && depth > 0 => markdown_files(&e.path(), depth - 1),
             Ok(kind) if kind.is_dir() => 0,
-            _ => usize::from(e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("md"))),
+            _ => usize::from(
+                e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("md")),
+            ),
         })
         .sum()
 }
 
 /// Claude Code's hooks, over all events.
 fn hooks(draft: &mut Draft) -> Result<usize, String> {
-    let text = draft.read(&app_dir("claude").join("settings.json"), Format::Json)?.unwrap_or_default();
+    let text = draft
+        .read(&app_dir("claude").join("settings.json"), Format::Json)?
+        .unwrap_or_default();
     let doc = parse_json(&text).unwrap_or_default();
     let events = doc.get("hooks").and_then(Value::as_object);
-    Ok(events.map_or(0, |all| all.values().filter_map(Value::as_array).map(Vec::len).sum()))
+    Ok(events.map_or(0, |all| {
+        all.values().filter_map(Value::as_array).map(Vec::len).sum()
+    }))
 }
 
 fn count(draft: &mut Draft, app: &str) -> Result<Value, String> {

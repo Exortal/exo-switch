@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::config::{data_dir, normalize_base_url, resolve_active_provider, resolve_provider_display_name, ProviderEntry};
+use crate::config::{
+    data_dir, normalize_base_url, resolve_active_provider, resolve_provider_display_name,
+    ProviderEntry,
+};
 use crate::proxy::AppState;
 
 const KEEP: usize = 200;
@@ -50,13 +53,19 @@ pub struct Pace {
 impl Pace {
     /// Checks in the background need all the answers, but not in a hurry.
     fn unhurried() -> Self {
-        Self { prompts: PROMPTS, one_by_one: true }
+        Self {
+            prompts: PROMPTS,
+            one_by_one: true,
+        }
     }
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Self { prompts: PROMPTS, one_by_one: false }
+        Self {
+            prompts: PROMPTS,
+            one_by_one: false,
+        }
     }
 }
 
@@ -72,7 +81,12 @@ pub struct AutoVerify {
 
 impl Default for AutoVerify {
     fn default() -> Self {
-        Self { enabled: false, hours: 24, on_switch: true, watch: Vec::new() }
+        Self {
+            enabled: false,
+            hours: 24,
+            on_switch: true,
+            watch: Vec::new(),
+        }
     }
 }
 
@@ -80,7 +94,8 @@ impl AutoVerify {
     pub fn tidy(mut self, knows: impl Fn(&str) -> bool) -> Self {
         self.hours = self.hours.clamp(1, 24 * 30);
         let mut had = HashSet::new();
-        self.watch.retain(|t| !t.model.trim().is_empty() && knows(&t.pid) && had.insert(t.clone()));
+        self.watch
+            .retain(|t| !t.model.trim().is_empty() && knows(&t.pid) && had.insert(t.clone()));
         self.watch.truncate(20);
         self
     }
@@ -172,7 +187,10 @@ fn hub() -> MutexGuard<'static, Hub> {
     static H: OnceLock<Mutex<Hub>> = OnceLock::new();
     H.get_or_init(|| {
         Mutex::new(Hub {
-            engine: Engine { state: "none", ..Default::default() },
+            engine: Engine {
+                state: "none",
+                ..Default::default()
+            },
             queue: VecDeque::new(),
             run: None,
             ask: None,
@@ -254,7 +272,10 @@ fn engine_json(e: &Engine, models: bool) -> Value {
 
 /// EXO_DUBIAS_DATA can name a folder with `unified_bank.json` and `shared_detector.bin`, or another download address.
 fn own_data() -> Option<String> {
-    std::env::var("EXO_DUBIAS_DATA").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    std::env::var("EXO_DUBIAS_DATA")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 fn local_data() -> Option<String> {
     own_data().filter(|v| !v.starts_with("http"))
@@ -263,7 +284,12 @@ fn local_data() -> Option<String> {
 fn sources() -> Vec<String> {
     match own_data() {
         Some(one) => vec![one],
-        None => lmfpd::DEFAULT_DATA_URLS.iter().copied().chain(["https://cdn.jsdelivr.net/npm/lmfpd-data@latest/"]).map(String::from).collect(),
+        None => lmfpd::DEFAULT_DATA_URLS
+            .iter()
+            .copied()
+            .chain(["https://cdn.jsdelivr.net/npm/lmfpd-data@latest/"])
+            .map(String::from)
+            .collect(),
     }
 }
 
@@ -293,14 +319,21 @@ fn read_models() -> Option<(String, Vec<Value>)> {
         family_name: String,
     }
     let v: Bank = serde_json::from_slice(&bundle).ok()?;
-    let models = v.models.iter().map(|m| json!({ "id": m.id, "name": m.display_name, "family": m.family_name })).collect();
+    let models = v
+        .models
+        .iter()
+        .map(|m| json!({ "id": m.id, "name": m.display_name, "family": m.family_name }))
+        .collect();
     Some((v.built_at, models))
 }
 
 /// Loads the detector, downloading it first when needed. `fresh` asks for the newest data now.
 async fn load(state: &Arc<AppState>, fresh: bool) -> Result<Arc<Detector>, String> {
     static LOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    let _guard = LOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    let _guard = LOAD_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     {
         let mut h = hub();
         h.engine.state = "loading";
@@ -312,8 +345,15 @@ async fn load(state: &Arc<AppState>, fresh: bool) -> Result<Arc<Detector>, Strin
         let old = cache.with_extension("old");
         let had = fresh && local_data().is_none() && std::fs::rename(&cache, &old).is_ok();
         let options = match local_data() {
-            Some(_) => LoadOptions { sources: sources(), ..Default::default() },
-            None => LoadOptions { sources: sources(), cache: cache.clone(), ..Default::default() },
+            Some(_) => LoadOptions {
+                sources: sources(),
+                ..Default::default()
+            },
+            None => LoadOptions {
+                sources: sources(),
+                cache: cache.clone(),
+                ..Default::default()
+            },
         };
         let mut got = Detector::load(&options).map_err(|e| e.to_string());
         if had {
@@ -340,7 +380,9 @@ async fn load(state: &Arc<AppState>, fresh: bool) -> Result<Arc<Detector>, Strin
             }
             Err(e) => {
                 h.engine.state = "error";
-                h.engine.error = "The fingerprint data could not be downloaded. Check your internet connection.".into();
+                h.engine.error =
+                    "The fingerprint data could not be downloaded. Check your internet connection."
+                        .into();
                 eprintln!("[dubias] {e}");
                 Err(h.engine.error.clone())
             }
@@ -373,8 +415,12 @@ impl Usage {
     /// Takes whichever counts this piece holds; the three API styles name them differently.
     fn read(&mut self, u: &Value) {
         let n = |v: &Value| v.as_u64().filter(|n| *n > 0);
-        self.input = n(&u["input_tokens"]).or(n(&u["prompt_tokens"])).unwrap_or(self.input);
-        self.output = n(&u["output_tokens"]).or(n(&u["completion_tokens"])).unwrap_or(self.output);
+        self.input = n(&u["input_tokens"])
+            .or(n(&u["prompt_tokens"]))
+            .unwrap_or(self.input);
+        self.output = n(&u["output_tokens"])
+            .or(n(&u["completion_tokens"]))
+            .unwrap_or(self.output);
         self.thinking = n(&u["output_tokens_details"]["reasoning_tokens"])
             .or(n(&u["completion_tokens_details"]["reasoning_tokens"]))
             .or(n(&u["output_tokens_details"]["thinking_tokens"]))
@@ -412,10 +458,8 @@ fn styles(pid: &str, entry: &ProviderEntry, model: &str) -> Vec<Api> {
     let p = entry.protocol.to_ascii_lowercase();
     let base = entry.base_url.to_ascii_lowercase();
     let m = model.trim().to_ascii_lowercase();
-    let is_claude = m.contains("claude")
-        || m.contains("sonnet")
-        || m.contains("opus")
-        || m.contains("haiku");
+    let is_claude =
+        m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku");
     let is_openai = m.contains("gpt")
         || m.contains("codex")
         || m.contains("astra")
@@ -469,16 +513,49 @@ async fn ask(
     stop: watch::Receiver<u64>,
     mut on_text: impl FnMut(&Reply) + Send,
 ) -> Result<Reply, String> {
-    let key = entry.keys.iter().map(|k| k.trim()).find(|k| !k.is_empty()).unwrap_or_default().to_string();
+    let key = entry
+        .keys
+        .iter()
+        .map(|k| k.trim())
+        .find(|k| !k.is_empty())
+        .unwrap_or_default()
+        .to_string();
     if key.is_empty() {
         return Err("This provider has no API key.".into());
     }
     let mut why = String::new();
     for api in styles(pid, entry, model) {
-        let mut got = ask_as(state, api, entry, &key, model, prompt, max, &extra, stop.clone(), &mut on_text).await;
+        let mut got = ask_as(
+            state,
+            api,
+            entry,
+            &key,
+            model,
+            prompt,
+            max,
+            &extra,
+            stop.clone(),
+            &mut on_text,
+        )
+        .await;
         // Some relays refuse the extra fields: ask once more without them.
-        if extra.details && matches!(&got, Err(Fail::Style(e)) if e.starts_with("HTTP 400") || e.starts_with("HTTP 422")) {
-            got = ask_as(state, api, entry, &key, model, prompt, max, &Extra::default(), stop.clone(), &mut on_text).await.map(|r| Reply { plain: true, ..r });
+        if extra.details
+            && matches!(&got, Err(Fail::Style(e)) if e.starts_with("HTTP 400") || e.starts_with("HTTP 422"))
+        {
+            got = ask_as(
+                state,
+                api,
+                entry,
+                &key,
+                model,
+                prompt,
+                max,
+                &Extra::default(),
+                stop.clone(),
+                &mut on_text,
+            )
+            .await
+            .map(|r| Reply { plain: true, ..r });
         }
         match got {
             Ok(r) => {
@@ -506,7 +583,11 @@ async fn ask(
 }
 
 fn clean(e: &str, key: &str) -> String {
-    let e = if key.len() >= 6 { e.replace(key, "[key]") } else { e.to_string() };
+    let e = if key.len() >= 6 {
+        e.replace(key, "[key]")
+    } else {
+        e.to_string()
+    };
     let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
     e.chars().take(240).collect()
 }
@@ -527,9 +608,18 @@ async fn ask_as(
     let base = normalize_base_url(&entry.base_url);
     let messages = json!([{ "role": "user", "content": prompt }]);
     let (path, mut body) = match api {
-        Api::Responses => ("responses", json!({ "model": model, "input": messages, "stream": true, "store": false })),
-        Api::Chat => ("chat/completions", json!({ "model": model, "messages": messages, "stream": true })),
-        Api::Messages => ("messages", json!({ "model": model, "messages": messages, "max_tokens": max, "stream": true })),
+        Api::Responses => (
+            "responses",
+            json!({ "model": model, "input": messages, "stream": true, "store": false }),
+        ),
+        Api::Chat => (
+            "chat/completions",
+            json!({ "model": model, "messages": messages, "stream": true }),
+        ),
+        Api::Messages => (
+            "messages",
+            json!({ "model": model, "messages": messages, "max_tokens": max, "stream": true }),
+        ),
     };
     if extra.details {
         let effort = extra.effort.as_str();
@@ -555,7 +645,12 @@ async fn ask_as(
     }
     let headers = crate::probe::relay_headers(entry, &format!("{base}/{path}"), key, true);
     let began = Instant::now();
-    let send = state.client.post(format!("{base}/{path}")).headers(headers).json(&body).send();
+    let send = state
+        .client
+        .post(format!("{base}/{path}"))
+        .headers(headers)
+        .json(&body)
+        .send();
     let res = tokio::select! {
         _ = stop.changed() => return Err(Fail::Stopped),
         r = tokio::time::timeout(FIRST_BYTE, send) => match r {
@@ -566,9 +661,19 @@ async fn ask_as(
     };
     let code = res.status().as_u16();
     if !res.status().is_success() {
-        let text = tokio::time::timeout(Duration::from_secs(20), res.text()).await.ok().and_then(Result::ok).unwrap_or_default();
-        let said = serde_json::from_str::<Value>(&text).ok().and_then(|v| error_text(&v)).unwrap_or_default();
-        let e = format!("HTTP {code}{}{said}", if said.is_empty() { "" } else { ": " });
+        let text = tokio::time::timeout(Duration::from_secs(20), res.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let said = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| error_text(&v))
+            .unwrap_or_default();
+        let e = format!(
+            "HTTP {code}{}{said}",
+            if said.is_empty() { "" } else { ": " }
+        );
         let said_low = said.to_ascii_lowercase();
         let style_forbidden = code == 403
             && (said_low.contains("/messages")
@@ -578,11 +683,13 @@ async fn ask_as(
                 || said_low.contains("endpoint")
                 || said_low.contains("protocol"));
         // A key, limit or balance problem is the same in every style; endpoint-specific 403s are not.
-        return Err(if matches!(code, 401 | 402 | 429) || (code == 403 && !style_forbidden) {
-            Fail::Final(e)
-        } else {
-            Fail::Style(e)
-        });
+        return Err(
+            if matches!(code, 401 | 402 | 429) || (code == 403 && !style_forbidden) {
+                Fail::Final(e)
+            } else {
+                Fail::Style(e)
+            },
+        );
     }
     let mut out = Reply::default();
     let mut stream = res.bytes_stream();
@@ -630,13 +737,17 @@ async fn ask_as(
     }
     if !sse {
         // Some relays ignore `stream` and send the whole answer.
-        let v: Value = serde_json::from_slice(&whole).map_err(|_| Fail::Style("The answer was not in a known format.".into()))?;
+        let v: Value = serde_json::from_slice(&whole)
+            .map_err(|_| Fail::Style("The answer was not in a known format.".into()))?;
         if let Some(e) = error_text(&v) {
             return Err(Fail::Style(e));
         }
         out.reported = v["model"].as_str().unwrap_or_default().to_string();
         out.text = whole_text(&v);
-        out.thinking = v["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or_default().to_string();
+        out.thinking = v["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         out.usage.read(&v["usage"]);
         on_text(&out);
     }
@@ -648,16 +759,34 @@ async fn ask_as(
 
 fn error_text(v: &Value) -> Option<String> {
     let e = v.get("error").filter(|e| !e.is_null())?;
-    Some(e["message"].as_str().or(e.as_str()).map(String::from).unwrap_or_else(|| e.to_string()))
+    Some(
+        e["message"]
+            .as_str()
+            .or(e.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| e.to_string()),
+    )
 }
 
 fn whole_text(v: &Value) -> String {
-    let join = |a: &Value| a.as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect::<String>();
+    let join = |a: &Value| {
+        a.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<String>()
+    };
     if let Some(s) = v["choices"][0]["message"]["content"].as_str() {
         return s.to_string();
     }
     if v["output"].is_array() {
-        return v["output"].as_array().into_iter().flatten().filter(|o| o["type"] == "message").map(|o| join(&o["content"])).collect();
+        return v["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| o["type"] == "message")
+            .map(|o| join(&o["content"]))
+            .collect();
     }
     join(&v["content"])
 }
@@ -668,23 +797,36 @@ fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
         out.done = true;
         return Ok(());
     }
-    let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return Ok(());
+    };
     if let Some(e) = error_text(&v).or_else(|| error_text(&v["response"])) {
         return Err(e);
     }
     out.usage.read(&v["usage"]);
     out.usage.read(&v["response"]["usage"]);
     out.usage.read(&v["message"]["usage"]);
-    let name = |v: &Value| v["model"].as_str().filter(|m| !m.is_empty()).map(String::from);
+    let name = |v: &Value| {
+        v["model"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(String::from)
+    };
     match api {
         Api::Responses => {
             if let Some(m) = name(&v["response"]) {
                 out.reported = m;
             }
             match v["type"].as_str().unwrap_or_default() {
-                "response.output_text.delta" => out.text.push_str(v["delta"].as_str().unwrap_or_default()),
-                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => out.thinking.push_str(v["delta"].as_str().unwrap_or_default()),
-                "response.reasoning_summary_part.added" if !out.thinking.is_empty() => out.thinking.push_str("\n\n"),
+                "response.output_text.delta" => {
+                    out.text.push_str(v["delta"].as_str().unwrap_or_default())
+                }
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => out
+                    .thinking
+                    .push_str(v["delta"].as_str().unwrap_or_default()),
+                "response.reasoning_summary_part.added" if !out.thinking.is_empty() => {
+                    out.thinking.push_str("\n\n")
+                }
                 "response.completed" | "response.done" | "response.incomplete" => {
                     if out.text.is_empty() {
                         out.text = whole_text(&v["response"]);
@@ -700,16 +842,24 @@ fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
                 out.reported = m;
             }
             let delta = &v["choices"][0]["delta"];
-            out.text.push_str(delta["content"].as_str().unwrap_or_default());
-            out.thinking.push_str(delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).unwrap_or_default());
+            out.text
+                .push_str(delta["content"].as_str().unwrap_or_default());
+            out.thinking.push_str(
+                delta["reasoning_content"]
+                    .as_str()
+                    .or(delta["reasoning"].as_str())
+                    .unwrap_or_default(),
+            );
         }
         Api::Messages => {
             if let Some(m) = name(&v["message"]) {
                 out.reported = m;
             }
             if v["type"] == "content_block_delta" {
-                out.text.push_str(v["delta"]["text"].as_str().unwrap_or_default());
-                out.thinking.push_str(v["delta"]["thinking"].as_str().unwrap_or_default());
+                out.text
+                    .push_str(v["delta"]["text"].as_str().unwrap_or_default());
+                out.thinking
+                    .push_str(v["delta"]["thinking"].as_str().unwrap_or_default());
             }
             out.done |= v["type"] == "message_stop";
         }
@@ -732,7 +882,22 @@ fn plain(name: &str) -> String {
 fn is_extra(rest: &str) -> bool {
     rest.split('-').filter(|w| !w.is_empty()).all(|w| {
         (w.len() >= 4 && w.bytes().all(|b| b.is_ascii_digit()))
-            || matches!(w, "latest" | "preview" | "thinking" | "reasoning" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "free" | "beta" | "exp")
+            || matches!(
+                w,
+                "latest"
+                    | "preview"
+                    | "thinking"
+                    | "reasoning"
+                    | "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "free"
+                    | "beta"
+                    | "exp"
+            )
     })
 }
 
@@ -740,15 +905,27 @@ fn is_extra(rest: &str) -> bool {
 fn find_id<'a>(ids: impl Iterator<Item = &'a str>, model: &str) -> Option<&'a str> {
     let want = plain(model);
     // Dubias keeps these two under one fingerprint, because they cannot be told apart.
-    let want = if want == "gpt-6-1-sol" { "gpt-6-astra".to_string() } else { want };
+    let want = if want == "gpt-6-1-sol" {
+        "gpt-6-astra".to_string()
+    } else {
+        want
+    };
     let mut best: Option<(&str, usize)> = None;
     for id in ids {
         let have = plain(id);
         if have == want {
             return Some(id);
         }
-        let (long, short) = if want.len() > have.len() { (&want, &have) } else { (&have, &want) };
-        if long.strip_prefix(short.as_str()).is_some_and(|r| r.starts_with('-') && is_extra(r)) && best.is_none_or(|b| short.len() > b.1) {
+        let (long, short) = if want.len() > have.len() {
+            (&want, &have)
+        } else {
+            (&have, &want)
+        };
+        if long
+            .strip_prefix(short.as_str())
+            .is_some_and(|r| r.starts_with('-') && is_extra(r))
+            && best.is_none_or(|b| short.len() > b.1)
+        {
             best = Some((id, short.len()));
         }
     }
@@ -762,12 +939,23 @@ struct Judged {
 }
 
 fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked: usize) -> Judged {
-    let say = |verdict, percent, note: String| Judged { verdict, percent, note };
+    let say = |verdict, percent, note: String| Judged {
+        verdict,
+        percent,
+        note,
+    };
     let Some(top) = all.first() else {
-        return say("unsure", None, match decision {
-            Decision::NotModel => "These numbers follow a pattern, as if a script wrote them and not a model.".into(),
-            _ => "The answers did not hold enough numbers to judge.".into(),
-        });
+        return say(
+            "unsure",
+            None,
+            match decision {
+                Decision::NotModel => {
+                    "These numbers follow a pattern, as if a script wrote them and not a model."
+                        .into()
+                }
+                _ => "The answers did not hold enough numbers to judge.".into(),
+            },
+        );
     };
     let Some(sure) = top.p else {
         if used == asked && asked < PROMPTS {
@@ -782,7 +970,14 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
         return say("unsure", None, format!("Only {used} of {asked} answers could be used. The closest match is {}, but that is not enough to be sure.", top.name));
     };
     let Some(id) = find_id(all.iter().map(|c| c.id.as_str()), model) else {
-        return say("unlisted", Some(sure), format!("Dubias has no fingerprint for {model} yet. The closest one it knows is {}.", top.name));
+        return say(
+            "unlisted",
+            Some(sure),
+            format!(
+                "Dubias has no fingerprint for {model} yet. The closest one it knows is {}.",
+                top.name
+            ),
+        );
     };
     let mine = all.iter().find(|c| c.id == id).unwrap_or(top);
     let p = mine.p.unwrap_or(0.0);
@@ -790,17 +985,37 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
         return say("real", Some(p), format!("The answers fit {}.", mine.name));
     }
     if top.id != id && sure >= SURE {
-        let more = if top.family == mine.family { "Same maker, different model." } else { "Different maker." };
-        return say("fake", Some(p), format!("The answers fit {} instead. {more}", top.name));
+        let more = if top.family == mine.family {
+            "Same maker, different model."
+        } else {
+            "Different maker."
+        };
+        return say(
+            "fake",
+            Some(p),
+            format!("The answers fit {} instead. {more}", top.name),
+        );
     }
-    say("unsure", Some(p), format!("Too close to call between {} and others. Run it again.", top.name))
+    say(
+        "unsure",
+        Some(p),
+        format!(
+            "Too close to call between {} and others. Run it again.",
+            top.name
+        ),
+    )
 }
 
 fn fill(r: &mut Record, a: &Analysis) {
     let all: Vec<Candidate> = a
         .results
         .iter()
-        .map(|c| Candidate { id: c.model.clone(), name: c.display_name.clone(), family: c.family_name.clone(), p: c.probability })
+        .map(|c| Candidate {
+            id: c.model.clone(),
+            name: c.display_name.clone(),
+            family: c.family_name.clone(),
+            p: c.probability,
+        })
         .collect();
     let j = judge(&r.model, a.decision, &all, a.used_outputs, r.samples.len());
     r.verdict = j.verdict.into();
@@ -808,7 +1023,12 @@ fn fill(r: &mut Record, a: &Analysis) {
     r.note = j.note;
     // Keep the best five, and the named model when it is further down.
     let named = find_id(all.iter().map(|c| c.id.as_str()), &r.model).map(String::from);
-    r.top = all.iter().enumerate().filter(|(i, c)| *i < 5 || Some(&c.id) == named.as_ref()).map(|(_, c)| c.clone()).collect();
+    r.top = all
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i < 5 || Some(&c.id) == named.as_ref())
+        .map(|(_, c)| c.clone())
+        .collect();
 }
 
 fn capped(text: &str, expected: u64) -> Vec<u32> {
@@ -833,7 +1053,10 @@ pub fn enqueue(state: &Arc<AppState>, targets: Vec<Target>, auto: bool, pace: Pa
         let idle = h.queue.is_empty() && h.run.is_none();
         for t in targets {
             let same = |r: &Record| r.pid == t.pid && r.model == t.model;
-            if h.queue.iter().any(|q| q.0 == t) || h.run.as_ref().is_some_and(same) || h.queue.len() >= 60 {
+            if h.queue.iter().any(|q| q.0 == t)
+                || h.run.as_ref().is_some_and(same)
+                || h.queue.len() >= 60
+            {
                 continue;
             }
             h.queue.push_back((t, auto, pace));
@@ -899,7 +1122,9 @@ async fn work(state: Arc<AppState>) {
         if stop.has_changed().unwrap_or(false) {
             continue;
         }
-        let (Some(d), Some(entry)) = (detector.clone(), entry) else { continue };
+        let (Some(d), Some(entry)) = (detector.clone(), entry) else {
+            continue;
+        };
         if verify(&state, d, &entry, &mut r, pace, stop).await {
             hub().keep(r.clone());
             done(&state, &r);
@@ -909,7 +1134,14 @@ async fn work(state: Arc<AppState>) {
 }
 
 /// False when the user stopped it.
-async fn verify(state: &Arc<AppState>, d: Arc<Detector>, entry: &ProviderEntry, r: &mut Record, pace: Pace, stop: watch::Receiver<u64>) -> bool {
+async fn verify(
+    state: &Arc<AppState>,
+    d: Arc<Detector>,
+    entry: &ProviderEntry,
+    r: &mut Record,
+    pace: Pace,
+    stop: watch::Receiver<u64>,
+) -> bool {
     r.data = d.built_at().to_string();
     if !gather(state, entry, r, pace, &stop).await {
         return false;
@@ -920,7 +1152,15 @@ async fn verify(state: &Arc<AppState>, d: Arc<Detector>, entry: &ProviderEntry, 
     let outputs = r
         .samples
         .iter()
-        .map(|s| Output { text: s.numbers.iter().map(u32::to_string).collect::<Vec<_>>().join(", "), expected_count: s.expected })
+        .map(|s| Output {
+            text: s
+                .numbers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            expected_count: s.expected,
+        })
         .collect();
     match score(d, outputs).await {
         Ok(a) => fill(r, &a),
@@ -933,7 +1173,13 @@ async fn verify(state: &Arc<AppState>, d: Arc<Detector>, entry: &ProviderEntry, 
 }
 
 /// Sends the prompts and collects the answers. False when the user stopped it.
-async fn gather(state: &Arc<AppState>, entry: &ProviderEntry, r: &mut Record, pace: Pace, stop: &watch::Receiver<u64>) -> bool {
+async fn gather(
+    state: &Arc<AppState>,
+    entry: &ProviderEntry,
+    r: &mut Record,
+    pace: Pace,
+    stop: &watch::Receiver<u64>,
+) -> bool {
     let began = Instant::now();
     let asks: Vec<Challenge> = match lmfpd::generate_challenges(pace.prompts) {
         Ok(c) => c,
@@ -943,7 +1189,14 @@ async fn gather(state: &Arc<AppState>, entry: &ProviderEntry, r: &mut Record, pa
             return true;
         }
     };
-    r.samples = asks.iter().map(|c| SampleInfo { state: "waiting".into(), expected: c.expected_count, ..Default::default() }).collect();
+    r.samples = asks
+        .iter()
+        .map(|c| SampleInfo {
+            state: "waiting".into(),
+            expected: c.expected_count,
+            ..Default::default()
+        })
+        .collect();
     hub().run = Some(r.clone());
     tell(state);
     let id = r.id;
@@ -952,21 +1205,40 @@ async fn gather(state: &Arc<AppState>, entry: &ProviderEntry, r: &mut Record, pa
         async move {
             let t0 = Instant::now();
             let mut last = Instant::now();
-            let got = ask(state, &pid, entry, &model, &c.prompt, 8192, Extra::default(), stop, |reply| {
-                if last.elapsed() < Duration::from_millis(250) {
-                    return;
-                }
-                last = Instant::now();
-                note_sample(state, id, i, SampleInfo {
-                    state: "writing".into(),
-                    count: capped(&reply.text, c.expected_count).len(),
-                    expected: c.expected_count,
-                    ms: t0.elapsed().as_millis() as u64,
-                    ..Default::default()
-                });
-            })
+            let got = ask(
+                state,
+                &pid,
+                entry,
+                &model,
+                &c.prompt,
+                8192,
+                Extra::default(),
+                stop,
+                |reply| {
+                    if last.elapsed() < Duration::from_millis(250) {
+                        return;
+                    }
+                    last = Instant::now();
+                    note_sample(
+                        state,
+                        id,
+                        i,
+                        SampleInfo {
+                            state: "writing".into(),
+                            count: capped(&reply.text, c.expected_count).len(),
+                            expected: c.expected_count,
+                            ms: t0.elapsed().as_millis() as u64,
+                            ..Default::default()
+                        },
+                    );
+                },
+            )
             .await;
-            let mut s = SampleInfo { expected: c.expected_count, ms: t0.elapsed().as_millis() as u64, ..Default::default() };
+            let mut s = SampleInfo {
+                expected: c.expected_count,
+                ms: t0.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
             let mut reported = String::new();
             match got {
                 Ok(reply) => {
@@ -986,11 +1258,18 @@ async fn gather(state: &Arc<AppState>, entry: &ProviderEntry, r: &mut Record, pa
     });
     let at_once = if pace.one_by_one { 1 } else { pace.prompts };
     let jobs: Vec<_> = jobs.collect();
-    let got: Vec<_> = futures_util::stream::iter(jobs).buffered(at_once).collect().await;
+    let got: Vec<_> = futures_util::stream::iter(jobs)
+        .buffered(at_once)
+        .collect()
+        .await;
     if stop.has_changed().unwrap_or(false) {
         return false;
     }
-    r.reported = got.iter().map(|g| g.1.clone()).find(|m| !m.is_empty()).unwrap_or_default();
+    r.reported = got
+        .iter()
+        .map(|g| g.1.clone())
+        .find(|m| !m.is_empty())
+        .unwrap_or_default();
     r.samples = got.into_iter().map(|g| g.0).collect();
     r.ms = began.elapsed().as_millis() as u64;
     if r.samples.iter().all(|s| s.state == "failed") {
@@ -1004,8 +1283,18 @@ async fn gather(state: &Arc<AppState>, entry: &ProviderEntry, r: &mut Record, pa
 fn note_sample(state: &AppState, id: i64, i: usize, s: SampleInfo) {
     {
         let mut h = hub();
-        let Some(slot) = h.run.as_mut().filter(|r| r.id == id).and_then(|r| r.samples.get_mut(i)) else { return };
-        *slot = SampleInfo { numbers: Vec::new(), ..s };
+        let Some(slot) = h
+            .run
+            .as_mut()
+            .filter(|r| r.id == id)
+            .and_then(|r| r.samples.get_mut(i))
+        else {
+            return;
+        };
+        *slot = SampleInfo {
+            numbers: Vec::new(),
+            ..s
+        };
     }
     tell(state);
 }
@@ -1019,7 +1308,12 @@ fn done(state: &AppState, r: &Record) {
             "failed" => format!("Could not verify {}", r.model),
             _ => return,
         };
-        crate::notices::say(r.verdict == "real", &title, &format!("{}: {}", r.provider, r.note), &r.pid);
+        crate::notices::say(
+            r.verdict == "real",
+            &title,
+            &format!("{}: {}", r.provider, r.note),
+            &r.pid,
+        );
     }
 }
 
@@ -1044,7 +1338,13 @@ fn in_use(state: &AppState) -> Option<Target> {
     if pid == crate::auth_import::CODEX || !entry.keys.iter().any(|k| !k.trim().is_empty()) {
         return None;
     }
-    let listed = state.probe_states.lock().ok()?.get(&pid).map(|p| p.models.clone()).unwrap_or_default();
+    let listed = state
+        .probe_states
+        .lock()
+        .ok()?
+        .get(&pid)
+        .map(|p| p.models.clone())
+        .unwrap_or_default();
     let codex_clean = if codex.trim().starts_with("exo/") {
         String::new()
     } else {
@@ -1074,14 +1374,22 @@ pub fn start(state: Arc<AppState>) {
                 enqueue(&state, now.into_iter().collect(), true, Pace::unhurried());
                 continue;
             }
-            let targets = if plan.watch.is_empty() { now.into_iter().collect() } else { plan.watch };
+            let targets = if plan.watch.is_empty() {
+                now.into_iter().collect()
+            } else {
+                plan.watch
+            };
             let due = Utc::now().timestamp_millis() - plan.hours as i64 * 3_600_000;
             let old: Vec<Target> = {
                 let mut h = hub();
                 h.read();
                 targets
                     .into_iter()
-                    .filter(|t| !h.history.iter().any(|r| r.kind == "verify" && r.id > due && r.pid == t.pid && r.model == t.model))
+                    .filter(|t| {
+                        !h.history.iter().any(|r| {
+                            r.kind == "verify" && r.id > due && r.pid == t.pid && r.model == t.model
+                        })
+                    })
                     .collect()
             };
             if !old.is_empty() {
@@ -1108,7 +1416,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/_api/dubias/ask", post(api_ask))
         .route("/_api/dubias/rate", post(api_rate))
         .route("/_api/dubias/delete", post(api_delete))
-        .route("/_api/dubias/image", post(api_image).layer(DefaultBodyLimit::max(20 << 20)))
+        .route(
+            "/_api/dubias/image",
+            post(api_image).layer(DefaultBodyLimit::max(20 << 20)),
+        )
 }
 
 async fn api_snapshot(State(state): App) -> Json<Value> {
@@ -1154,11 +1465,18 @@ struct RunReq {
 
 async fn api_run(State(state): App, Json(req): Json<RunReq>) -> Json<Value> {
     let cfg = state.config_snapshot();
-    let targets: Vec<Target> = req.targets.into_iter().filter(|t| cfg.providers.contains_key(&t.pid) && !t.model.trim().is_empty()).collect();
+    let targets: Vec<Target> = req
+        .targets
+        .into_iter()
+        .filter(|t| cfg.providers.contains_key(&t.pid) && !t.model.trim().is_empty())
+        .collect();
     if targets.is_empty() {
         return Json(json!({ "ok": false, "message": "Pick a provider and a model first." }));
     }
-    let pace = Pace { prompts: req.prompts.unwrap_or(PROMPTS).clamp(1, PROMPTS), one_by_one: req.one_by_one };
+    let pace = Pace {
+        prompts: req.prompts.unwrap_or(PROMPTS).clamp(1, PROMPTS),
+        one_by_one: req.one_by_one,
+    };
     enqueue(&state, targets, false, pace);
     Json(json!({ "ok": true }))
 }
@@ -1194,7 +1512,9 @@ struct ScoreReq {
 
 async fn api_score(State(state): App, Json(req): Json<ScoreReq>) -> Json<Value> {
     if req.replies.is_empty() || req.replies.len() > 3 || req.model.trim().is_empty() {
-        return Json(json!({ "ok": false, "message": "Name the model and paste at least one answer." }));
+        return Json(
+            json!({ "ok": false, "message": "Name the model and paste at least one answer." }),
+        );
     }
     let d = match load(&state, false).await {
         Ok(d) => d,
@@ -1203,7 +1523,12 @@ async fn api_score(State(state): App, Json(req): Json<ScoreReq>) -> Json<Value> 
     let mut r = Record {
         id: hub().new_id(),
         kind: "paste".into(),
-        provider: Some(req.source.trim()).filter(|s| !s.is_empty()).unwrap_or("Pasted answers").chars().take(60).collect(),
+        provider: Some(req.source.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Pasted answers")
+            .chars()
+            .take(60)
+            .collect(),
         model: req.model.trim().chars().take(100).collect(),
         data: d.built_at().to_string(),
         ..Default::default()
@@ -1213,7 +1538,13 @@ async fn api_score(State(state): App, Json(req): Json<ScoreReq>) -> Json<Value> 
         .iter()
         .map(|o| {
             let numbers = capped(&o.text, o.expected_count);
-            SampleInfo { state: "done".into(), count: numbers.len(), expected: o.expected_count, numbers, ..Default::default() }
+            SampleInfo {
+                state: "done".into(),
+                count: numbers.len(),
+                expected: o.expected_count,
+                numbers,
+                ..Default::default()
+            }
         })
         .collect();
     match score(d, req.replies).await {
@@ -1239,20 +1570,41 @@ struct AskReq {
 /// The model makers' own API addresses.
 fn is_official(base_url: &str) -> bool {
     const HOSTS: [&str; 14] = [
-        "api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com", "api.x.ai", "api.deepseek.com", "api.moonshot.ai", "api.moonshot.cn",
-        "open.bigmodel.cn", "api.z.ai", "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "api.mistral.ai", "api.minimax.io", "api.minimaxi.com",
+        "api.openai.com",
+        "api.anthropic.com",
+        "generativelanguage.googleapis.com",
+        "api.x.ai",
+        "api.deepseek.com",
+        "api.moonshot.ai",
+        "api.moonshot.cn",
+        "open.bigmodel.cn",
+        "api.z.ai",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "api.mistral.ai",
+        "api.minimax.io",
+        "api.minimaxi.com",
     ];
     HOSTS.contains(&crate::config::extract_host(base_url).as_str())
 }
 
 /// Sends the prompt of `r` and fills in the answer. `side` 0 is the first model, the others follow.
-async fn answer(state: Arc<AppState>, entry: ProviderEntry, mut r: Record, side: usize, stop: watch::Receiver<u64>) -> Record {
+async fn answer(
+    state: Arc<AppState>,
+    entry: ProviderEntry,
+    mut r: Record,
+    side: usize,
+    stop: watch::Receiver<u64>,
+) -> Record {
     let t0 = Instant::now();
     let mut last = Instant::now();
     let mut first = 0;
     let (mut text, mut thinking) = (String::new(), String::new());
     let id = r.id;
-    let extra = Extra { details: true, effort: r.effort.clone() };
+    let extra = Extra {
+        details: true,
+        effort: r.effort.clone(),
+    };
     let got = ask(&state, &r.pid, &entry, &r.model, &r.prompt, 32000, extra, stop, |reply| {
         if first == 0 && !reply.text.is_empty() {
             first = t0.elapsed().as_millis() as u64;
@@ -1292,7 +1644,10 @@ async fn answer(state: Arc<AppState>, entry: ProviderEntry, mut r: Record, side:
             r.note = e;
         }
     }
-    state.emit_event("dubias_side", json!({ "id": id, "side": side, "record": r }));
+    state.emit_event(
+        "dubias_side",
+        json!({ "id": id, "side": side, "record": r }),
+    );
     r
 }
 
@@ -1308,13 +1663,21 @@ async fn api_ask(State(state): App, Json(req): Json<AskReq>) -> Json<Value> {
     for t in req.against {
         match cfg.providers.get(&t.pid).cloned() {
             Some(e) if !t.model.trim().is_empty() => against.push((t, e)),
-            _ => return Json(json!({ "ok": false, "message": "A provider to compare with is gone, or has no model. Pick another one." })),
+            _ => {
+                return Json(
+                    json!({ "ok": false, "message": "A provider to compare with is gone, or has no model. Pick another one." }),
+                )
+            }
         }
     }
     if against.len() > MAX_RIVALS {
-        return Json(json!({ "ok": false, "message": format!("Compare up to {} models at a time.", MAX_RIVALS + 1) }));
+        return Json(
+            json!({ "ok": false, "message": format!("Compare up to {} models at a time.", MAX_RIVALS + 1) }),
+        );
     }
-    let effort = Some(req.effort).filter(|e| matches!(e.as_str(), "low" | "medium" | "high" | "xhigh")).unwrap_or_default();
+    let effort = Some(req.effort)
+        .filter(|e| matches!(e.as_str(), "low" | "medium" | "high" | "xhigh"))
+        .unwrap_or_default();
     let prompt: String = req.prompt.trim().chars().take(8000).collect();
     let r = {
         let mut h = hub();
@@ -1334,7 +1697,10 @@ async fn api_ask(State(state): App, Json(req): Json<AskReq>) -> Json<Value> {
             ..Default::default()
         };
         let mut r = blank(&req.pid, &req.model, &entry);
-        r.rivals = against.iter().map(|(t, e)| blank(&t.pid, &t.model, e)).collect();
+        r.rivals = against
+            .iter()
+            .map(|(t, e)| blank(&t.pid, &t.model, e))
+            .collect();
         h.ask = Some(r.clone());
         r
     };
@@ -1343,8 +1709,13 @@ async fn api_ask(State(state): App, Json(req): Json<AskReq>) -> Json<Value> {
     let stop = stopper(true).subscribe();
     tokio::spawn(async move {
         let mut mine = r;
-        let rivals = std::mem::take(&mut mine.rivals).into_iter().zip(against).enumerate();
-        let others: Vec<_> = rivals.map(|(i, (r, (_, e)))| answer(state.clone(), e, r, i + 1, stop.clone())).collect();
+        let rivals = std::mem::take(&mut mine.rivals)
+            .into_iter()
+            .zip(against)
+            .enumerate();
+        let others: Vec<_> = rivals
+            .map(|(i, (r, (_, e)))| answer(state.clone(), e, r, i + 1, stop.clone()))
+            .collect();
         let first = answer(state.clone(), entry, mine, 0, stop);
         let (mut r, rivals) = tokio::join!(first, futures_util::future::join_all(others));
         r.rivals = rivals;
@@ -1394,8 +1765,21 @@ async fn api_image(Query(q): Query<ImageReq>, body: Bytes) -> Json<Value> {
     if !body.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Json(json!({ "ok": false, "message": "That is not a picture." }));
     }
-    let name: String = q.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' }).take(80).collect();
-    let dir = dirs::download_dir().unwrap_or_else(data_dir).join("Exo reports");
+    let name: String = q
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect();
+    let dir = dirs::download_dir()
+        .unwrap_or_else(data_dir)
+        .join("Exo reports");
     let path = dir.join(format!("{}.png", name.trim_matches(['-', '.'])));
     match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &body)) {
         Ok(_) => Json(json!({ "ok": true, "path": path.display().to_string() })),
@@ -1412,15 +1796,32 @@ mod tests {
     use super::*;
 
     fn c(id: &str, family: &str, p: f64) -> Candidate {
-        Candidate { id: id.into(), name: id.into(), family: family.into(), p: Some(p) }
+        Candidate {
+            id: id.into(),
+            name: id.into(),
+            family: family.into(),
+            p: Some(p),
+        }
     }
 
     #[test]
     fn finds_the_fingerprint_for_a_provider_name() {
-        let ids = ["claude-opus-5", "claude-opus-5.5", "gpt-6-astra", "gpt-6.3-astra", "gemini-3.1-pro-preview", "deepseek-v4-flash", "deepseek-v4-flash-0731", "gpt-5.4"];
+        let ids = [
+            "claude-opus-5",
+            "claude-opus-5.5",
+            "gpt-6-astra",
+            "gpt-6.3-astra",
+            "gemini-3.1-pro-preview",
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-0731",
+            "gpt-5.4",
+        ];
         let find = |m| find_id(ids.iter().copied(), m);
         assert_eq!(find("claude-opus-5-5"), Some("claude-opus-5.5"));
-        assert_eq!(find("anthropic/claude-opus-5.5:free"), Some("claude-opus-5.5"));
+        assert_eq!(
+            find("anthropic/claude-opus-5.5:free"),
+            Some("claude-opus-5.5")
+        );
         assert_eq!(find("claude-opus-5-20260814"), Some("claude-opus-5"));
         assert_eq!(find("claude-opus-5-5-thinking"), Some("claude-opus-5.5"));
         assert_eq!(find("gemini-3.1-pro"), Some("gemini-3.1-pro-preview"));
@@ -1434,14 +1835,41 @@ mod tests {
     fn verdicts() {
         let s = Decision::Scored;
         let j = |m, all: &[Candidate]| judge(m, s, all, 3, 3).verdict;
-        assert_eq!(j("a-1", &[c("a-1", "A", 0.96), c("b-1", "B", 0.02)]), "real");
-        assert_eq!(j("a-1", &[c("b-1", "B", 0.96), c("a-1", "A", 0.02)]), "fake");
-        assert_eq!(j("a-1", &[c("a-1", "A", 0.5), c("b-1", "B", 0.4)]), "unsure");
+        assert_eq!(
+            j("a-1", &[c("a-1", "A", 0.96), c("b-1", "B", 0.02)]),
+            "real"
+        );
+        assert_eq!(
+            j("a-1", &[c("b-1", "B", 0.96), c("a-1", "A", 0.02)]),
+            "fake"
+        );
+        assert_eq!(
+            j("a-1", &[c("a-1", "A", 0.5), c("b-1", "B", 0.4)]),
+            "unsure"
+        );
         assert_eq!(j("z-9", &[c("b-1", "B", 0.96)]), "unlisted");
-        assert_eq!(judge("a-1", Decision::NotModel, &[], 3, 3).verdict, "unsure");
+        assert_eq!(
+            judge("a-1", Decision::NotModel, &[], 3, 3).verdict,
+            "unsure"
+        );
         // Fewer prompts name the closest model, and never call one real or fake.
         let near = |m: &str, used, asked| {
-            let j = judge(m, Decision::Partial, &[Candidate { p: None, ..c("a-1", "A", 0.0) }, Candidate { p: None, ..c("b-1", "B", 0.0) }], used, asked);
+            let j = judge(
+                m,
+                Decision::Partial,
+                &[
+                    Candidate {
+                        p: None,
+                        ..c("a-1", "A", 0.0)
+                    },
+                    Candidate {
+                        p: None,
+                        ..c("b-1", "B", 0.0)
+                    },
+                ],
+                used,
+                asked,
+            );
             assert_eq!((j.verdict, j.percent), ("unsure", None));
             j.note
         };
@@ -1454,9 +1882,23 @@ mod tests {
     #[test]
     fn older_comparisons_are_still_shown() {
         let old = json!({ "id": 1, "kind": "ask", "provider": "A", "rival": { "provider": "B", "model": "m" } });
-        let mut h = Hub { engine: Engine::default(), queue: VecDeque::new(), run: None, ask: None, history: Vec::new(), loaded: false, last_id: 0 };
+        let mut h = Hub {
+            engine: Engine::default(),
+            queue: VecDeque::new(),
+            run: None,
+            ask: None,
+            history: Vec::new(),
+            loaded: false,
+            last_id: 0,
+        };
         h.take_in(&serde_json::to_vec(&vec![old]).unwrap());
-        assert_eq!((h.history[0].rivals.len(), h.history[0].rivals[0].provider.as_str()), (1, "B"));
+        assert_eq!(
+            (
+                h.history[0].rivals.len(),
+                h.history[0].rivals[0].provider.as_str()
+            ),
+            (1, "B")
+        );
         // Saved the new way, it is not doubled when read again.
         let saved = serde_json::to_vec(&h.history).unwrap();
         h.take_in(&saved);
@@ -1478,16 +1920,69 @@ mod tests {
             (r.text, r.reported, r.done)
         };
         let want = ("1, 2".to_string(), "m".to_string(), true);
-        assert_eq!(run(Api::Chat, &[r#"{"model":"m","choices":[{"delta":{"content":"1, "}}]}"#, r#"{"model":"m","choices":[{"delta":{"content":"2"}}]}"#, r#"{"choices":[],"usage":{}}"#, "[DONE]"]), want);
-        assert_eq!(run(Api::Responses, &[r#"{"type":"response.output_text.delta","delta":"1, 2"}"#, r#"{"type":"response.completed","response":{"model":"m","error":null}}"#]), want);
-        assert_eq!(run(Api::Messages, &[r#"{"type":"message_start","message":{"model":"m"}}"#, r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"1, 2"}}"#, r#"{"type":"message_stop"}"#]), want);
+        assert_eq!(
+            run(
+                Api::Chat,
+                &[
+                    r#"{"model":"m","choices":[{"delta":{"content":"1, "}}]}"#,
+                    r#"{"model":"m","choices":[{"delta":{"content":"2"}}]}"#,
+                    r#"{"choices":[],"usage":{}}"#,
+                    "[DONE]"
+                ]
+            ),
+            want
+        );
+        assert_eq!(
+            run(
+                Api::Responses,
+                &[
+                    r#"{"type":"response.output_text.delta","delta":"1, 2"}"#,
+                    r#"{"type":"response.completed","response":{"model":"m","error":null}}"#
+                ]
+            ),
+            want
+        );
+        assert_eq!(
+            run(
+                Api::Messages,
+                &[
+                    r#"{"type":"message_start","message":{"model":"m"}}"#,
+                    r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"1, 2"}}"#,
+                    r#"{"type":"message_stop"}"#
+                ]
+            ),
+            want
+        );
         let mut r = Reply::default();
-        for l in [r#"{"choices":[{"delta":{"reasoning_content":"hm "}}]}"#, r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":30}}}"#] {
+        for l in [
+            r#"{"choices":[{"delta":{"reasoning_content":"hm "}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":30}}}"#,
+        ] {
             event(Api::Chat, l, &mut r).unwrap();
         }
-        event(Api::Messages, r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"yes"}}"#, &mut r).unwrap();
-        assert_eq!((r.thinking.as_str(), r.usage), ("hm yes", Usage { input: 9, output: 40, thinking: 30 }));
-        assert!(event(Api::Chat, r#"{"error":{"message":"no"}}"#, &mut Reply::default()).is_err());
+        event(
+            Api::Messages,
+            r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"yes"}}"#,
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.thinking.as_str(), r.usage),
+            (
+                "hm yes",
+                Usage {
+                    input: 9,
+                    output: 40,
+                    thinking: 30
+                }
+            )
+        );
+        assert!(event(
+            Api::Chat,
+            r#"{"error":{"message":"no"}}"#,
+            &mut Reply::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -1510,6 +2005,9 @@ mod tests {
             k.insert(known_key("omni_test", "gpt-6.3-astra"), Api::Chat);
         }
         assert_eq!(styles("omni_test", &entry, "gpt-6.3-astra")[0], Api::Chat);
-        assert_eq!(styles("omni_test", &entry, "claude-opus-4-6")[0], Api::Messages);
+        assert_eq!(
+            styles("omni_test", &entry, "claude-opus-4-6")[0],
+            Api::Messages
+        );
     }
 }

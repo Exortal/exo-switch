@@ -21,7 +21,10 @@ fn summary(done: usize, on: bool, problems: &[String]) -> Result<String, String>
     match (done, problems) {
         (0, [first, ..]) => Err(first.clone()),
         (_, []) => Ok(format!("Switched {done} {word}")),
-        (_, [first, ..]) => Ok(format!("Switched {done} {word}. {} left alone: {first}", problems.len())),
+        (_, [first, ..]) => Ok(format!(
+            "Switched {done} {word}. {} left alone: {first}",
+            problems.len()
+        )),
     }
 }
 
@@ -49,14 +52,21 @@ fn in_folders(pairs: &[(String, String)], on: bool) -> Result<String, String> {
     }
     let mut problems = Vec::new();
     for (app, names) in apps {
-        problems.extend(skills::set_each(&names, app, on)?.into_iter().filter_map(Result::err));
+        problems.extend(
+            skills::set_each(&names, app, on)?
+                .into_iter()
+                .filter_map(Result::err),
+        );
     }
     summary(pairs.len() - problems.len(), on, &problems)
 }
 
 /// What is switched on in Exo but isn't like that in the app: (what, id, app). Files
 /// that can't be read are added to `problems`.
-fn astray(draft: &mut Draft, problems: &mut Vec<String>) -> Result<Vec<(What, String, String)>, String> {
+fn astray(
+    draft: &mut Draft,
+    problems: &mut Vec<String>,
+) -> Result<Vec<(What, String, String)>, String> {
     let store = Store::load(draft)?;
     let mut out = Vec::new();
     for (app, name) in APPS.iter().filter(|(app, _)| is_installed(app)) {
@@ -69,7 +79,13 @@ fn astray(draft: &mut Draft, problems: &mut Vec<String>) -> Result<Vec<(What, St
             matches!(state, Shown::Missing | Shown::Changed)
         };
         for server in store.servers.iter().filter(|s| on(&s.apps)) {
-            if wrong(super::native::shown(draft, app, &server.name, &server.spec, true)) {
+            if wrong(super::native::shown(
+                draft,
+                app,
+                &server.name,
+                &server.spec,
+                true,
+            )) {
                 out.push((What::Servers, server.name.clone(), app.to_string()));
             }
         }
@@ -111,7 +127,10 @@ pub fn sync() -> Result<String, String> {
     match (done, problems.as_slice()) {
         (0, []) => Ok("Everything is already in sync".to_string()),
         (_, []) => Ok(format!("Put {done} back in place")),
-        (_, [first, ..]) => Err(format!("Put {done} back in place. {} didn't work: {first}", problems.len())),
+        (_, [first, ..]) => Err(format!(
+            "Put {done} back in place. {} didn't work: {first}",
+            problems.len()
+        )),
     }
 }
 
@@ -122,7 +141,9 @@ pub fn switch(what: What, pairs: &[(String, String)], on: bool) -> Result<String
     if pairs.len() > MOST {
         return Err("That is too much at once.".to_string());
     }
-    pairs.iter().try_for_each(|(_, app)| app_name(app).map(|_| ()))?;
+    pairs
+        .iter()
+        .try_for_each(|(_, app)| app_name(app).map(|_| ()))?;
     match what {
         What::Skills => in_folders(pairs, on),
         _ => in_files(what, pairs, on),

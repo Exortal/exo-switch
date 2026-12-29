@@ -46,7 +46,8 @@ pub mod tests {
     fn no_two_presets_would_overwrite_each_other() {
         let presets = all();
         assert!(presets.len() > 50);
-        let distinct = |of: fn(&Preset) -> String| presets.iter().map(of).collect::<HashSet<_>>().len();
+        let distinct =
+            |of: fn(&Preset) -> String| presets.iter().map(of).collect::<HashSet<_>>().len();
         assert_eq!(distinct(|p| p.id.clone()), presets.len());
         assert_eq!(distinct(|p| p.env_key.clone()), presets.len());
         assert_eq!(distinct(|p| p.base_url.clone()), presets.len());
@@ -60,13 +61,19 @@ pub mod tests {
             assert_eq!(normalize_base_url(&p.base_url), p.base_url, "{}", p.id);
             assert_eq!(p.base_url.starts_with("http://"), local, "{}", p.id);
             assert!(local || p.base_url.starts_with("https://"), "{}", p.id);
-            assert!(local || !p.own_key, "{}: every hosted vendor needs a key anyway", p.id);
+            assert!(
+                local || !p.own_key,
+                "{}: every hosted vendor needs a key anyway",
+                p.id
+            );
             assert!(p.website.starts_with("https://"), "{}", p.id);
             for url in [&p.base_url, &p.website] {
                 let clean = !url.contains(['?', '#', '@', ' ']) && !url.contains("YOUR_");
                 assert!(clean, "{}: {url} has tracking or a gap to fill in", p.id);
             }
-            assert!(["Model makers", "Coding plans", "Hosts", "On this PC"].contains(&p.group.as_str()));
+            assert!(
+                ["Model makers", "Coding plans", "Hosts", "On this PC"].contains(&p.group.as_str())
+            );
             assert!(["responses", "chat_completions", "anthropic"].contains(&p.protocol.as_str()));
             assert_eq!(p.model.trim(), p.model, "{}", p.id);
             // Its own variable, so saving can't replace a key another program uses.

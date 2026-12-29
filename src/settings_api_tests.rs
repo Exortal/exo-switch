@@ -29,24 +29,41 @@ fn import(state: &Arc<AppState>, config: Value, merge: bool) -> Value {
 
 #[test]
 fn importing_a_file_without_keys_keeps_your_keys_and_headers() {
-    run("importing_a_file_without_keys_keeps_your_keys_and_headers", || {
-        for merge in [true, false] {
-            let state = exo();
-            let shared = wait(api_export(State(state.clone()), Query(ExportQuery::default()))).0["config"].clone();
-            assert!(!shared.to_string().contains("fixture-only") && !shared.to_string().contains("x-team"));
-            assert_eq!(import(&state, shared.clone(), merge)["imported"], 2);
-            let cfg = state.config_snapshot();
-            assert_eq!(cfg.providers["a"].keys, ["fixture-only"], "merge {merge}");
-            assert_eq!(cfg.providers["a"].extra_headers["x-team"], "mine", "merge {merge}");
+    run(
+        "importing_a_file_without_keys_keeps_your_keys_and_headers",
+        || {
+            for merge in [true, false] {
+                let state = exo();
+                let shared = wait(api_export(
+                    State(state.clone()),
+                    Query(ExportQuery::default()),
+                ))
+                .0["config"]
+                    .clone();
+                assert!(
+                    !shared.to_string().contains("fixture-only")
+                        && !shared.to_string().contains("x-team")
+                );
+                assert_eq!(import(&state, shared.clone(), merge)["imported"], 2);
+                let cfg = state.config_snapshot();
+                assert_eq!(cfg.providers["a"].keys, ["fixture-only"], "merge {merge}");
+                assert_eq!(
+                    cfg.providers["a"].extra_headers["x-team"], "mine",
+                    "merge {merge}"
+                );
 
-            // Never hand the key to a different address.
-            let mut moved = shared;
-            moved["providers"]["a"]["base_url"] = json!("https://other.example/v1");
-            import(&state, moved, merge);
-            let cfg = state.config_snapshot();
-            assert!(cfg.providers["a"].keys.is_empty() && cfg.providers["a"].extra_headers.is_empty());
-        }
-    });
+                // Never hand the key to a different address.
+                let mut moved = shared;
+                moved["providers"]["a"]["base_url"] = json!("https://other.example/v1");
+                import(&state, moved, merge);
+                let cfg = state.config_snapshot();
+                assert!(
+                    cfg.providers["a"].keys.is_empty()
+                        && cfg.providers["a"].extra_headers.is_empty()
+                );
+            }
+        },
+    );
 }
 
 #[test]
@@ -58,37 +75,68 @@ fn importing_changes_only_what_the_file_has() {
         let cfg = state.config_snapshot();
         assert_eq!(cfg.providers.len(), 3);
         assert!(!cfg.auto_failover && cfg.privacy_filter_enabled);
-        assert_eq!((cfg.circuit_failure_threshold, cfg.default_provider.as_str()), (7, "a"));
+        assert_eq!(
+            (cfg.circuit_failure_threshold, cfg.default_provider.as_str()),
+            (7, "a")
+        );
         assert_eq!(cfg.failover_queue, ["b"]);
 
-        import(&state, json!({"providers": {"c": {"name": "C", "base_url": "https://c.example/v1"}}, "auto_failover": true}), false);
+        import(
+            &state,
+            json!({"providers": {"c": {"name": "C", "base_url": "https://c.example/v1"}}, "auto_failover": true}),
+            false,
+        );
         let cfg = state.config_snapshot();
-        assert_eq!((cfg.providers.len(), cfg.default_provider.as_str(), cfg.auto_failover), (1, "c", true));
+        assert_eq!(
+            (
+                cfg.providers.len(),
+                cfg.default_provider.as_str(),
+                cfg.auto_failover
+            ),
+            (1, "c", true)
+        );
         assert!(cfg.failover_queue.is_empty());
     });
 }
 
 #[test]
 fn importing_an_older_file_keeps_cache_plugin_and_privacy_choices() {
-    run("importing_an_older_file_keeps_cache_plugin_and_privacy_choices", || {
-        let state = exo();
-        let c = json!({"c": {"name": "C", "base_url": "https://c.example/v1"}});
-        let new = json!({"providers": c, "plugins": {"enabled": true, "disabled": ["x"]}, "external_cache_enabled": true,
+    run(
+        "importing_an_older_file_keeps_cache_plugin_and_privacy_choices",
+        || {
+            let state = exo();
+            let c = json!({"c": {"name": "C", "base_url": "https://c.example/v1"}});
+            let new = json!({"providers": c, "plugins": {"enabled": true, "disabled": ["x"]}, "external_cache_enabled": true,
             "external_cache_ttl_seconds": 1, "external_cache_max_entries": 90000, "decacher_mode": "aggressive",
             "privacy_policy": {"email": false}});
-        import(&state, new, true);
-        import(&state, json!({"providers": c}), true);
-        let cfg = state.config_snapshot();
-        assert!(cfg.plugins.enabled && cfg.external_cache_enabled && !cfg.privacy_policy.email);
-        assert_eq!((cfg.external_cache_ttl_seconds, cfg.external_cache_max_entries), (30, 5000));
-        assert_eq!((cfg.decacher_mode.as_str(), cfg.plugins.disabled.len()), ("aggressive", 1));
-    });
+            import(&state, new, true);
+            import(&state, json!({"providers": c}), true);
+            let cfg = state.config_snapshot();
+            assert!(cfg.plugins.enabled && cfg.external_cache_enabled && !cfg.privacy_policy.email);
+            assert_eq!(
+                (
+                    cfg.external_cache_ttl_seconds,
+                    cfg.external_cache_max_entries
+                ),
+                (30, 5000)
+            );
+            assert_eq!(
+                (cfg.decacher_mode.as_str(), cfg.plugins.disabled.len()),
+                ("aggressive", 1)
+            );
+        },
+    );
 }
 
 #[test]
 fn a_file_without_providers_is_refused() {
     run("a_file_without_providers_is_refused", || {
-        for file in [json!({}), json!({"name": "some other file"}), json!({"providers": {"x": {"name": "X", "base_url": " "}}}), json!([1])] {
+        for file in [
+            json!({}),
+            json!({"name": "some other file"}),
+            json!({"providers": {"x": {"name": "X", "base_url": " "}}}),
+            json!([1]),
+        ] {
             let state = exo();
             for merge in [true, false] {
                 let answer = import(&state, file.clone(), merge);

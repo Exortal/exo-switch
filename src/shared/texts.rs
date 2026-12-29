@@ -40,9 +40,15 @@ fn split(text: &str) -> (String, &str) {
         let end = start + text[start..].find(BLOCK_END)? + BLOCK_END.len();
         Some((start, end))
     });
-    let Some((start, end)) = block else { return (text.to_string(), "") };
+    let Some((start, end)) = block else {
+        return (text.to_string(), "");
+    };
     let (before, after) = (text[..start].trim_end(), text[end..].trim_start());
-    let gap = if before.is_empty() || after.is_empty() { "" } else { "\n\n" };
+    let gap = if before.is_empty() || after.is_empty() {
+        ""
+    } else {
+        "\n\n"
+    };
     (format!("{before}{gap}{after}"), &text[start..end])
 }
 
@@ -50,18 +56,28 @@ fn split(text: &str) -> (String, &str) {
 pub(super) fn parts(draft: &mut Draft, app: &str) -> Result<(bool, String), String> {
     let text = draft.read(&file(app), Format::Text)?.unwrap_or_default();
     let (own, block) = split(&text);
-    Ok((!own.trim_start_matches('\u{feff}').trim().is_empty(), block.to_string()))
+    Ok((
+        !own.trim_start_matches('\u{feff}').trim().is_empty(),
+        block.to_string(),
+    ))
 }
 
 fn same(a: &str, b: &str) -> bool {
-    let clean = |t: &str| t.trim_start_matches('\u{feff}').replace("\r\n", "\n").trim().to_string();
+    let clean = |t: &str| {
+        t.trim_start_matches('\u{feff}')
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string()
+    };
     clean(a) == clean(b)
 }
 
 /// The text in the app's file, if there is any, without CC Switch's block.
 fn live(draft: &mut Draft, app: &str) -> Result<Option<String>, String> {
     let text = draft.read(&file(app), Format::Text)?;
-    Ok(text.map(|t| split(&t).0).filter(|t| !t.trim_start_matches('\u{feff}').trim().is_empty()))
+    Ok(text
+        .map(|t| split(&t).0)
+        .filter(|t| !t.trim_start_matches('\u{feff}').trim().is_empty()))
 }
 
 fn position(store: &Store, id: &str) -> Result<usize, String> {
@@ -70,7 +86,10 @@ fn position(store: &Store, id: &str) -> Result<usize, String> {
 }
 
 fn active(store: &Store, app: &str) -> Option<usize> {
-    store.instructions.iter().position(|i| i.apps.iter().any(|a| a == app))
+    store
+        .instructions
+        .iter()
+        .position(|i| i.apps.iter().any(|a| a == app))
 }
 
 fn new_id() -> String {
@@ -80,7 +99,10 @@ fn new_id() -> String {
 fn free_name(store: &Store, wanted: String) -> String {
     let taken = |name: &str| store.instructions.iter().any(|i| i.name == name);
     let numbered = (2..).map(|n| format!("{wanted} {n}"));
-    std::iter::once(wanted.clone()).chain(numbered).find(|n| !taken(n)).unwrap_or(wanted)
+    std::iter::once(wanted.clone())
+        .chain(numbered)
+        .find(|n| !taken(n))
+        .unwrap_or(wanted)
 }
 
 /// Keeps a text that is about to be replaced and that Exo doesn't have yet.
@@ -89,7 +111,12 @@ fn keep(store: &mut Store, app: &str, text: Option<String>) -> Result<(), String
         return Ok(());
     };
     let name = free_name(store, format!("From {}", app_name(app)?));
-    store.instructions.push(Instructions { id: new_id(), name, text, apps: Vec::new() });
+    store.instructions.push(Instructions {
+        id: new_id(),
+        name,
+        text,
+        apps: Vec::new(),
+    });
     Ok(())
 }
 
@@ -100,7 +127,9 @@ fn put(draft: &mut Draft, app: &str, text: &str) -> Result<(), String> {
     let gap = if block.is_empty() { "" } else { "\n\n" };
     let text = format!("{}{gap}{block}\n", text.trim_end());
     if app == "mcode" && text.len() > MCODE_BYTES {
-        return Err(format!("{name} only reads instructions up to 32 KB. These are longer."));
+        return Err(format!(
+            "{name} only reads instructions up to 32 KB. These are longer."
+        ));
     }
     draft.set(&file(app), Format::Text, Some(text))
 }
@@ -132,14 +161,22 @@ pub fn save(draft: &mut Draft, id: Option<&str>, name: &str, text: &str) -> Resu
     let Some(id) = id else {
         let (id, name, text) = (new_id(), name.to_string(), text.to_string());
         let message = format!("Added the instructions {name}");
-        store.instructions.push(Instructions { id, name, text, apps: Vec::new() });
+        store.instructions.push(Instructions {
+            id,
+            name,
+            text,
+            apps: Vec::new(),
+        });
         store.save(draft)?;
         return Ok(message);
     };
     let at = position(&store, id)?;
     let old = store.instructions[at].clone();
-    store.instructions[at] =
-        Instructions { name: name.to_string(), text: text.to_string(), ..old.clone() };
+    store.instructions[at] = Instructions {
+        name: name.to_string(),
+        text: text.to_string(),
+        ..old.clone()
+    };
     if !same(&old.text, text) {
         for app in &old.apps {
             let now = live(draft, app)?.filter(|now| !same(now, &old.text));
@@ -155,7 +192,10 @@ pub fn toggle(draft: &mut Draft, id: &str, app: &str, on: bool) -> Result<String
     let app_name = app_name(app)?;
     let mut store = Store::load(draft)?;
     let at = position(&store, id)?;
-    let (name, text) = (store.instructions[at].name.clone(), store.instructions[at].text.clone());
+    let (name, text) = (
+        store.instructions[at].name.clone(),
+        store.instructions[at].text.clone(),
+    );
     if on {
         let now = live(draft, app)?;
         keep(&mut store, app, now)?;
@@ -168,7 +208,10 @@ pub fn toggle(draft: &mut Draft, id: &str, app: &str, on: bool) -> Result<String
     }
     store.instructions[at].apps = toggled(&store.instructions[at].apps, app, on);
     store.save(draft)?;
-    Ok(format!("Switched the instructions {name} {} for {app_name}", if on { "on" } else { "off" }))
+    Ok(format!(
+        "Switched the instructions {name} {} for {app_name}",
+        if on { "on" } else { "off" }
+    ))
 }
 
 pub fn delete(draft: &mut Draft, id: &str) -> Result<String, String> {
@@ -195,7 +238,12 @@ pub fn copy(draft: &mut Draft, app: &str) -> Result<String, String> {
     let known = store.instructions.iter().position(|i| same(&i.text, &text));
     let at = known.unwrap_or_else(|| {
         let name = free_name(&store, format!("From {app_name}"));
-        store.instructions.push(Instructions { id: new_id(), name, text, apps: Vec::new() });
+        store.instructions.push(Instructions {
+            id: new_id(),
+            name,
+            text,
+            apps: Vec::new(),
+        });
         store.instructions.len() - 1
     });
     store.instructions[at].apps = toggled(&store.instructions[at].apps, app, true);

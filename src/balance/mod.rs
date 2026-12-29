@@ -83,21 +83,41 @@ impl Store {
     }
 
     fn due(&self, pid: &str, entry: &ProviderEntry, now: i64) -> bool {
-        self.lock().get(pid).filter(|k| k.mark == mark(entry)).is_none_or(|k| {
-            let rest = if k.report.status == Status::NotShared { NOT_SHARED_SECS } else { FRESH_SECS };
-            now - k.tried_at >= rest
-        })
+        self.lock()
+            .get(pid)
+            .filter(|k| k.mark == mark(entry))
+            .is_none_or(|k| {
+                let rest = if k.report.status == Status::NotShared {
+                    NOT_SHARED_SECS
+                } else {
+                    FRESH_SECS
+                };
+                now - k.tried_at >= rest
+            })
     }
 
     /// Keeps the last figures when a provider can't be reached for a while.
     fn put(&self, pid: &str, entry: &ProviderEntry, report: Report) -> Report {
         let (mark, tried_at, mut kept) = (mark(entry), report.checked_at, self.lock());
-        let old = kept.get(pid).filter(|k| k.mark == mark && k.report.ok).map(|k| k.report.clone());
+        let old = kept
+            .get(pid)
+            .filter(|k| k.mark == mark && k.report.ok)
+            .map(|k| k.report.clone());
         let report = match old {
-            Some(old) if report.status == Status::Unreachable => Report { detail: report.detail, ..old },
+            Some(old) if report.status == Status::Unreachable => Report {
+                detail: report.detail,
+                ..old
+            },
             _ => report,
         };
-        kept.insert(pid.into(), Kept { mark, tried_at, report: report.clone() });
+        kept.insert(
+            pid.into(),
+            Kept {
+                mark,
+                tried_at,
+                report: report.clone(),
+            },
+        );
         report
     }
 }
@@ -117,11 +137,27 @@ fn now() -> i64 {
 }
 
 fn nothing(status: Status, detail: &str) -> Report {
-    Report { ok: false, status, display: String::new(), detail: detail.into(), low: false, checked_at: now(), found: Found::default() }
+    Report {
+        ok: false,
+        status,
+        display: String::new(),
+        detail: detail.into(),
+        low: false,
+        checked_at: now(),
+        found: Found::default(),
+    }
 }
 
 fn report(found: Found) -> Report {
-    Report { ok: true, status: Status::Ok, display: display(&found), detail: String::new(), low: low(&found), checked_at: now(), found }
+    Report {
+        ok: true,
+        status: Status::Ok,
+        display: display(&found),
+        detail: String::new(),
+        low: low(&found),
+        checked_at: now(),
+        found,
+    }
 }
 
 fn money(a: &Amount) -> String {
@@ -138,7 +174,12 @@ fn money(a: &Amount) -> String {
 fn display(found: &Found) -> String {
     match found.windows.iter().map(|w| w.left).reduce(f64::min) {
         Some(left) => format!("{left:.0}% left"),
-        None => found.amounts.iter().map(money).collect::<Vec<_>>().join(" + "),
+        None => found
+            .amounts
+            .iter()
+            .map(money)
+            .collect::<Vec<_>>()
+            .join(" + "),
     }
 }
 
@@ -159,9 +200,17 @@ fn shares_nothing(base_url: &str) -> bool {
     static HOSTS: OnceLock<Vec<String>> = OnceLock::new();
     let host = |url: &str| Url::parse(url).ok()?.host_str().map(str::to_owned);
     let hosts = HOSTS.get_or_init(|| {
-        let presets: Value = serde_json::from_str(include_str!("../../ui/presets.json")).unwrap_or_default();
-        let list = presets.as_array().or_else(|| presets["presets"].as_array()).cloned().unwrap_or_default();
-        list.iter().filter_map(|p| host(p["base_url"].as_str()?)).filter(|h| h != "localhost" && h != "127.0.0.1").collect()
+        let presets: Value =
+            serde_json::from_str(include_str!("../../ui/presets.json")).unwrap_or_default();
+        let list = presets
+            .as_array()
+            .or_else(|| presets["presets"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        list.iter()
+            .filter_map(|p| host(p["base_url"].as_str()?))
+            .filter(|h| h != "localhost" && h != "127.0.0.1")
+            .collect()
     });
     host(base_url).is_some_and(|h| hosts.contains(&h))
 }
@@ -174,8 +223,15 @@ enum Answer {
 }
 
 async fn answer(client: &reqwest::Client, ask: &Ask, headers: HeaderMap) -> Answer {
-    let sent = client.get(&ask.url).headers(headers).timeout(ASK_TIMEOUT).send().await;
-    let Ok(mut resp) = sent else { return Answer::Down };
+    let sent = client
+        .get(&ask.url)
+        .headers(headers)
+        .timeout(ASK_TIMEOUT)
+        .send()
+        .await;
+    let Ok(mut resp) = sent else {
+        return Answer::Down;
+    };
     match resp.status().as_u16() {
         200..=299 => {}
         401 | 403 => return Answer::Refused,
@@ -185,17 +241,27 @@ async fn answer(client: &reqwest::Client, ask: &Ask, headers: HeaderMap) -> Answ
     let mut body = Vec::new();
     loop {
         match resp.chunk().await {
-            Ok(Some(part)) if body.len() + part.len() <= MAX_ANSWER => body.extend_from_slice(&part),
+            Ok(Some(part)) if body.len() + part.len() <= MAX_ANSWER => {
+                body.extend_from_slice(&part)
+            }
             Ok(Some(_)) => return Answer::Unknown,
             Ok(None) => break,
             Err(_) => return Answer::Down,
         }
     }
-    serde_json::from_slice(&body).ok().and_then(|v| (ask.read)(&v)).map_or(Answer::Unknown, Answer::Found)
+    serde_json::from_slice(&body)
+        .ok()
+        .and_then(|v| (ask.read)(&v))
+        .map_or(Answer::Unknown, Answer::Found)
 }
 
 /// Asks one address after the other until one tells what is left.
-async fn ask_all(client: &reqwest::Client, asks: &[Ask], known: bool, headers: impl Fn(&Ask) -> HeaderMap) -> Report {
+async fn ask_all(
+    client: &reqwest::Client,
+    asks: &[Ask],
+    known: bool,
+    headers: impl Fn(&Ask) -> HeaderMap,
+) -> Report {
     let mut refused = false;
     for ask in asks {
         match answer(client, ask, headers(ask)).await {
@@ -203,13 +269,24 @@ async fn ask_all(client: &reqwest::Client, asks: &[Ask], known: bool, headers: i
             Answer::Unknown => {}
             Answer::Refused => refused = true,
             // Someone who is down or busy shouldn't get more questions.
-            Answer::Down => return nothing(Status::Unreachable, "The provider didn't answer. Exo tries again later."),
+            Answer::Down => {
+                return nothing(
+                    Status::Unreachable,
+                    "The provider didn't answer. Exo tries again later.",
+                )
+            }
         }
     }
     if refused && known {
-        return nothing(Status::Refused, "The provider doesn't let this key see what is left.");
+        return nothing(
+            Status::Refused,
+            "The provider doesn't let this key see what is left.",
+        );
     }
-    nothing(Status::NotShared, "This provider doesn't share what is left. Its website may show it.")
+    nothing(
+        Status::NotShared,
+        "This provider doesn't share what is left. Its website may show it.",
+    )
 }
 
 fn key_headers(entry: &ProviderEntry, key: &str, ask: &Ask) -> HeaderMap {
@@ -223,7 +300,11 @@ fn key_headers(entry: &ProviderEntry, key: &str, ask: &Ask) -> HeaderMap {
     if origin(&base).is_some_and(|o| Some(o) == origin(&ask.url)) {
         apply_provider_headers(&mut headers, entry, &base);
     }
-    let value = if ask.auth == Auth::Plain { key.to_owned() } else { format!("Bearer {key}") };
+    let value = if ask.auth == Auth::Plain {
+        key.to_owned()
+    } else {
+        format!("Bearer {key}")
+    };
     if let Ok(mut value) = HeaderValue::from_str(&value) {
         value.set_sensitive(true);
         headers.insert(AUTHORIZATION, value);
@@ -258,7 +339,10 @@ async fn check(state: &AppState, pid: &str, entry: &ProviderEntry, by_hand: bool
         None if !by_hand && shares_nothing(&base) => (Vec::new(), false),
         None => (read::relay(&base), false),
     };
-    ask_all(&state.client, &asks, known, |ask| key_headers(entry, key, ask)).await
+    ask_all(&state.client, &asks, known, |ask| {
+        key_headers(entry, key, ask)
+    })
+    .await
 }
 
 /// Whether Exo may ask this provider by itself.
@@ -311,14 +395,24 @@ pub async fn list(State(state): State<Arc<AppState>>) -> Json<Value> {
         refresh(&state);
     }
     let mut kept = state.balances.lock();
-    kept.retain(|pid, k| cfg.providers.get(pid).is_some_and(|entry| mark(entry) == k.mark));
+    kept.retain(|pid, k| {
+        cfg.providers
+            .get(pid)
+            .is_some_and(|entry| mark(entry) == k.mark)
+    });
     let items: HashMap<&String, &Report> = kept.iter().map(|(pid, k)| (pid, &k.report)).collect();
-    Json(json!({ "ok": true, "checking": state.balances.busy.load(Ordering::Acquire), "items": items }))
+    Json(
+        json!({ "ok": true, "checking": state.balances.busy.load(Ordering::Acquire), "items": items }),
+    )
 }
 
 pub async fn one(State(state): State<Arc<AppState>>, Path(pid): Path<String>) -> Response {
     let Some(entry) = state.config_snapshot().providers.get(&pid).cloned() else {
-        return (StatusCode::NOT_FOUND, Json(nothing(Status::NoKey, "This provider is gone."))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(nothing(Status::NoKey, "This provider is gone.")),
+        )
+            .into_response();
     };
     let report = check(&state, &pid, &entry, true).await;
     if report.ok && !may_ask(&state.config_snapshot(), &pid, &entry) {

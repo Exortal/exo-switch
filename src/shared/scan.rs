@@ -18,7 +18,13 @@ use std::path::{Path, PathBuf};
 const DEEP: usize = 6;
 const MOST_FOLDERS: usize = 40_000;
 /// Values that only the program that owns the file can fill in.
-const BLANKS: [&str; 5] = ["${input:", "${workspaceFolder", "${CLAUDE_PLUGIN_ROOT", "${command:", "${userHome"];
+const BLANKS: [&str; 5] = [
+    "${input:",
+    "${workspaceFolder",
+    "${CLAUDE_PLUGIN_ROOT",
+    "${command:",
+    "${userHome",
+];
 
 struct Skill {
     name: String,
@@ -48,7 +54,9 @@ fn walk(dir: &Path, deep: usize, left: &mut usize, out: &mut Vec<PathBuf>) {
         return out.push(dir.to_path_buf());
     }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else { continue };
+        let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
+            continue;
+        };
         let skip = name == "node_modules" || name == ".git";
         let folder = kind.is_dir() || (deep == 0 && kind.is_symlink() && entry.path().is_dir());
         if !folder || skip || deep >= DEEP {
@@ -71,7 +79,12 @@ fn changed(dir: &Path) -> std::time::SystemTime {
 fn skills_here() -> Vec<Skill> {
     let listed: BTreeSet<String> = std::iter::once(shared_dir())
         .chain(APPS.iter().map(|(app, _)| dir_of(app)))
-        .flat_map(|dir| skills::names_in(&dir).unwrap_or_default().into_iter().map(move |name| (dir.join(&name), name)))
+        .flat_map(|dir| {
+            skills::names_in(&dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |name| (dir.join(&name), name))
+        })
         .filter(|(dir, _)| is_skill(dir))
         .map(|(_, name)| name)
         .collect();
@@ -81,17 +94,26 @@ fn skills_here() -> Vec<Skill> {
         let mut dirs = Vec::new();
         walk(&folder, 0, &mut left, &mut dirs);
         for dir in dirs {
-            let Some(name) = dir.file_name().and_then(|n| n.to_str()).filter(|n| check_name(n).is_ok()) else {
+            let Some(name) = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| check_name(n).is_ok())
+            else {
                 continue;
             };
-            let kept = all.entry((name.to_string(), place.clone())).or_insert_with(|| dir.clone());
+            let kept = all
+                .entry((name.to_string(), place.clone()))
+                .or_insert_with(|| dir.clone());
             if changed(&dir) > changed(kept) {
                 *kept = dir;
             }
         }
     }
-    let skill = |((name, place), dir): ((String, String), PathBuf)| {
-        Skill { listed: listed.contains(&name), name, place, dir }
+    let skill = |((name, place), dir): ((String, String), PathBuf)| Skill {
+        listed: listed.contains(&name),
+        name,
+        place,
+        dir,
     };
     all.into_iter().map(skill).collect()
 }
@@ -106,12 +128,17 @@ fn cc_switch_servers() -> Result<Vec<(String, Value)>, String> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let db = Connection::open_with_flags(&file, flags)?;
         // Older versions don't have the table.
-        if !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'mcp_servers'")?.exists([])? {
+        if !db
+            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'mcp_servers'")?
+            .exists([])?
+        {
             return Ok(Vec::new());
         }
         let mut rows = db.prepare("SELECT name, server_config FROM mcp_servers ORDER BY name")?;
         let rows = rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let parsed = rows.map(|row| row.map(|(name, text)| (name, serde_json::from_str(&text).unwrap_or_default())));
+        let parsed = rows.map(|row| {
+            row.map(|(name, text)| (name, serde_json::from_str(&text).unwrap_or_default()))
+        });
         parsed.collect()
     };
     read().map_err(|_| "Exo can't read CC Switch's servers.".to_string())
@@ -119,7 +146,10 @@ fn cc_switch_servers() -> Result<Vec<(String, Value)>, String> {
 
 fn blank(spec: &Spec) -> Option<String> {
     let text = serde_json::to_string(spec).unwrap_or_default();
-    BLANKS.iter().any(|b| text.contains(b)).then(|| "Only works in the program it is from".to_string())
+    BLANKS
+        .iter()
+        .any(|b| text.contains(b))
+        .then(|| "Only works in the program it is from".to_string())
 }
 
 /// All servers, and what couldn't be read.
@@ -127,36 +157,61 @@ fn servers_here(store: &Store) -> (Vec<Found>, Vec<String>) {
     let (mut all, mut problems) = (Vec::<Found>::new(), Vec::new());
     let mut add = |place: &str, name: &str, spec: Option<Spec>| {
         let Some(spec) = spec else { return };
-        let problem = spec::check_name(name).and_then(|()| spec.check()).err().or_else(|| blank(&spec));
-        let found = Found { name: name.into(), place: place.into(), listed: servers::knows(store, name), spec, problem };
+        let problem = spec::check_name(name)
+            .and_then(|()| spec.check())
+            .err()
+            .or_else(|| blank(&spec));
+        let found = Found {
+            name: name.into(),
+            place: place.into(),
+            listed: servers::knows(store, name),
+            spec,
+            problem,
+        };
         if !all.iter().any(|f| f.id() == found.id()) {
             all.push(found);
         }
     };
     let entry = |value: &Value| value.as_object().and_then(Spec::parse);
-    let own = look(|draft| APPS.iter().map(|(app, name)| (*name, native::found(draft, app))).collect::<Vec<_>>());
+    let own = look(|draft| {
+        APPS.iter()
+            .map(|(app, name)| (*name, native::found(draft, app)))
+            .collect::<Vec<_>>()
+    });
     for (place, found) in own {
         match found {
-            Ok(found) => found.into_iter().for_each(|(name, spec)| add(place, &name, Some(spec))),
+            Ok(found) => found
+                .into_iter()
+                .for_each(|(name, spec)| add(place, &name, Some(spec))),
             Err(_) => problems.push(format!("Exo can't read {place}'s file.")),
         }
     }
     match cc_switch_servers() {
-        Ok(rows) => rows.iter().for_each(|(name, value)| add("CC Switch", name, entry(value))),
+        Ok(rows) => rows
+            .iter()
+            .for_each(|(name, value)| add("CC Switch", name, entry(value))),
         Err(problem) => problems.push(problem),
     }
     for (place, file, key) in places::server_files() {
         match places::read_json(&file) {
             Ok(doc) => {
-                let servers = doc.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
-                servers.iter().for_each(|(name, value)| add(&place, name, entry(value)));
+                let servers = doc
+                    .get(key)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                servers
+                    .iter()
+                    .for_each(|(name, value)| add(&place, name, entry(value)));
             }
             Err(problem) => problems.push(problem),
         }
     }
     for (place, servers) in places::claude_project_servers() {
         let servers: Map<String, Value> = servers;
-        servers.iter().for_each(|(name, value)| add(&place, name, entry(value)));
+        servers
+            .iter()
+            .for_each(|(name, value)| add(&place, name, entry(value)));
     }
     (all, problems)
 }
@@ -167,7 +222,14 @@ fn reach(spec: &Spec) -> String {
         Spec::Stdio { command, .. } => command.clone(),
         Spec::Http { url, .. } | Spec::Sse { url, .. } => reqwest::Url::parse(url).map_or_else(
             |_| String::new(),
-            |u| format!("{}://{}{}", u.scheme(), u.host_str().unwrap_or_default(), u.path()),
+            |u| {
+                format!(
+                    "{}://{}{}",
+                    u.scheme(),
+                    u.host_str().unwrap_or_default(),
+                    u.path()
+                )
+            },
         ),
     }
 }
@@ -178,14 +240,20 @@ pub fn scan() -> Result<Value, String> {
     let skills = skills_here();
     let skill = |s: &Skill| {
         // Texts are only read for what the page shows.
-        let about = if s.listed { String::new() } else { skills::describe(&s.dir) };
+        let about = if s.listed {
+            String::new()
+        } else {
+            skills::describe(&s.dir)
+        };
         json!({ "id": s.dir.to_string_lossy(), "name": s.name, "place": s.place, "about": about, "listed": s.listed })
     };
     let server = |f: &Found| {
         json!({ "id": f.id(), "name": f.name, "place": f.place, "about": reach(&f.spec),
             "listed": f.listed, "problem": f.problem })
     };
-    let plugins = places::plugins().into_iter().map(|(app, name)| json!({ "app": app, "name": name }));
+    let plugins = places::plugins()
+        .into_iter()
+        .map(|(app, name)| json!({ "app": app, "name": name }));
     Ok(json!({
         "ok": true,
         "skills": skills.iter().map(skill).collect::<Vec<_>>(),
@@ -216,7 +284,11 @@ fn add_servers(ids: &[String]) -> Result<(usize, Vec<String>), String> {
                 // The app it is from has it already, so it is on there.
                 let from = APPS.iter().filter(|(_, name)| *name == found.place);
                 let apps = from.map(|(app, _)| app.to_string()).collect();
-                store.servers.push(Server { name: found.name.clone(), spec: found.spec.clone(), apps });
+                store.servers.push(Server {
+                    name: found.name.clone(),
+                    spec: found.spec.clone(),
+                    apps,
+                });
                 added += 1;
             }
         }
@@ -227,7 +299,11 @@ fn add_servers(ids: &[String]) -> Result<(usize, Vec<String>), String> {
 }
 
 fn add_skills(ids: &[String]) -> (usize, Vec<String>) {
-    let here = if ids.is_empty() { Vec::new() } else { skills_here() };
+    let here = if ids.is_empty() {
+        Vec::new()
+    } else {
+        skills_here()
+    };
     let _guard = skills::one_at_a_time();
     let (mut added, mut problems) = (0, Vec::new());
     for id in ids {
@@ -236,7 +312,14 @@ fn add_skills(ids: &[String]) -> (usize, Vec<String>) {
             continue;
         };
         let taken = is_skill(&shared_dir().join(&skill.name));
-        let done = if taken { Err(format!("There is a shared skill called {} already.", skill.name)) } else { skills::copy_in(&skill.name, &skill.dir) };
+        let done = if taken {
+            Err(format!(
+                "There is a shared skill called {} already.",
+                skill.name
+            ))
+        } else {
+            skills::copy_in(&skill.name, &skill.dir)
+        };
         match done {
             Ok(()) => added += 1,
             Err(problem) => problems.push(problem),
@@ -254,11 +337,21 @@ pub fn add(skill_ids: &[String], server_ids: &[String]) -> Result<String, String
     let (skills, more) = add_skills(skill_ids);
     problems.extend(more);
     let many = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
-    let done = [(skills, "skill"), (servers, "server")].into_iter().filter(|(n, _)| *n > 0);
-    let done = done.map(|(n, what)| many(n, what)).collect::<Vec<_>>().join(" and ");
+    let done = [(skills, "skill"), (servers, "server")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0);
+    let done = done
+        .map(|(n, what)| many(n, what))
+        .collect::<Vec<_>>()
+        .join(" and ");
     match (done.is_empty(), problems.as_slice()) {
         (true, [first, ..]) => Err(first.clone()),
-        (_, []) => Ok(format!("Added {done}. Now tick the apps that should have them")),
-        (_, [first, ..]) => Ok(format!("Added {done}. {} left out: {first}", problems.len())),
+        (_, []) => Ok(format!(
+            "Added {done}. Now tick the apps that should have them"
+        )),
+        (_, [first, ..]) => Ok(format!(
+            "Added {done}. {} left out: {first}",
+            problems.len()
+        )),
     }
 }

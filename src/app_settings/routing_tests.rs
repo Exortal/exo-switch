@@ -33,32 +33,60 @@ async fn provider(
 ) -> Response {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let bearer = header("authorization").and_then(|v| v.strip_prefix("Bearer "));
-    let key = bearer.or(header("x-api-key")).unwrap_or_default().to_string();
+    let key = bearer
+        .or(header("x-api-key"))
+        .unwrap_or_default()
+        .to_string();
     let body: Value = serde_json::from_str(&body).unwrap_or_default();
     let model = body["model"].as_str().unwrap_or_default().to_string();
     let path = uri.path().to_string();
-    let effort = body["reasoning_effort"].as_str().or(body["reasoning"]["effort"].as_str()).or(body["output_config"]["effort"].as_str()).map(str::to_string);
-    calls.lock().unwrap().push(Call { path: path.clone(), key: key.clone(), model: model.clone(), effort: effort.clone() });
+    let effort = body["reasoning_effort"]
+        .as_str()
+        .or(body["reasoning"]["effort"].as_str())
+        .or(body["output_config"]["effort"].as_str())
+        .map(str::to_string);
+    calls.lock().unwrap().push(Call {
+        path: path.clone(),
+        key: key.clone(),
+        model: model.clone(),
+        effort: effort.clone(),
+    });
     let refused = match (model.as_str(), effort.as_deref()) {
-        ("up-to-high", Some("xhigh" | "max")) => Some("Invalid value 'xhigh' for reasoning_effort. Use low, medium or high."),
+        ("up-to-high", Some("xhigh" | "max")) => {
+            Some("Invalid value 'xhigh' for reasoning_effort. Use low, medium or high.")
+        }
         ("no-thinking", Some(_)) => Some("Unsupported parameter: reasoning_effort"),
         ("always-fails", _) => Some("The prompt is wrong."),
         _ => None,
     };
     if let Some(why) = refused {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "message": why } }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": why } })),
+        )
+            .into_response();
     }
     if key == "key-down" {
         return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
     }
-    let asked = calls.lock().unwrap().iter().filter(|c| c.key == key).count();
+    let asked = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.key == key)
+        .count();
     let wait = match key.as_str() {
         "key-busy" => Some("20"),
         "key-once" if asked == 1 => Some("1"),
         _ => None,
     };
     if let Some(wait) = wait {
-        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", wait)], "too many requests").into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", wait)],
+            "too many requests",
+        )
+            .into_response();
     }
     let text = format!("answer from {key}");
     Json(if path.ends_with("/chat/completions") {
@@ -105,13 +133,27 @@ impl Exo {
         .unwrap();
         let state = AppState::new(cfg);
         let router = Router::new()
-            .route("/p/:provider_id/v1/*subpath", axum::routing::any(crate::route_named_provider))
-            .route("/p/:provider_id/b3code/v1/*subpath", axum::routing::any(crate::b3code::route))
-            .route("/v1/*subpath", axum::routing::any(crate::route_default_provider))
+            .route(
+                "/p/:provider_id/v1/*subpath",
+                axum::routing::any(crate::route_named_provider),
+            )
+            .route(
+                "/p/:provider_id/b3code/v1/*subpath",
+                axum::routing::any(crate::b3code::route),
+            )
+            .route(
+                "/v1/*subpath",
+                axum::routing::any(crate::route_default_provider),
+            )
             .with_state(state.clone());
         let base = serve(router).await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        Exo { state, calls, base, http }
+        Exo {
+            state,
+            calls,
+            base,
+            http,
+        }
     }
 
     fn set(&self, app: &str, ids: &[&str]) {
@@ -134,7 +176,11 @@ impl Exo {
         }
         let answer = request.send().await.unwrap();
         let status = answer.status().as_u16();
-        (status, answer.text().await.unwrap(), self.calls.lock().unwrap().clone())
+        (
+            status,
+            answer.text().await.unwrap(),
+            self.calls.lock().unwrap().clone(),
+        )
     }
 }
 
@@ -152,7 +198,9 @@ fn run(name: &str, body: fn()) {
 fn block_on(work: impl std::future::Future<Output = ()>) {
     fresh_profile();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(60), work).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), work)
+            .await
+            .unwrap();
     });
 }
 
@@ -160,302 +208,542 @@ fn block_on(work: impl std::future::Future<Output = ()>) {
 /// takes every level.
 #[test]
 fn the_thinking_level_reaches_chat_providers() {
-    run("the_thinking_level_reaches_chat_providers", || block_on(async {
-        let exo = Exo::start().await;
-        let ask = |model: &'static str, effort: Value, stream: bool| {
-            let exo = &exo;
-            async move {
-                exo.calls.lock().unwrap().clear();
-                let body = json!({ "model": model, "input": "hi", "stream": stream, "reasoning": { "effort": effort, "summary": "auto" } });
-                let answer = exo.http.post(format!("{}/p/chat/v1/responses", exo.base)).json(&body).send().await.unwrap();
-                let status = answer.status().as_u16();
-                let levels: Vec<_> = exo.calls.lock().unwrap().iter().map(|c| c.effort.clone().unwrap_or_default()).collect();
-                (status, levels.join(","))
+    run("the_thinking_level_reaches_chat_providers", || {
+        block_on(async {
+            let exo = Exo::start().await;
+            let ask = |model: &'static str, effort: Value, stream: bool| {
+                let exo = &exo;
+                async move {
+                    exo.calls.lock().unwrap().clear();
+                    let body = json!({ "model": model, "input": "hi", "stream": stream, "reasoning": { "effort": effort, "summary": "auto" } });
+                    let answer = exo
+                        .http
+                        .post(format!("{}/p/chat/v1/responses", exo.base))
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = answer.status().as_u16();
+                    let levels: Vec<_> = exo
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|c| c.effort.clone().unwrap_or_default())
+                        .collect();
+                    (status, levels.join(","))
+                }
+            };
+            let is = |levels: &str| (200, levels.to_string());
+            for stream in [false, true] {
+                for level in ["low", "high", "xhigh"] {
+                    assert_eq!(
+                        ask("thinks", json!(level), stream).await,
+                        is(level),
+                        "{level} {stream}"
+                    );
+                }
+                assert_eq!(
+                    ask("thinks", Value::Null, stream).await,
+                    is(""),
+                    "nothing is made up"
+                );
+                let (status, levels) = ask("always-fails", json!("high"), stream).await;
+                assert_eq!(
+                    (status, levels.split(',').any(|l| l != "high")),
+                    (400, false),
+                    "another mistake changes nothing"
+                );
             }
-        };
-        let is = |levels: &str| (200, levels.to_string());
-        for stream in [false, true] {
-            for level in ["low", "high", "xhigh"] {
-                assert_eq!(ask("thinks", json!(level), stream).await, is(level), "{level} {stream}");
-            }
-            assert_eq!(ask("thinks", Value::Null, stream).await, is(""), "nothing is made up");
-            let (status, levels) = ask("always-fails", json!("high"), stream).await;
-            assert_eq!((status, levels.split(',').any(|l| l != "high")), (400, false), "another mistake changes nothing");
-        }
-        // The first time Exo finds out. After that it knows, streaming or not.
-        assert_eq!(ask("up-to-high", json!("xhigh"), true).await, is("xhigh,high"));
-        assert_eq!(ask("up-to-high", json!("xhigh"), false).await, is("high"));
-        assert_eq!(ask("up-to-high", json!("low"), true).await, is("low"));
-        assert_eq!(ask("no-thinking", json!("max"), false).await, is("max,xhigh,high,"));
-        assert_eq!(ask("no-thinking", json!("max"), true).await, is(""));
-        assert_eq!(ask("no-thinking", json!("low"), true).await, is("low,"));
-    }));
+            // The first time Exo finds out. After that it knows, streaming or not.
+            assert_eq!(
+                ask("up-to-high", json!("xhigh"), true).await,
+                is("xhigh,high")
+            );
+            assert_eq!(ask("up-to-high", json!("xhigh"), false).await, is("high"));
+            assert_eq!(ask("up-to-high", json!("low"), true).await, is("low"));
+            assert_eq!(
+                ask("no-thinking", json!("max"), false).await,
+                is("max,xhigh,high,")
+            );
+            assert_eq!(ask("no-thinking", json!("max"), true).await, is(""));
+            assert_eq!(ask("no-thinking", json!("low"), true).await, is("low,"));
+        })
+    });
 }
 
 #[test]
 fn a_level_picked_in_exo_is_used_in_every_format() {
-    run("a_level_picked_in_exo_is_used_in_every_format", || block_on(async {
-        let exo = Exo::start().await;
-        let ids = ["exo/main@high/m", "exo/chat@high/m", "exo/claude@high/claude-opus-5-6", "exo/chat@max/up-to-high", "exo/chat/free"];
-        exo.set("opencode", &ids);
-        for format in FORMATS {
-            for id in &ids[..3] {
-                let (status, text, calls) = exo.ask(format, id).await;
-                assert_eq!(status, 200, "{format} {id}: {text}");
-                assert_eq!(calls.last().unwrap().effort.as_deref(), Some("high"), "{format} {id}: {calls:?}");
-                assert!(!calls[0].model.contains('@'), "{calls:?}");
+    run("a_level_picked_in_exo_is_used_in_every_format", || {
+        block_on(async {
+            let exo = Exo::start().await;
+            let ids = [
+                "exo/main@high/m",
+                "exo/chat@high/m",
+                "exo/claude@high/claude-opus-5-6",
+                "exo/chat@max/up-to-high",
+                "exo/chat/free",
+            ];
+            exo.set("opencode", &ids);
+            for format in FORMATS {
+                for id in &ids[..3] {
+                    let (status, text, calls) = exo.ask(format, id).await;
+                    assert_eq!(status, 200, "{format} {id}: {text}");
+                    assert_eq!(
+                        calls.last().unwrap().effort.as_deref(),
+                        Some("high"),
+                        "{format} {id}: {calls:?}"
+                    );
+                    assert!(!calls[0].model.contains('@'), "{calls:?}");
+                }
+                assert_eq!(
+                    exo.ask(format, "exo-claude/main@high/m[1m]").await.2[0]
+                        .effort
+                        .as_deref(),
+                    Some("high")
+                );
+                let (status, _, calls) = exo.ask(format, "exo/chat@max/up-to-high").await;
+                assert_eq!(
+                    (status, calls.last().unwrap().effort.as_deref()),
+                    (200, Some("high")),
+                    "{format}: {calls:?}"
+                );
+                assert_eq!(
+                    exo.ask(format, "exo/chat/free").await.2[0].effort,
+                    None,
+                    "the app decides"
+                );
+                // An open chat still has the old level, or none.
+                assert_eq!(exo.ask(format, "exo/main/m").await.0, 200);
+                assert_eq!(exo.ask(format, "exo/main@low/other").await.0, 400);
             }
-            assert_eq!(exo.ask(format, "exo-claude/main@high/m[1m]").await.2[0].effort.as_deref(), Some("high"));
-            let (status, _, calls) = exo.ask(format, "exo/chat@max/up-to-high").await;
-            assert_eq!((status, calls.last().unwrap().effort.as_deref()), (200, Some("high")), "{format}: {calls:?}");
-            assert_eq!(exo.ask(format, "exo/chat/free").await.2[0].effort, None, "the app decides");
-            // An open chat still has the old level, or none.
-            assert_eq!(exo.ask(format, "exo/main/m").await.0, 200);
-            assert_eq!(exo.ask(format, "exo/main@low/other").await.0, 400);
-        }
-    }));
+        })
+    });
 }
 
 #[test]
 fn the_page_gives_an_app_models_with_levels() {
-    run("the_page_gives_an_app_models_with_levels", || block_on(async {
-        let exo = Exo::start().await;
-        // Off, so that saving never touches a program on this PC.
-        exo.state.update_config(|cfg| cfg.restart_codex_on_switch = false);
-        let router = Router::new()
-            .route("/:app/models", axum::routing::post(super::set_models))
-            .with_state(exo.state.clone());
-        let page = serve(router).await;
-        let save = |app: &'static str, ids: &'static [&'static str]| {
-            let ask = exo.http.post(format!("{page}/{app}/models")).json(&json!(ids));
-            async move {
-                let answer = ask.send().await.unwrap();
-                (answer.status().as_u16(), answer.json::<serde_json::Value>().await.unwrap())
+    run("the_page_gives_an_app_models_with_levels", || {
+        block_on(async {
+            let exo = Exo::start().await;
+            // Off, so that saving never touches a program on this PC.
+            exo.state
+                .update_config(|cfg| cfg.restart_codex_on_switch = false);
+            let router = Router::new()
+                .route("/:app/models", axum::routing::post(super::set_models))
+                .with_state(exo.state.clone());
+            let page = serve(router).await;
+            let save = |app: &'static str, ids: &'static [&'static str]| {
+                let ask = exo
+                    .http
+                    .post(format!("{page}/{app}/models"))
+                    .json(&json!(ids));
+                async move {
+                    let answer = ask.send().await.unwrap();
+                    (
+                        answer.status().as_u16(),
+                        answer.json::<serde_json::Value>().await.unwrap(),
+                    )
+                }
+            };
+            let good: &[&str] = &["exo/chat@high/m", "exo/main/m"];
+            for app in ["opencode", "pi", "codex", "claude"] {
+                let (status, said) = save(app, good).await;
+                assert_eq!(status, 200, "{app}: {said}");
+                assert_eq!(super::models::models(app), good, "{app}");
             }
-        };
-        let good: &[&str] = &["exo/chat@high/m", "exo/main/m"];
-        for app in ["opencode", "pi", "codex", "claude"] {
-            let (status, said) = save(app, good).await;
-            assert_eq!(status, 200, "{app}: {said}");
-            assert_eq!(super::models::models(app), good, "{app}");
-        }
-        let (_, _, calls) = exo.ask("chat/completions", "exo/chat@high/m").await;
-        assert_eq!(calls[0].effort.as_deref(), Some("high"));
-        for (app, ids) in [("opencode", &["exo/chat@huge/m"][..]), ("opencode", &["exo/gone/m"]), ("opencode", &[]), ("nothing", good)] {
-            let (status, said) = save(app, ids).await;
-            assert_eq!((status, &said["ok"]), (400, &json!(false)), "{app} {ids:?}");
-            assert!(said["message"].as_str().is_some_and(|m| m.len() > 10), "the page shows a reason: {said}");
-        }
-        assert_eq!(super::models::models("opencode"), good, "a mistake changes nothing");
-        super::undo_last("opencode").unwrap();
-        assert!(super::models::models("opencode").is_empty());
-    }));
+            let (_, _, calls) = exo.ask("chat/completions", "exo/chat@high/m").await;
+            assert_eq!(calls[0].effort.as_deref(), Some("high"));
+            for (app, ids) in [
+                ("opencode", &["exo/chat@huge/m"][..]),
+                ("opencode", &["exo/gone/m"]),
+                ("opencode", &[]),
+                ("nothing", good),
+            ] {
+                let (status, said) = save(app, ids).await;
+                assert_eq!((status, &said["ok"]), (400, &json!(false)), "{app} {ids:?}");
+                assert!(
+                    said["message"].as_str().is_some_and(|m| m.len() > 10),
+                    "the page shows a reason: {said}"
+                );
+            }
+            assert_eq!(
+                super::models::models("opencode"),
+                good,
+                "a mistake changes nothing"
+            );
+            super::undo_last("opencode").unwrap();
+            assert!(super::models::models("opencode").is_empty());
+        })
+    });
 }
 
 const FORMATS: [&str; 3] = ["responses", "chat/completions", "messages"];
 
 #[test]
 fn each_model_goes_to_its_own_provider_in_every_format() {
-    run("each_model_goes_to_its_own_provider_in_every_format", || block_on(async {
-        let exo = Exo::start().await;
-        exo.set("opencode", &["exo/main/same", "exo/chat/same", "exo/claude/org/claude-x"]);
-        for format in FORMATS {
-            for (pid, model) in [("main", "same"), ("chat", "same"), ("claude", "org/claude-x")] {
-                for id in [format!("exo/{pid}/{model}"), format!("exo-claude/{pid}/{model}[1m]")] {
-                    let (status, text, calls) = exo.ask(format, &id).await;
-                    assert_eq!(status, 200, "{format} {id}: {text}");
-                    assert!(text.contains(&format!("answer from key-{pid}")), "{format} {id}: {text}");
-                    assert_eq!(calls.len(), 1, "{calls:?}");
-                    assert_eq!((calls[0].key.as_str(), calls[0].model.as_str()),
-                        (format!("key-{pid}").as_str(), model), "{format} {id}");
-                    assert!(calls[0].path.starts_with(&format!("/{pid}/")), "{calls:?}");
+    run(
+        "each_model_goes_to_its_own_provider_in_every_format",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.set(
+                    "opencode",
+                    &["exo/main/same", "exo/chat/same", "exo/claude/org/claude-x"],
+                );
+                for format in FORMATS {
+                    for (pid, model) in [
+                        ("main", "same"),
+                        ("chat", "same"),
+                        ("claude", "org/claude-x"),
+                    ] {
+                        for id in [
+                            format!("exo/{pid}/{model}"),
+                            format!("exo-claude/{pid}/{model}[1m]"),
+                        ] {
+                            let (status, text, calls) = exo.ask(format, &id).await;
+                            assert_eq!(status, 200, "{format} {id}: {text}");
+                            assert!(
+                                text.contains(&format!("answer from key-{pid}")),
+                                "{format} {id}: {text}"
+                            );
+                            assert_eq!(calls.len(), 1, "{calls:?}");
+                            assert_eq!(
+                                (calls[0].key.as_str(), calls[0].model.as_str()),
+                                (format!("key-{pid}").as_str(), model),
+                                "{format} {id}"
+                            );
+                            assert!(calls[0].path.starts_with(&format!("/{pid}/")), "{calls:?}");
+                        }
+                    }
+                    // A plain name still belongs to the app's own route.
+                    let (_, _, calls) = exo.ask(format, "plain").await;
+                    assert_eq!(
+                        (calls[0].key.as_str(), calls[0].model.as_str()),
+                        ("key-main", "plain")
+                    );
                 }
-            }
-            // A plain name still belongs to the app's own route.
-            let (_, _, calls) = exo.ask(format, "plain").await;
-            assert_eq!((calls[0].key.as_str(), calls[0].model.as_str()), ("key-main", "plain"));
-        }
-    }));
+            })
+        },
+    );
 }
 
 #[test]
 fn a_removed_model_or_a_broken_provider_never_reaches_another_one() {
-    run("a_removed_model_or_a_broken_provider_never_reaches_another_one", || block_on(async {
-        let exo = Exo::start().await;
-        exo.set("pi", &["exo/chat/a", "exo/chat/b", "exo/down/a"]);
-        exo.set("pi", &["exo/chat/a", "exo/down/a"]);
-        for format in FORMATS {
-            let (status, text, calls) = exo.ask(format, "exo/chat/b").await;
-            assert_eq!(status, 400, "{format}: {text}");
-            assert!(text.contains("no longer offers"), "{format}: {text}");
-            assert!(calls.is_empty(), "{format}: {calls:?}");
+    run(
+        "a_removed_model_or_a_broken_provider_never_reaches_another_one",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.set("pi", &["exo/chat/a", "exo/chat/b", "exo/down/a"]);
+                exo.set("pi", &["exo/chat/a", "exo/down/a"]);
+                for format in FORMATS {
+                    let (status, text, calls) = exo.ask(format, "exo/chat/b").await;
+                    assert_eq!(status, 400, "{format}: {text}");
+                    assert!(text.contains("no longer offers"), "{format}: {text}");
+                    assert!(calls.is_empty(), "{format}: {calls:?}");
 
-            let (status, _, calls) = exo.ask(format, "exo/down/a").await;
-            assert!(status >= 400, "{format}");
-            assert!(calls.iter().all(|c| c.key == "key-down"), "{format}: {calls:?}");
-        }
-        exo.state.update_config(|cfg| cfg.providers.remove("chat"));
-        let (status, _, calls) = exo.ask("messages", "exo/chat/a").await;
-        assert_eq!((status, calls.len()), (400, 0));
-    }));
+                    let (status, _, calls) = exo.ask(format, "exo/down/a").await;
+                    assert!(status >= 400, "{format}");
+                    assert!(
+                        calls.iter().all(|c| c.key == "key-down"),
+                        "{format}: {calls:?}"
+                    );
+                }
+                exo.state.update_config(|cfg| cfg.providers.remove("chat"));
+                let (status, _, calls) = exo.ask("messages", "exo/chat/a").await;
+                assert_eq!((status, calls.len()), (400, 0));
+            })
+        },
+    );
 }
 
 /// b3 code has no list of its own: it asks for one, then sends back the names it got.
 #[test]
 fn b3_code_gets_its_models_from_exo_and_reaches_every_provider() {
-    run("b3_code_gets_its_models_from_exo_and_reaches_every_provider", || block_on(async {
-        let exo = Exo::start().await;
-        exo.set("pi", &["exo/chat/only-in-pi"]);
-        exo.set("b3code", &["exo/main@high/m", "exo/chat/m", "exo/claude/claude-opus-5-6"]);
-        let settings = fs::read_to_string(&crate::b3code::settings_paths()[0]).unwrap();
-        let settings: Value = serde_json::from_str(&settings).unwrap();
-        let address = settings["providerInstances"]["exo"]["config"]["baseUrl"].as_str().unwrap();
-        let base = format!("{}/p/{}", exo.base, address.split_once("/p/").unwrap().1);
+    run(
+        "b3_code_gets_its_models_from_exo_and_reaches_every_provider",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.set("pi", &["exo/chat/only-in-pi"]);
+                exo.set(
+                    "b3code",
+                    &[
+                        "exo/main@high/m",
+                        "exo/chat/m",
+                        "exo/claude/claude-opus-5-6",
+                    ],
+                );
+                let settings = fs::read_to_string(&crate::b3code::settings_paths()[0]).unwrap();
+                let settings: Value = serde_json::from_str(&settings).unwrap();
+                let address = settings["providerInstances"]["exo"]["config"]["baseUrl"]
+                    .as_str()
+                    .unwrap();
+                let base = format!("{}/p/{}", exo.base, address.split_once("/p/").unwrap().1);
 
-        let listed: Value = exo.http.get(format!("{base}/models")).send().await.unwrap().json().await.unwrap();
-        let shown: Vec<_> = listed["data"].as_array().unwrap().iter()
-            .map(|m| (m["id"].as_str().unwrap(), m["name"].as_str().unwrap(), m["owned_by"].as_str().unwrap())).collect();
-        assert_eq!(shown, [("exo/main@high/m", "m (main, high)", "main"), ("exo/chat/m", "m (chat)", "chat"),
-            ("exo/claude/claude-opus-5-6", "claude-opus-5-6 (claude)", "claude")]);
+                let listed: Value = exo
+                    .http
+                    .get(format!("{base}/models"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let shown: Vec<_> = listed["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| {
+                        (
+                            m["id"].as_str().unwrap(),
+                            m["name"].as_str().unwrap(),
+                            m["owned_by"].as_str().unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    shown,
+                    [
+                        ("exo/main@high/m", "m (main, high)", "main"),
+                        ("exo/chat/m", "m (chat)", "chat"),
+                        (
+                            "exo/claude/claude-opus-5-6",
+                            "claude-opus-5-6 (claude)",
+                            "claude"
+                        )
+                    ]
+                );
 
-        for ((id, ..), (key, effort)) in shown.iter().zip([("key-main", "high"), ("key-chat", "low"), ("key-claude", "low")]) {
-            exo.calls.lock().unwrap().clear();
-            let body = json!({ "model": id, "input": "hi", "reasoning": { "effort": "low" } });
-            let answer = exo.http.post(format!("{base}/responses")).json(&body).send().await.unwrap();
-            assert_eq!(answer.status().as_u16(), 200, "{id}");
-            let calls = exo.calls.lock().unwrap().clone();
-            assert_eq!((calls[0].key.as_str(), calls[0].effort.as_deref()), (key, Some(effort)), "{id}: {calls:?}");
-        }
-        let activity = exo.state.activity.lock().unwrap();
-        assert!(activity.len() == 3 && activity.iter().all(|r| r.client == "b3code"), "Exo knows who asked");
-    }));
+                for ((id, ..), (key, effort)) in shown.iter().zip([
+                    ("key-main", "high"),
+                    ("key-chat", "low"),
+                    ("key-claude", "low"),
+                ]) {
+                    exo.calls.lock().unwrap().clear();
+                    let body =
+                        json!({ "model": id, "input": "hi", "reasoning": { "effort": "low" } });
+                    let answer = exo
+                        .http
+                        .post(format!("{base}/responses"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(answer.status().as_u16(), 200, "{id}");
+                    let calls = exo.calls.lock().unwrap().clone();
+                    assert_eq!(
+                        (calls[0].key.as_str(), calls[0].effort.as_deref()),
+                        (key, Some(effort)),
+                        "{id}: {calls:?}"
+                    );
+                }
+                let activity = exo.state.activity.lock().unwrap();
+                assert!(
+                    activity.len() == 3 && activity.iter().all(|r| r.client == "b3code"),
+                    "Exo knows who asked"
+                );
+            })
+        },
+    );
 }
 
 #[test]
 fn claude_code_and_desktop_reach_every_provider() {
-    run("claude_code_and_desktop_reach_every_provider", || block_on(async {
-        let exo = Exo::start().await;
-        exo.set("claude", &["exo/chat/gpt-x", "exo/claude/claude-y"]);
-        let settings = fs::read_to_string(claude_settings_path()).unwrap();
-        let settings: Value = serde_json::from_str(&settings).unwrap();
-        assert_eq!(settings["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"], "1");
-        assert_eq!(settings["model"], "exo-claude/chat/gpt-x");
+    run("claude_code_and_desktop_reach_every_provider", || {
+        block_on(async {
+            let exo = Exo::start().await;
+            exo.set("claude", &["exo/chat/gpt-x", "exo/claude/claude-y"]);
+            let settings = fs::read_to_string(claude_settings_path()).unwrap();
+            let settings: Value = serde_json::from_str(&settings).unwrap();
+            assert_eq!(
+                settings["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"],
+                "1"
+            );
+            assert_eq!(settings["model"], "exo-claude/chat/gpt-x");
 
-        let url = settings["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap();
-        let path = url.split_once("/p/").unwrap().1;
-        let ask = format!("{}/p/{path}/v1/models?limit=1000", exo.base);
-        let listed: Value = exo.http.get(ask).send().await.unwrap().json().await.unwrap();
-        let shown: Vec<_> = listed["data"].as_array().unwrap().iter()
-            .map(|m| m["id"].as_str().unwrap()).collect();
-        assert_eq!(shown, ["exo-claude/chat/gpt-x", "exo-claude/claude/claude-y"]);
-        assert_eq!(listed["data"][0]["display_name"], "gpt-x (chat)");
+            let url = settings["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap();
+            let path = url.split_once("/p/").unwrap().1;
+            let ask = format!("{}/p/{path}/v1/models?limit=1000", exo.base);
+            let listed: Value = exo
+                .http
+                .get(ask)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let shown: Vec<_> = listed["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                shown,
+                ["exo-claude/chat/gpt-x", "exo-claude/claude/claude-y"]
+            );
+            assert_eq!(listed["data"][0]["display_name"], "gpt-x (chat)");
 
-        let desktop = || -> Vec<(String, String)> {
-            let text = fs::read_to_string(config::claude_desktop_profile_path()).unwrap();
-            let profile: Value = serde_json::from_str(&text).unwrap();
-            profile["inferenceModels"].as_array().unwrap().iter()
-                .map(|m| (m["name"].as_str().unwrap().into(), m["labelOverride"].as_str().unwrap().into()))
-                .collect()
-        };
-        let before = desktop();
-        assert_eq!(before[0].1, "gpt-x (chat)");
-        for ((name, _), key) in before.iter().zip(["key-chat", "key-claude"]) {
-            let (status, text, calls) = exo.ask("messages", name).await;
-            assert_eq!(status, 200, "{text}");
-            assert_eq!(calls[0].key, key);
-        }
+            let desktop = || -> Vec<(String, String)> {
+                let text = fs::read_to_string(config::claude_desktop_profile_path()).unwrap();
+                let profile: Value = serde_json::from_str(&text).unwrap();
+                profile["inferenceModels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| {
+                        (
+                            m["name"].as_str().unwrap().into(),
+                            m["labelOverride"].as_str().unwrap().into(),
+                        )
+                    })
+                    .collect()
+            };
+            let before = desktop();
+            assert_eq!(before[0].1, "gpt-x (chat)");
+            for ((name, _), key) in before.iter().zip(["key-chat", "key-claude"]) {
+                let (status, text, calls) = exo.ask("messages", name).await;
+                assert_eq!(status, 200, "{text}");
+                assert_eq!(calls[0].key, key);
+            }
 
-        // An open chat keeps the old name: it must fail, not change provider.
-        exo.set("claude", &["exo/claude/claude-y", "exo/main/z"]);
-        assert_eq!(desktop()[0].0, before[1].0, "a model keeps its name");
-        let (status, text, calls) = exo.ask("messages", &before[0].0).await;
-        assert_eq!((status, calls.len()), (400, 0), "{text}");
+            // An open chat keeps the old name: it must fail, not change provider.
+            exo.set("claude", &["exo/claude/claude-y", "exo/main/z"]);
+            assert_eq!(desktop()[0].0, before[1].0, "a model keeps its name");
+            let (status, text, calls) = exo.ask("messages", &before[0].0).await;
+            assert_eq!((status, calls.len()), (400, 0), "{text}");
 
-        super::api::undo_last("claude").unwrap();
-        let (status, _, calls) = exo.ask("messages", &before[0].0).await;
-        assert_eq!((status, calls[0].key.as_str()), (200, "key-chat"));
-    }));
+            super::api::undo_last("claude").unwrap();
+            let (status, _, calls) = exo.ask("messages", &before[0].0).await;
+            assert_eq!((status, calls[0].key.as_str()), (200, "key-chat"));
+        })
+    });
 }
 
 #[test]
 fn every_preset_is_asked_at_its_own_address_and_format() {
-    run("every_preset_is_asked_at_its_own_address_and_format", || block_on(async {
-        let exo = Exo::start().await;
-        let upstream = exo.state.config_snapshot().providers["main"].base_url.replace("/main/v1", "");
-        let presets = crate::presets::tests::all();
-        let path = |url: &str| url.splitn(4, '/').nth(3).unwrap().to_string();
-        exo.state.update_config(|cfg| {
+    run(
+        "every_preset_is_asked_at_its_own_address_and_format",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let upstream = exo.state.config_snapshot().providers["main"]
+                    .base_url
+                    .replace("/main/v1", "");
+                let presets = crate::presets::tests::all();
+                let path = |url: &str| url.splitn(4, '/').nth(3).unwrap().to_string();
+                exo.state.update_config(|cfg| {
             for p in &presets {
                 let entry = json!({"name": p.name, "base_url": format!("{upstream}/{}", path(&p.base_url)),
                     "protocol": p.protocol, "keys": [format!("key-{}", p.id)]});
                 cfg.providers.insert(p.id.clone(), serde_json::from_value(entry).unwrap());
             }
         });
-        let ids: Vec<String> = presets.iter().map(|p| format!("exo/{}/m", p.id)).collect();
-        exo.set("opencode", &ids.iter().map(String::as_str).collect::<Vec<_>>());
-        for (p, id) in presets.iter().zip(&ids) {
-            let leaf = match p.protocol.as_str() {
-                "responses" => "responses",
-                "anthropic" => "messages",
-                _ => "chat/completions",
-            };
-            for format in FORMATS {
-                let (status, text, calls) = exo.ask(format, id).await;
-                assert_eq!((status, calls.len()), (200, 1), "{format} {id}: {text}");
-                assert_eq!(calls[0].path, format!("/{}/{leaf}", path(&p.base_url)), "{format} {id}");
-                assert_eq!(calls[0].key, format!("key-{}", p.id));
-            }
-        }
-    }));
+                let ids: Vec<String> = presets.iter().map(|p| format!("exo/{}/m", p.id)).collect();
+                exo.set(
+                    "opencode",
+                    &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                for (p, id) in presets.iter().zip(&ids) {
+                    let leaf = match p.protocol.as_str() {
+                        "responses" => "responses",
+                        "anthropic" => "messages",
+                        _ => "chat/completions",
+                    };
+                    for format in FORMATS {
+                        let (status, text, calls) = exo.ask(format, id).await;
+                        assert_eq!((status, calls.len()), (200, 1), "{format} {id}: {text}");
+                        assert_eq!(
+                            calls[0].path,
+                            format!("/{}/{leaf}", path(&p.base_url)),
+                            "{format} {id}"
+                        );
+                        assert_eq!(calls[0].key, format!("key-{}", p.id));
+                    }
+                }
+            })
+        },
+    );
 }
 
 #[test]
 fn a_new_provider_never_replaces_one_with_the_same_name() {
-    run("a_new_provider_never_replaces_one_with_the_same_name", || block_on(async {
-        let exo = Exo::start().await;
-        let url = exo.state.config_snapshot().providers["main"].base_url.clone();
-        let save = |body: Value| {
-            let request = serde_json::from_value(body).unwrap();
-            crate::api_save_provider(State(exo.state.clone()), Json(request))
-        };
-        let new = json!({"name": "Deep Seek", "base_url": url, "keys": "first"});
-        assert_eq!(save(new.clone()).await.status(), 200);
-        let again = json!({"name": "DeepSeek", "base_url": url, "keys": "second"});
-        assert_eq!(save(again).await.status(), 409);
-        assert_eq!(exo.state.config_snapshot().providers["deepseek"].keys, ["first"]);
-        // Editing it still works.
-        let edit = json!({"id": "deepseek", "name": "DeepSeek", "base_url": url, "keys": "third"});
-        assert_eq!(save(edit).await.status(), 200);
-        assert_eq!(exo.state.config_snapshot().providers["deepseek"].keys, ["third"]);
-    }));
+    run(
+        "a_new_provider_never_replaces_one_with_the_same_name",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let url = exo.state.config_snapshot().providers["main"]
+                    .base_url
+                    .clone();
+                let save = |body: Value| {
+                    let request = serde_json::from_value(body).unwrap();
+                    crate::api_save_provider(State(exo.state.clone()), Json(request))
+                };
+                let new = json!({"name": "Deep Seek", "base_url": url, "keys": "first"});
+                assert_eq!(save(new.clone()).await.status(), 200);
+                let again = json!({"name": "DeepSeek", "base_url": url, "keys": "second"});
+                assert_eq!(save(again).await.status(), 409);
+                assert_eq!(
+                    exo.state.config_snapshot().providers["deepseek"].keys,
+                    ["first"]
+                );
+                // Editing it still works.
+                let edit =
+                    json!({"id": "deepseek", "name": "DeepSeek", "base_url": url, "keys": "third"});
+                assert_eq!(save(edit).await.status(), 200);
+                assert_eq!(
+                    exo.state.config_snapshot().providers["deepseek"].keys,
+                    ["third"]
+                );
+            })
+        },
+    );
 }
 
 #[test]
 fn a_rate_limited_provider_hands_over_instead_of_waiting() {
-    run("a_rate_limited_provider_hands_over_instead_of_waiting", || block_on(async {
-        for (keys, backups, answered_by) in [
-            // A long wait with a backup ready.
-            (vec!["key-busy"], vec!["chat"], "key-chat"),
-            // Another key of the same provider comes first.
-            (vec!["key-busy", "key-main"], vec!["chat"], "key-main"),
-            (vec!["key-busy", "key-busy"], vec!["chat"], "key-chat"),
-            // A short wait isn't worth changing provider for.
-            (vec!["key-once"], vec!["chat"], "key-once"),
-            (vec!["key-once"], vec![], "key-once"),
-        ] {
-            let exo = Exo::start().await;
-            exo.state.update_config(|cfg| {
-                let main = cfg.providers.get_mut("main").unwrap();
-                main.keys = keys.iter().map(|k| k.to_string()).collect();
-                // Stealth mode never changes keys.
-                main.stealth_mode = false;
-                cfg.auto_failover = !backups.is_empty();
-                cfg.failover_queue = backups.iter().map(|b| b.to_string()).collect();
-            });
-            let answer = tokio::time::timeout(std::time::Duration::from_secs(8), exo.ask("responses", "same")).await;
-            let (status, text, calls) = answer.unwrap_or_else(|_| panic!("{keys:?} {backups:?} kept waiting"));
-            assert_eq!(status, 200, "{text}");
-            assert_eq!(calls.last().unwrap().key, answered_by, "{keys:?} {backups:?}");
-        }
-    }));
+    run(
+        "a_rate_limited_provider_hands_over_instead_of_waiting",
+        || {
+            block_on(async {
+                for (keys, backups, answered_by) in [
+                    // A long wait with a backup ready.
+                    (vec!["key-busy"], vec!["chat"], "key-chat"),
+                    // Another key of the same provider comes first.
+                    (vec!["key-busy", "key-main"], vec!["chat"], "key-main"),
+                    (vec!["key-busy", "key-busy"], vec!["chat"], "key-chat"),
+                    // A short wait isn't worth changing provider for.
+                    (vec!["key-once"], vec!["chat"], "key-once"),
+                    (vec!["key-once"], vec![], "key-once"),
+                ] {
+                    let exo = Exo::start().await;
+                    exo.state.update_config(|cfg| {
+                        let main = cfg.providers.get_mut("main").unwrap();
+                        main.keys = keys.iter().map(|k| k.to_string()).collect();
+                        // Stealth mode never changes keys.
+                        main.stealth_mode = false;
+                        cfg.auto_failover = !backups.is_empty();
+                        cfg.failover_queue = backups.iter().map(|b| b.to_string()).collect();
+                    });
+                    let answer = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        exo.ask("responses", "same"),
+                    )
+                    .await;
+                    let (status, text, calls) =
+                        answer.unwrap_or_else(|_| panic!("{keys:?} {backups:?} kept waiting"));
+                    assert_eq!(status, 200, "{text}");
+                    assert_eq!(
+                        calls.last().unwrap().key,
+                        answered_by,
+                        "{keys:?} {backups:?}"
+                    );
+                }
+            })
+        },
+    );
 }

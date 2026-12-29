@@ -35,7 +35,9 @@ pub const APPS: &[(&str, &str)] = &[
 ];
 
 pub fn app_name(app: &str) -> &str {
-    APPS.iter().find(|(id, _)| *id == app).map_or(app, |(_, name)| name)
+    APPS.iter()
+        .find(|(id, _)| *id == app)
+        .map_or(app, |(_, name)| name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -80,16 +82,22 @@ impl Chat {
         let spoken = |m: &&Message| matches!(m.kind, Kind::User | Kind::Assistant);
         self.messages.iter().find(spoken)?;
         let times = || self.messages.iter().map(|m| m.at).filter(|t| *t > 0);
-        self.started = Some(self.started).filter(|t| *t > 0).or(times().min()).unwrap_or(0);
-        self.active = times().max().unwrap_or(0).max(self.active).max(self.started);
-        self.title = self
-            .title
-            .take()
-            .and_then(|t| one_line(&t))
-            .or_else(|| {
-                let asked = |m: &&Message| m.kind == Kind::User && !m.text.starts_with('/');
-                self.messages.iter().filter(asked).find_map(|m| one_line(&m.text))
-            });
+        self.started = Some(self.started)
+            .filter(|t| *t > 0)
+            .or(times().min())
+            .unwrap_or(0);
+        self.active = times()
+            .max()
+            .unwrap_or(0)
+            .max(self.active)
+            .max(self.started);
+        self.title = self.title.take().and_then(|t| one_line(&t)).or_else(|| {
+            let asked = |m: &&Message| m.kind == Kind::User && !m.text.starts_with('/');
+            self.messages
+                .iter()
+                .filter(asked)
+                .find_map(|m| one_line(&m.text))
+        });
         self.folder = self.folder.take().filter(|f| !f.trim().is_empty());
         Some(self)
     }
@@ -103,7 +111,11 @@ fn one_line(text: &str) -> Option<String> {
         return None;
     }
     let short: String = line.chars().take(TITLE_CHARS).collect();
-    Some(if short.len() < line.len() { format!("{short}…") } else { short })
+    Some(if short.len() < line.len() {
+        format!("{short}…")
+    } else {
+        short
+    })
 }
 
 /// `None` means the file can't be read right now.
@@ -123,7 +135,11 @@ impl Source {
     fn stamp(&self) -> Option<(i64, i64)> {
         let one = |path: &Path| {
             let about = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-            let since = about.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let since = about
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
             Some((since.as_millis() as i64, about.len() as i64))
         };
         let (time, size) = one(&self.path)?;
@@ -150,7 +166,12 @@ pub fn sources() -> Vec<Source> {
         files.retain(|p| wanted(p));
         out.extend(files.into_iter().map(|path| {
             let side = readers::side_file(app, &path);
-            Source { app, path, side, read }
+            Source {
+                app,
+                path,
+                side,
+                read,
+            }
         }));
     };
     let any = |_: &Path| true;
@@ -168,21 +189,44 @@ pub fn sources() -> Vec<Source> {
             let helper = p.components().any(|c| c.as_os_str() == "subagents");
             !helper && !file_name(p).starts_with("agent-") && file_name(p) != "journal.jsonl"
         };
-        add("claude", "jsonl", dir.join("projects"), own, readers::claude);
+        add(
+            "claude",
+            "jsonl",
+            dir.join("projects"),
+            own,
+            readers::claude,
+        );
     }
     for ext in ["json", "jsonl"] {
         let gemini = home.join(".gemini").join("tmp");
-        add("gemini", ext, gemini, |p| file_name(p).starts_with("session-"), readers::gemini);
+        add(
+            "gemini",
+            ext,
+            gemini,
+            |p| file_name(p).starts_with("session-"),
+            readers::gemini,
+        );
     }
     let dsh = dsh_home_dir().join("sessions");
     for ext in ["zstd", "jsonl"] {
         let current = |p: &Path| file_name(p).starts_with("session.v4.jsonl");
         add("deepseek", ext, dsh.clone(), current, readers::deepseek);
     }
-    let pi = env_or("PI_CODING_AGENT_SESSION_DIR", pi_agent_dir().join("sessions"));
+    let pi = env_or(
+        "PI_CODING_AGENT_SESSION_DIR",
+        pi_agent_dir().join("sessions"),
+    );
     add("pi", "jsonl", pi, any, readers::pi_family);
-    add("omp", "jsonl", omp_agent_dir().join("sessions"), any, readers::pi_family);
-    let kimi_home = kimi_config_path().parent().map_or_else(PathBuf::new, Path::to_path_buf);
+    add(
+        "omp",
+        "jsonl",
+        omp_agent_dir().join("sessions"),
+        any,
+        readers::pi_family,
+    );
+    let kimi_home = kimi_config_path()
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
     let kimi = env_or("KIMI_CODE_HOME", kimi_home).join("sessions");
     let main_agent = |p: &Path| p.ends_with(Path::new("agents").join("main").join("wire.jsonl"));
     add("kimi", "jsonl", kimi, main_agent, readers::kimi);
@@ -194,12 +238,22 @@ pub fn sources() -> Vec<Source> {
 
     let share = env_or("XDG_DATA_HOME", home.join(".local").join("share"));
     let opencode = share.join("opencode").join("opencode.db");
-    let mcode = mcode_config_path().with_file_name("v2").join("sqlite").join("runtime-state.sqlite");
-    let databases: [(&'static str, PathBuf, Reader); 2] =
-        [("opencode", opencode, databases::opencode), ("mcode", mcode, databases::mcode)];
+    let mcode = mcode_config_path()
+        .with_file_name("v2")
+        .join("sqlite")
+        .join("runtime-state.sqlite");
+    let databases: [(&'static str, PathBuf, Reader); 2] = [
+        ("opencode", opencode, databases::opencode),
+        ("mcode", mcode, databases::mcode),
+    ];
     for (app, path, read) in databases {
         if path.is_file() {
-            out.push(Source { app, path, side: None, read });
+            out.push(Source {
+                app,
+                path,
+                side: None,
+                read,
+            });
         }
     }
     out

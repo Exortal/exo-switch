@@ -9,8 +9,8 @@
 //! call by tool name, in order. And a part flagged `thought` is the model's
 //! reasoning, which has no Responses counterpart: it is left out here.
 
-use crate::features::{numbered_event, responses_usage};
 use super::{arr, data_of, now, num, s, signatures, split_data_url, sse, text_of, uid};
+use crate::features::{numbered_event, responses_usage};
 use bytes::Bytes;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -1300,12 +1300,18 @@ impl ToGemini {
     /// there too, so its position in the list alone would make it a second call.
     fn place_of(&self, position: usize, item: &Value) -> u64 {
         let id = s(item.get("call_id"));
-        if let Some((at, _)) = self.tools.iter().find(|(_, tool)| Some(tool.call_id.as_str()) == id) {
+        if let Some((at, _)) = self
+            .tools
+            .iter()
+            .find(|(_, tool)| Some(tool.call_id.as_str()) == id)
+        {
             return *at;
         }
         let position = position as u64;
         match self.tools.get(&position) {
-            Some(other) if other.name.is_some() => self.tools.keys().max().map_or(0, |last| last + 1),
+            Some(other) if other.name.is_some() => {
+                self.tools.keys().max().map_or(0, |last| last + 1)
+            }
             _ => position,
         }
     }

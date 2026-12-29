@@ -13,7 +13,9 @@ pub fn count(v: &Value, field: &str) -> u64 {
 
 /// An event's identity from an ID in the log; 0 when it has none.
 pub fn text_id(v: Option<&Value>) -> u64 {
-    v.and_then(Value::as_str).filter(|s| !s.is_empty()).map_or(0, |s| hash(&s))
+    v.and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map_or(0, |s| hash(&s))
 }
 
 /// Which chat a Codex file belongs to, and which one it was forked from.
@@ -33,7 +35,11 @@ impl Thread {
         let parent = text_id(meta.get("forked_from_id"));
         Thread {
             id: text_id(meta.get("id")),
-            parent: if parent != 0 { parent } else { text_id(meta.get("parent_thread_id")) },
+            parent: if parent != 0 {
+                parent
+            } else {
+                text_id(meta.get("parent_thread_id"))
+            },
         }
     }
 }
@@ -159,13 +165,23 @@ pub fn codex(path: &Path, fallback_ts: i64) -> Vec<RawParsedEvent> {
 
             let mut total_id = None;
             let (raw_in, raw_cached, raw_out) = if let Some(tot) = info.get("total_token_usage") {
-                let ti = tot.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let ti = tot
+                    .get("input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
                 let tc = tot
                     .get("cached_input_tokens")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0);
-                let to = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                if saw_total && ti == prev_total_in && tc == prev_total_cached && to == prev_total_out {
+                let to = tot
+                    .get("output_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                if saw_total
+                    && ti == prev_total_in
+                    && tc == prev_total_cached
+                    && to == prev_total_out
+                {
                     continue;
                 }
                 let di = if saw_total && ti >= prev_total_in {
@@ -199,7 +215,10 @@ pub fn codex(path: &Path, fallback_ts: i64) -> Vec<RawParsedEvent> {
                 total_id = Some(hash(&(ti, tc, to)));
                 (di, dc, dout)
             } else if let Some(last) = info.get("last_token_usage") {
-                let di = last.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let di = last
+                    .get("input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
                 let dc = last
                     .get("cached_input_tokens")
                     .and_then(|x| x.as_u64())
@@ -219,10 +238,9 @@ pub fn codex(path: &Path, fallback_ts: i64) -> Vec<RawParsedEvent> {
             let cached = raw_cached.min(raw_in);
             let fresh = raw_in.saturating_sub(cached);
             let mut est_ttft_ms = 0u32;
-            if let (Some(u_ms), Some(s)) = (
-                last_user_ts_ms,
-                v.get("timestamp").and_then(|x| x.as_str()),
-            ) {
+            if let (Some(u_ms), Some(s)) =
+                (last_user_ts_ms, v.get("timestamp").and_then(|x| x.as_str()))
+            {
                 if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
                     let diff = dt.timestamp_millis() - u_ms;
                     if diff > 100 && diff < 600_000 {
