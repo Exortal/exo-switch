@@ -27,6 +27,8 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.8"
 toml_edit = "0.22"
 uuid = { version = "1", features = ["v4"] }
+diffy = { version = "0.4", default-features = false }
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

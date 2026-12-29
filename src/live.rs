@@ -149,7 +149,7 @@ pub async fn forward(
     }
 
     let current = Arc::new(Current {
-        client: classify_client(&headers),
+        client: if crate::b3code::is_asking(&uri) { crate::b3code::APP } else { classify_client(&headers) },
         rec: AtomicU64::new(0),
         route: Mutex::new(None),
     });
@@ -335,7 +335,7 @@ impl Drop for Meter {
 
 /// Approximate token count: about four ASCII characters per token, and most of a
 /// token per character in other scripts.
-fn text_tokens(s: &str) -> f64 {
+pub(crate) fn text_tokens(s: &str) -> f64 {
     let ascii = s.bytes().filter(u8::is_ascii).count();
     let other = s.chars().count() - ascii;
     ascii as f64 / 4.0 + other as f64 * 0.7

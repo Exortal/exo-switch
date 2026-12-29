@@ -2,6 +2,7 @@ use crate::anti_luna::{
     blocked, blocked_protocol_model, extract_model_from_value, luna_block_response, scan_sse_lines,
     strip_blocked_models,
 };
+use crate::codex_tools::CallShapes;
 use crate::config::{
     normalize_base_url, resolve_active_provider, resolve_provider_display_name, trace_line,
     ProviderEntry, ProxyConfig,
@@ -39,6 +40,32 @@ fn claude_alias_map() -> &'static Mutex<HashMap<String, String>> {
         }
         Mutex::new(initial)
     })
+}
+
+/// Reads the saved names again after they were put back by an undo.
+pub fn reload_claude_model_aliases() {
+    let saved = std::fs::read_to_string(crate::config::claude_desktop_aliases_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    if let Ok(mut map) = claude_alias_map().lock() {
+        *map = saved;
+    }
+}
+
+/// The combined-list ID behind the model name an app sent. `Err` if the name was
+/// Exo's but no longer stands for a model.
+pub fn combined_model_id(model: &str) -> Result<Option<String>, ()> {
+    let base = strip_one_m_suffix(model);
+    if let Some(id) = crate::aggregation::canonical(base) {
+        return Ok(Some(id));
+    }
+    let known = claude_alias_map().lock().ok().and_then(|m| m.get(base).cloned());
+    match known.as_deref().and_then(crate::aggregation::canonical) {
+        Some(id) => Ok(Some(id)),
+        None if crate::wiring::is_lasting_claude_route(base) => Err(()),
+        None => Ok(None),
+    }
 }
 
 pub fn register_claude_model_aliases(aliases: &[(String, String)]) {
@@ -81,7 +108,7 @@ fn normalize_claude_model_id(raw_id: &str) -> String {
     let clean = re.replace_all(raw_id, "$1-$2").to_string();
     if clean != raw_id {
         if let Ok(mut map) = claude_alias_map().lock() {
-            if map.len() >= 256 && !map.contains_key(&clean) {
+            if map.len() >= 4096 && !map.contains_key(&clean) {
                 map.clear();
             }
             map.insert(clean.clone(), raw_id.to_string());
@@ -405,7 +432,8 @@ pub struct AppState {
     /// Copy-on-write Arc<ProxyConfig> for O(1) zero-allocation hot-path reads.
     pub cfg: RwLock<Arc<ProxyConfig>>,
     pub client: reqwest::Client,
-    session_client: reqwest::Client,
+    pub(crate) session_client: reqwest::Client,
+    pub(crate) balances: crate::balance::Store,
     pub circuit_breaker: CircuitBreaker,
     pub slots: Mutex<HashMap<String, Vec<Arc<KeySlot>>>>,
     pub pacers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<f64>>>>,
@@ -503,6 +531,7 @@ impl AppState {
             cfg: RwLock::new(Arc::new(cfg)),
             client,
             session_client,
+            balances: Default::default(),
             circuit_breaker: CircuitBreaker::default(),
             slots: Mutex::new(HashMap::new()),
             pacers: Mutex::new(HashMap::new()),
@@ -1011,6 +1040,7 @@ impl AppState {
                 input: in_tok,
                 output: out_tok,
                 cached: 0,
+                ..Default::default()
             },
         );
     }
@@ -1151,9 +1181,7 @@ impl AppState {
             append_proxy_event(
                 &snap.provider,
                 &credited_model,
-                in_tok,
-                cached_tok,
-                out_tok,
+                usage,
                 snap.ttft_ms,
                 status,
             );
@@ -1411,7 +1439,7 @@ fn extract_model_from_reqwest_headers(headers: &reqwest::header::HeaderMap) -> S
     String::new()
 }
 
-fn rewrite_request_model(body: &Bytes, new_model: &str) -> Bytes {
+pub fn rewrite_request_model(body: &Bytes, new_model: &str) -> Bytes {
     if body.is_empty() || new_model.is_empty() {
         return body.clone();
     }
@@ -1906,6 +1934,9 @@ fn parse_duration_hint_secs(raw: &str) -> Option<f64> {
     }
     None
 }
+
+/// With a backup provider ready, a rate limit longer than this isn't waited out.
+const SHORT_WAIT_SECS: f64 = 5.0;
 
 fn parse_429_delay_secs(
     retry_after_ms: &str,
@@ -2534,11 +2565,16 @@ async fn forward_routed(
         .trim_end_matches('/')
         .eq_ignore_ascii_case("responses/compact");
     let mut qualified = is_post && req_model_any.starts_with("exo/");
+    // Picked in Exo with the model, so it counts more than what the app asks for.
+    let thinking = crate::aggregation::thinking(&req_model_any).filter(|_| qualified && track_inference);
     let (synced_pid, sync_target) = if qualified {
         if let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) {
             let pid = pid.to_owned();
             if !is_gemini_path(clean_sub) {
                 body_bytes = rewrite_request_model(&body_bytes, model);
+            }
+            if let Some(level) = thinking {
+                body_bytes = crate::thinking::set(&body_bytes, clean_sub, model, level);
             }
             req_model_any = model.to_owned();
             (Some(pid), None)
@@ -2582,7 +2618,7 @@ async fn forward_routed(
         } else {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error":{"message":"Unknown or unavailable aggregated model."}})),
+                Json(json!({"error":{"message":crate::aggregation::unavailable(&req_model_any)}})),
             )
                 .into_response();
         }
@@ -3035,6 +3071,10 @@ async fn forward_routed(
             }
             BridgeMode::None => {}
         }
+        if thinking.is_some() {
+            req_body = crate::thinking::fit(cand_pid, &sent_model, req_body);
+            base_body = crate::thinking::fit(cand_pid, &sent_model, base_body);
+        }
 
         // Session consent changes credential selection, not protocol negotiation,
         // probes, request shaping or any other strict-mode behavior.
@@ -3057,7 +3097,7 @@ async fn forward_routed(
 
         let mut used_fallback = false;
         let mut stripped_compat = false;
-        let mut retried_without_effort = false;
+        let mut retried_effort = false;
         let mut bad_keys: HashSet<String> = HashSet::new();
         let mut provider_failed = false;
         let max_429_hits: u32 = if is_failover {
@@ -3071,6 +3111,7 @@ async fn forward_routed(
         };
         let mut attempt: usize = 0;
         let mut rate_429_hits: u32 = 0;
+        let backup_waiting = cand_idx + 1 < candidates.len();
 
         while attempt <= max_retries {
             let active_keys: &[String] = if pin_key {
@@ -3092,6 +3133,11 @@ async fn forward_routed(
                 .lock()
                 .map(|m| m.cooldown_until - now_secs())
                 .unwrap_or(0.0);
+            if backup_waiting && wait_cd > SHORT_WAIT_SECS {
+                provider_failed = true;
+                last_status = StatusCode::TOO_MANY_REQUESTS;
+                break;
+            }
             if wait_cd > 0.0 {
                 tokio::time::sleep(safe_secs(wait_cd.min(65.0))).await;
             }
@@ -3256,20 +3302,18 @@ async fn forward_routed(
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
 
                             let err_lower = String::from_utf8_lossy(&err_bytes).to_lowercase();
-                            if !retried_without_effort {
-                                if let Some(chat) = chat_without_unsupported_effort(
-                                    bridge_mode,
-                                    status_u16,
-                                    &err_lower,
-                                    &req_body,
-                                ) {
-                                    retried_without_effort = true;
-                                    req_body = chat;
+                            if !retried_effort {
+                                let retry = chat_without_unsupported_effort(bridge_mode, status_u16, &err_lower, &req_body)
+                                    .or_else(|| if thinking.is_some() {
+                                        crate::thinking::retry(cand_pid, &sent_model, status_u16, &err_lower, &req_body)
+                                    } else { None });
+                                if let Some(less) = retry {
+                                    retried_effort = true;
+                                    req_body = less;
                                     continue;
                                 }
                             }
 
-                            // Auto-bridge /responses -> /chat/completions or /messages (Claude/DeepSeek)
                             if !entry.stealth_mode
                                 && clean_sub.eq_ignore_ascii_case("responses")
                                 && !entry.protocol.eq_ignore_ascii_case("responses")
@@ -3549,6 +3593,7 @@ async fn forward_routed(
                         let mut stream = upstream_resp.bytes_stream();
 
                         if bridge_mode == BridgeMode::Anthropic {
+                            let mut shapes = CallShapes::of(&base_body);
                             // Streaming translation: Anthropic /v1/messages SSE -> Responses API SSE
                             let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
                             let state_bg = state.clone();
@@ -3607,6 +3652,7 @@ async fn forward_routed(
                                                             input: conv.input_tokens,
                                                             output: conv.output_tokens,
                                                             cached: conv.cached_tokens,
+                                                            written: conv.written_tokens,
                                                         },
                                                     );
                                                     return;
@@ -3632,6 +3678,7 @@ async fn forward_routed(
                                             input: conv.input_tokens,
                                             output: conv.output_tokens,
                                             cached: conv.cached_tokens,
+                                            written: conv.written_tokens,
                                         },
                                     );
                                     return;
@@ -3654,6 +3701,7 @@ async fn forward_routed(
                                         input: conv.input_tokens,
                                         output: conv.output_tokens,
                                         cached: conv.cached_tokens,
+                                        written: conv.written_tokens,
                                     },
                                 );
                             });
@@ -3668,13 +3716,16 @@ async fn forward_routed(
                                     axum::http::header::CACHE_CONTROL,
                                     HeaderValue::from_static("no-cache"),
                                 )
-                                .body(Body::from_stream(ReceiverStream::new(rx)))
+                                .body(Body::from_stream(ReceiverStream::new(rx).map(move |part| {
+                                    part.map(|events| shapes.restore_events(events))
+                                })))
                                 .unwrap_or_else(|_| {
                                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                                 });
                         }
 
                         if bridge_mode == BridgeMode::Chat {
+                            let mut shapes = CallShapes::of(&base_body);
                             // Streaming translation: Chat Completions SSE -> Responses API SSE
                             let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
                             let state_bg = state.clone();
@@ -3785,13 +3836,16 @@ async fn forward_routed(
                                     axum::http::header::CACHE_CONTROL,
                                     HeaderValue::from_static("no-cache"),
                                 )
-                                .body(Body::from_stream(ReceiverStream::new(rx)))
+                                .body(Body::from_stream(ReceiverStream::new(rx).map(move |part| {
+                                    part.map(|events| shapes.restore_events(events))
+                                })))
                                 .unwrap_or_else(|_| {
                                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                                 });
                         }
 
                         if bridge_mode == BridgeMode::Gemini {
+                            let mut shapes = CallShapes::of(&base_body);
                             let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
                             let state_bg = state.clone();
                             let sent_m_bg = sent_model.clone();
@@ -3829,6 +3883,7 @@ async fn forward_routed(
                                                             input: conv.usage.0,
                                                             output: conv.usage.1,
                                                             cached: conv.usage.2,
+                                                            ..Default::default()
                                                         },
                                                     );
                                                     return;
@@ -3857,6 +3912,7 @@ async fn forward_routed(
                                             input: conv.usage.0,
                                             output: conv.usage.1,
                                             cached: conv.usage.2,
+                                            ..Default::default()
                                         },
                                     );
                                     return;
@@ -3879,6 +3935,7 @@ async fn forward_routed(
                                         input: conv.usage.0,
                                         output: conv.usage.1,
                                         cached: conv.usage.2,
+                                        ..Default::default()
                                     },
                                 );
                             });
@@ -3892,7 +3949,9 @@ async fn forward_routed(
                                     axum::http::header::CACHE_CONTROL,
                                     HeaderValue::from_static("no-cache"),
                                 )
-                                .body(Body::from_stream(ReceiverStream::new(rx)))
+                                .body(Body::from_stream(ReceiverStream::new(rx).map(move |part| {
+                                    part.map(|events| shapes.restore_events(events))
+                                })))
                                 .unwrap_or_else(|_| {
                                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                                 });
@@ -3910,7 +3969,7 @@ async fn forward_routed(
                         let mut detected_model = hdr_model;
                         let mut stream_tok = TokenUsage::default();
                         let mut broke_early = false;
-                        let mut peek_err = false;
+                        let mut peek_err: Option<String> = None;
                         let mut saw_visible_delta = false;
                         let mut peek_accum = String::new();
                         let mut peek_runaway: Option<Bytes> = None;
@@ -3997,8 +4056,8 @@ async fn forward_routed(
                                         break;
                                     }
                                 }
-                                Err(_) => {
-                                    peek_err = true;
+                                Err(e) => {
+                                    peek_err = Some(e.to_string());
                                     break;
                                 }
                             }
@@ -4094,7 +4153,7 @@ async fn forward_routed(
                         if clean_sub
                             .trim_end_matches('/')
                             .eq_ignore_ascii_case("responses")
-                            && (peek_err
+                            && (peek_err.is_some()
                                 || (!broke_early && !peek_insp.has_done && !peek_insp.has_err))
                         {
                             if sf_mode != crate::session_filter::FilterMode::Off
@@ -4192,6 +4251,13 @@ async fn forward_routed(
                             }
 
                             let mre = model_bytes_regex();
+                            // The read error ended the peek, and reqwest reports it only once:
+                            // pass it on, or a cut answer would end like a finished one.
+                            let cut = futures_util::stream::iter(
+                                peek_err.map(|e| Err(std::io::Error::other(e))),
+                            );
+                            let mut stream =
+                                cut.chain(stream.map(|c| c.map_err(std::io::Error::other)));
 
                             while let Some(chunk_res) = stream.next().await {
                                 match chunk_res {
@@ -4259,6 +4325,7 @@ async fn forward_routed(
                                         }
                                     }
                                     Err(e) => {
+                                        final_status = 502;
                                         let _ = tx
                                             .send(Err(std::io::Error::other(e.to_string())))
                                             .await;
@@ -4481,6 +4548,7 @@ async fn forward_routed(
                                         }
                                     }
                                     Err(e) => {
+                                        final_status = 502;
                                         let _ = tx
                                             .send(Err(std::io::Error::other(e.to_string())))
                                             .await;
@@ -4583,20 +4651,23 @@ async fn forward_routed(
                             }
                             match bridge_mode {
                                 BridgeMode::Chat => {
-                                    let wrapped = chat_json_to_responses_json(&val, &sent_model);
+                                    let mut wrapped = chat_json_to_responses_json(&val, &sent_model);
+                                    CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
                                     }
                                 }
                                 BridgeMode::Anthropic => {
-                                    let wrapped =
+                                    let mut wrapped =
                                         anthropic_json_to_responses_json(&val, &sent_model);
+                                    CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
                                     }
                                 }
                                 BridgeMode::Gemini => {
-                                    let wrapped = gemini::answer_to_responses(&val, &sent_model);
+                                    let mut wrapped = gemini::answer_to_responses(&val, &sent_model);
+                                    CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
                                     }
@@ -4634,18 +4705,17 @@ async fn forward_routed(
                     state.total_errors.fetch_add(1, Ordering::Relaxed);
 
                     let err_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
-                    if !retried_without_effort {
-                        if let Some(chat) = chat_without_unsupported_effort(
-                            bridge_mode,
-                            status_u16,
-                            &err_lower,
-                            &req_body,
-                        ) {
-                            retried_without_effort = true;
-                            req_body = chat;
-                            continue;
-                        }
-                    }
+                    if !retried_effort {
+                                let retry = chat_without_unsupported_effort(bridge_mode, status_u16, &err_lower, &req_body)
+                                    .or_else(|| if thinking.is_some() {
+                                        crate::thinking::retry(cand_pid, &sent_model, status_u16, &err_lower, &req_body)
+                                    } else { None });
+                                if let Some(less) = retry {
+                                    retried_effort = true;
+                                    req_body = less;
+                                    continue;
+                                }
+                            }
 
                     if !entry.stealth_mode
                         && track_inference
@@ -4823,7 +4893,20 @@ async fn forward_routed(
                             .map(|k| k.trim())
                             .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
                             .count();
+                        // Every key had its turn, or the only one needs a long pause.
+                        let tried_all = if active_keys > 1 {
+                            rate_429_hits as usize >= active_keys
+                        } else {
+                            rate_429_hits > 1 || delay > SHORT_WAIT_SECS
+                        };
+                        let hand_over = backup_waiting && !key_busy && tried_all;
+                        if hand_over {
+                            if let Ok(mut m) = slot.meta.lock() {
+                                m.cooldown_until = now_secs() + delay;
+                            }
+                        }
                         if is_failover
+                            || hand_over
                             || rate_429_hits > max_429_hits
                             || req_started.elapsed().as_secs() >= 180
                         {

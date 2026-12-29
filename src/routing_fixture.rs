@@ -1,7 +1,10 @@
 //! Real HTTP boundary, fake models/credentials. Run in an isolated subprocess
 //! because the backend's store and Codex watcher normally use the OS home.
 use super::*;
-use axum::{body::to_bytes, extract::OriginalUri};
+use axum::{
+    body::{to_bytes, Body},
+    extract::OriginalUri,
+};
 use std::sync::atomic::AtomicUsize;
 
 #[test]
@@ -64,7 +67,10 @@ fn check_opencode_wiring() {
     assert_eq!(v2["settings"]["baseURL"], new);
     assert_eq!(v2["settings"]["timeout"], 10000);
     assert_eq!(v2["settings"]["apiKey"], "exo-local-key");
-    assert_eq!(v2["models"], json!({(model): {"name": model}}));
+    let levels = ["low", "medium", "high"];
+    assert_eq!(v2["models"], json!({(model): {"name": model, "capabilities": {"reasoning": {"supported": true, "effort": levels}}}}));
+    let v1 = &saved["provider"]["exoproxy"]["models"][model];
+    assert_eq!(v1["variants"]["high"], json!({"reasoningEffort": "high"}));
     assert_eq!(saved["model"], format!("exoproxy/{model}"));
     assert_eq!(saved["provider"]["exoproxy"]["options"]["baseURL"], new);
     for key in ["provider", "providers"] {
@@ -360,6 +366,73 @@ async fn exercise() {
     }
     server.abort();
     check_session_filter_e2e().await;
+    check_cut_streams_are_not_whole().await;
+}
+
+/// A provider that drops the connection must never look like a finished answer.
+async fn check_cut_streams_are_not_whole() {
+    let mock = Router::new().fallback(|OriginalUri(uri): OriginalUri, body: Bytes| async move {
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let first = if uri.path().ends_with("/responses") {
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n"
+        } else {
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"
+        };
+        // "late" breaks after Exo has started to pass the answer on.
+        let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        let late = v["model"] == "late";
+        let stream = cut_stream(first, late.then_some(text));
+        ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream)).into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let provider = |protocol: &str| json!({"name":protocol,"base_url":format!("http://{addr}/v1"),"protocol":protocol,"keys":["fixture"]});
+    let state = AppState::new(
+        serde_json::from_value(json!({"default_provider":"r","max_retries":1,"notify_luna":false,
+            "providers":{"r":provider("responses"),"c":provider("chat_completions")}}))
+        .unwrap(),
+    );
+    for (pid, sub, model) in [
+        ("r", "responses", "early"),
+        ("r", "responses", "late"),
+        ("c", "chat/completions", "early"),
+    ] {
+        let failed = state.failed_requests.load(Ordering::Relaxed);
+        let res = wire::serve(
+            state.clone(),
+            Some(pid.into()),
+            sub.into(),
+            Method::POST,
+            format!("/v1/{sub}").parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::from(json!({"model":model,"stream":true,"input":"x","messages":[{"role":"user","content":"x"}]}).to_string()),
+        )
+        .await;
+        let whole = res.status() == StatusCode::OK && to_bytes(res.into_body(), 1 << 18).await.is_ok();
+        assert!(!whole, "{sub} {model}: a cut stream ended as if it were whole");
+        assert_eq!(
+            state.failed_requests.load(Ordering::Relaxed),
+            failed + 1,
+            "{sub} {model}: a cut stream was counted as a success"
+        );
+    }
+    server.abort();
+}
+
+/// Sends the pieces, then breaks the connection.
+fn cut_stream(
+    first: &'static str,
+    second: Option<&'static str>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    let pieces = std::iter::once(first).chain(second);
+    futures_util::stream::unfold(pieces, |mut left| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        match left.next() {
+            Some(piece) => Some((Ok(Bytes::from_static(piece.as_bytes())), left)),
+            None => Some((Err(std::io::Error::other("cut")), left)),
+        }
+    })
 }
 
 // Temp profile from round_trip, never the user's CC Switch store.

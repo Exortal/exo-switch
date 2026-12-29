@@ -1,0 +1,20 @@
+{
+ "plugins": [
+  {
+   "id": "airtable",
+   "name": "airtable",
+   "version": "1.0.1",
+   "description": "Bases, tables, and records from your Airtable workspace.",
+   "origin": "global",
+   "enabled": true
+  },
+  {
+   "id": "a2a",
+   "name": "A2A",
+   "version": "2026.11.1",
+   "description": "A2A v1.0 Agent-to-Agent protocol channel plugin.",
+   "origin": "bundled",
+   "enabled": false
+  }
+ ]
+}

@@ -297,6 +297,8 @@ const Dubias = {
           <div data-mode="verify">
             <div class="db-pick"><label for="dbProv">Provider</label><select class="limit-select" id="dbProv"></select><input id="dbFind" type="text" placeholder="Search, or type a model name and press Enter" autocomplete="off" spellcheck="false" aria-label="Search models"></div>
             <div class="db-models scroll" id="dbModels" role="group" aria-label="Models to test"></div>
+            <div class="db-pace" id="dbPace"><div><span id="dbPaceN">Prompts to send</span><div class="ch-seg" role="group" aria-labelledby="dbPaceN">${[1, 2, 3].map((n) => `<button type="button" data-n="${n}">${n}</button>`).join('')}</div></div>
+              <div><span id="dbPaceT">Send them</span><div class="ch-seg" role="group" aria-labelledby="dbPaceT"><button type="button" data-turns="0">Together</button><button type="button" data-turns="1">One by one</button></div></div><p id="dbPaceNote"></p></div>
             <div class="db-go"><p id="dbCost"></p><button type="button" class="btn btn-accent" id="dbRun"></button></div>
           </div>
           <div data-mode="paste" hidden>
@@ -311,8 +313,9 @@ const Dubias = {
             <div class="pb" id="dbBar"><i class="aura" aria-hidden="true"><i></i></i><div class="pb-menu" id="dbMenu" hidden></div>
               <div class="pb-field"><div class="pb-ghost" id="dbGhost" aria-hidden="true"></div><textarea id="dbPrompt" rows="2" placeholder="Draw an animated SVG of..." aria-label="Prompt" spellcheck="false"></textarea></div>
               <div class="pb-row"><button type="button" class="pb-plus" id="dbIdeas" title="Ideas" aria-label="Ideas"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
-                <button type="button" class="pb-model" id="dbAskModel"></button><label class="pb-effort">Effort<select id="dbEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Max</option></select></label><button type="button" class="pb-model" id="dbRival"></button><span class="pb-keys"><kbd>Tab</kbd> finish <kbd>&rarr;</kbd> one word</span>
+                <label class="pb-effort">Effort<select id="dbEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Max</option></select></label><span class="pb-keys"><kbd>Tab</kbd> finish <kbd>&rarr;</kbd> one word</span>
                 <button type="button" class="pb-send" id="dbSend" aria-label="Send"></button></div></div>
+            <div class="db-sides" id="dbSides"></div>
           </div>
           <div class="thl" id="dbLine" hidden></div>
         </div>
@@ -336,9 +339,11 @@ const Dubias = {
     on('dbModels', 'click', (e) => { const m = e.target.closest('button')?.dataset.m; if (!m) return; Dubias.picked.has(m) ? Dubias.picked.delete(m) : Dubias.picked.add(m); Dubias.paint(); });
     on('dbRun', 'click', async () => {
       if (Dubias.data.run) { post('/_api/dubias/stop'); return; }
-      const d = await post('/_api/dubias/run', { targets: [...Dubias.picked].map((model) => ({ pid: Dubias.pid, model })) });
+      const d = await post('/_api/dubias/run', { targets: [...Dubias.picked].map((model) => ({ pid: Dubias.pid, model })), ...Pace.of(Dubias.pid) });
       if (!d.ok) toast(d.message);
     });
+    Pace.attach();
+    Contest.attach();
     on('dbNew', 'click', () => Dubias.prompts());
     on('dbScore', 'click', () => Dubias.score());
     on('dbPaste', 'input', () => Dubias.count());
@@ -354,27 +359,19 @@ const Dubias = {
         if (e.key === 'Enter') { rows[i]?.click(); return; }
         rows[i]?.classList.remove('on');
         rows[(i + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]?.classList.add('on');
-      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); Dubias.send(); }
+      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); Contest.send(); }
     });
     on('dbIdeas', 'click', (e) => { e.stopPropagation(); Dubias.menu(byId('dbMenu').hidden ? 'ideas' : '', ''); });
-    on('dbAskModel', 'click', (e) => { e.stopPropagation(); Dubias.menu(byId('dbMenu').dataset.kind === 'model' ? '' : 'model', ''); });
-    on('dbRival', 'click', (e) => { e.stopPropagation(); Dubias.menu(byId('dbMenu').dataset.kind === 'rival' ? '' : 'rival', ''); });
     try { Dubias.hide = localStorage.getItem('exo.hide') === '1'; } catch { /* shown */ }
-    try { Dubias.rival = JSON.parse(localStorage.getItem('exo.rival')); } catch { /* none kept */ }
     document.addEventListener('click', (e) => { if (!e.target.closest?.('#dbBar')) Dubias.menu(''); });
     on('dbMenu', 'click', (e) => {
       const b = e.target.closest('button');
       if (!b) return;
       if (b.dataset.i) { byId('dbPrompt').value = PROMPTS[b.dataset.i][2]; Dubias.ghost(); }
-      if (byId('dbMenu').dataset.kind === 'rival') {
-        Dubias.rival = b.dataset.m ? { pid: b.dataset.p, model: b.dataset.m } : null;
-        try { localStorage.setItem('exo.rival', JSON.stringify(Dubias.rival)); } catch { /* until closed */ }
-        Dubias.paint();
-      } else if (b.dataset.m) { Dubias.pid = b.dataset.p; Dubias.askModel = b.dataset.m; Dubias.paint(); }
       Dubias.menu('');
       byId('dbPrompt').focus();
     });
-    on('dbSend', 'click', () => Dubias.send());
+    on('dbSend', 'click', () => Contest.send());
     byId('dbCard').querySelector('.db-wall').addEventListener('click', (e) => { const v = e.target.closest('button')?.dataset.wall; if (v) window.open('https://mozhenzhen.com/pelican#exo=' + v, '_blank', 'noopener'); });
     on('dbList', 'click', (e) => { const row = e.target.closest('.hx'); if (row && !row.dataset.gone) Dubias.pick(row.dataset.id); });
     on('dbList', 'keydown', (e) => { if (e.key === 'Enter' && e.target.matches('.hx')) Dubias.pick(e.target.dataset.id); });
@@ -408,10 +405,8 @@ const Dubias = {
     setHtml(byId('dbProv'), keyed.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('') || '<option value="">Add a provider with a key first</option>');
     byId('dbProv').value = Dubias.pid;
     setHtml(byId('dbNames'), (e.models || []).map((m) => `<option value="${esc(m.id)}">`).join(''));
-    if (!Dubias.askModel || !Dubias.provider()?.probe?.models?.includes(Dubias.askModel)) Dubias.askModel = [...Dubias.picked][0] || Dubias.provider()?.default_model || Dubias.listed()[0] || '';
-    setHtml(byId('dbAskModel'), Dubias.askModel ? `${brandIcon(modelFamily(Dubias.askModel).id, 15)}<span>${esc(Dubias.askModel)}</span>${icon('chevron', 14)}` : 'Pick a model');
-    const rv = Dubias.against(), who = rv && S.providers.find((p) => p.id === rv.pid);
-    setHtml(byId('dbRival'), rv ? `<i>vs</i>${brandIcon(modelFamily(rv.model).id, 15)}<span>${esc(who.name)}: ${esc(rv.model)}</span>${icon('chevron', 14)}` : `<span>Compare with another</span>${icon('chevron', 14)}`);
+    Contest.draw();
+    Pace.draw();
     Dubias.models();
     Dubias.history();
     Dubias.auto();
@@ -427,7 +422,7 @@ const Dubias = {
     const n = Dubias.picked.size, run = Dubias.data?.run, b = byId('dbRun');
     setText(b, run ? 'Stop' : n > 1 ? `Verify ${n} models` : 'Verify');
     b.disabled = !run && !n;
-    setText(byId('dbCost'), n > 1 ? `Sends 3 short prompts to each model, about ${n * 3},000 tokens. Models that think first use more.` : 'Sends 3 short prompts, about 3,000 tokens. Models that think first use more.');
+    setText(byId('dbCost'), Pace.cost(Math.max(1, n)));
     const asking = !!Dubias.asking, s = byId('dbSend');
     setHtml(s, asking ? '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>' : '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>');
     s.setAttribute('aria-label', asking ? 'Stop' : 'Send');
@@ -435,7 +430,7 @@ const Dubias = {
   history() {
     const h = Dubias.data.history;
     setText(byId('dbCount'), h.length ? String(h.length) : '');
-    setHtml(byId('dbList'), h.map((r) => { const w = Dubias.word(r); return `<div class="hx" tabindex="0" role="button" data-id="${r.id}" data-v="${r.verdict}"${Dubias.show?.id === r.id ? ' aria-current="true"' : ''}>${exaArt(w.face, 34, true)}<span><b>${esc(r.model)}</b><small>${esc([r.rival ? `${r.provider} vs ${r.rival.provider}` : r.provider, r.auto ? 'auto' : '', Context.ago(r.id / 1000)].filter(Boolean).join(' · '))}</small></span><em style="color:${w.color}">${w.chip}</em><button type="button" class="hx-x" aria-label="Shred this result" tabindex="-1">${icon('x', 12)}</button></div>`; }).join('')
+    setHtml(byId('dbList'), h.map((r) => { const w = Dubias.word(r); return `<div class="hx" tabindex="0" role="button" data-id="${r.id}" data-v="${r.verdict}"${Dubias.show?.id === r.id ? ' aria-current="true"' : ''}>${exaArt(w.face, 34, true)}<span><b>${esc(r.model)}</b><small>${esc([Contest.versus(r), r.auto ? 'auto' : '', Context.ago(r.id / 1000)].filter(Boolean).join(' · '))}</small></span><em style="color:${w.color}">${w.chip}</em><button type="button" class="hx-x" aria-label="Shred this result" tabindex="-1">${icon('x', 12)}</button></div>`; }).join('')
       || '<p class="sh-none">Results you run show up here.</p>');
   },
   auto() {
@@ -468,9 +463,9 @@ const Dubias = {
     Dubias.clock = setInterval(draw, 100);
   },
   steps(on) {
-    if (on === 'ask' && Dubias.asking.rival) {
-      const two = [Dubias.asking, Dubias.asking.rival];
-      return { label: 'Both are drawing', busy: true, ms: Date.now() - Dubias.t0, steps: two.map((x) => ({
+    if (on === 'ask' && Dubias.asking.rivals?.length) {
+      const two = Contest.all(Dubias.asking);
+      return { label: two.length > 2 ? `All ${two.length} are drawing` : 'Both are drawing', busy: true, ms: Date.now() - Dubias.t0, steps: two.map((x) => ({
         text: `${x.provider}: ${x.verdict === 'failed' ? 'stopped' : x.verdict ? `done in ${ThoughtLine.clock(x.ms)}` : x.output ? `${x.output.length.toLocaleString()} characters so far` : x.thinking ? 'thinking it through' : 'waiting for the first words'}`,
         state: x.verdict === 'failed' ? 'bad' : x.verdict ? 'done' : 'now' })) };
     }
@@ -498,15 +493,17 @@ const Dubias = {
       if (Dubias.built && onTab('dubias')) { Dubias.busy(); setText(byId('dbData'), m.engine.state === 'ready' ? `${m.engine.count} fingerprints, updated ${Dubias.day(m.engine.built_at)}` : m.engine.state === 'loading' ? 'Getting the fingerprints...' : m.engine.error || ''); byId('dbFresh').disabled = !!m.run || m.engine.state === 'loading'; }
     } else if (kind === 'dubias_text') {
       if (Dubias.asking?.id !== m.id) return;
-      const x = m.side ? Dubias.asking.rival : Dubias.asking;
+      const x = Contest.all(Dubias.asking)[m.side];
+      if (!x) return;
       x.output = m.text;
       x.thinking = m.thinking;
       Dubias.thoughts(x, m.side, true);
       Dubias.stage(x, m.side, true);
     } else if (kind === 'dubias_side') {
-      // One of two finished first: show its numbers while the other goes on.
-      if (Dubias.asking?.id !== m.id || !Dubias.asking.rival) return;
-      const x = m.side ? Dubias.asking.rival : Dubias.asking, { rival, ...got } = m.record;
+      // One of them finished first: show its numbers while the others go on.
+      if (Dubias.asking?.id !== m.id || !Dubias.asking.rivals?.length) return;
+      const x = Contest.all(Dubias.asking)[m.side], { rivals, ...got } = m.record;
+      if (!x) return;
       Object.assign(x, got);
       if (byId('rsFacts' + m.side)) byId('rsFacts' + m.side).innerHTML = Dubias.stats(x) + (x.note ? `<p${x.verdict === 'failed' ? ' class="rs-bad"' : ''}>${esc(x.note)}</p>` : '');
       Dubias.thoughts(x, m.side, false);
@@ -522,7 +519,7 @@ const Dubias = {
       if (line.firstChild && m.kind !== 'paste') {
         clearInterval(Dubias.clock);
         const ok = m.verdict !== 'failed';
-        ThoughtLine.draw(line, { label: ok ? 'Done in' : 'Stopped after', busy: false, ms: m.ms || 0, steps: m.rival ? [m, m.rival].map((x) => ({ text: x.verdict === 'done' ? `${x.provider}: done in ${ThoughtLine.clock(x.ms)}` : `${x.provider}: ${x.note}`, state: x.verdict === 'done' ? 'done' : 'bad' })) : m.kind === 'ask' ? [{ text: 'Sent your prompt', state: 'done' }, { text: ok ? `${m.output.length.toLocaleString()} characters` : m.note, state: ok ? 'done' : 'bad' }]
+        ThoughtLine.draw(line, { label: ok ? 'Done in' : 'Stopped after', busy: false, ms: m.ms || 0, steps: m.rivals?.length ? Contest.all(m).map((x) => ({ text: x.verdict === 'done' ? `${x.provider}: done in ${ThoughtLine.clock(x.ms)}` : `${x.provider}: ${x.note}`, state: x.verdict === 'done' ? 'done' : 'bad' })) : m.kind === 'ask' ? [{ text: 'Sent your prompt', state: 'done' }, { text: ok ? `${m.output.length.toLocaleString()} characters` : m.note, state: ok ? 'done' : 'bad' }]
           : [...(m.samples || []).map((s, i) => ({ text: s.state === 'failed' ? `Answer ${i + 1} failed: ${s.error}` : `Answer ${i + 1}: ${s.count} of ${s.expected} numbers`, state: s.state === 'failed' ? 'bad' : 'done' })), ...(ok ? [{ text: `Compared with ${Dubias.data.engine.count} models`, state: 'done' }] : [])] });
         line.classList.add('shut');
         Dubias.lineDone = true; Dubias.lineFor = 0;
@@ -549,17 +546,16 @@ const Dubias = {
     box.hidden = !r;
     if (!r) { box._id = 0; return; }
     const w = Dubias.word(r), live = r === Dubias.asking, ask = r.kind === 'ask';
-    const buttons = live ? '' : `<div class="rs-do">${r.verdict === 'failed' && r.rival?.verdict !== 'done' ? '' : '<button type="button" class="btn btn-accent" data-do="copy">Copy picture</button><button type="button" class="btn" data-do="save">Save picture</button>'}${r.kind === 'paste' ? '' : '<button type="button" class="btn btn-ghost" data-do="again">Run again</button>'}${r.verdict === 'failed' && r.rival?.verdict !== 'done' ? '' : `<button type="button" class="rs-hide" data-do="hide" aria-pressed="${Dubias.secret()}"><i class="switch${Dubias.secret() ? ' on' : ''}"></i>Hide my provider in pictures</button>`}</div>`;
+    const buttons = live ? '' : `<div class="rs-do">${Contest.dead(r) ? '' : '<button type="button" class="btn btn-accent" data-do="copy">Copy picture</button><button type="button" class="btn" data-do="save">Save picture</button>'}${r.kind === 'paste' ? '' : '<button type="button" class="btn btn-ghost" data-do="again">Run again</button>'}${Contest.dead(r) ? '' : `<button type="button" class="rs-hide" data-do="hide" aria-pressed="${Dubias.secret()}"><i class="switch${Dubias.secret() ? ' on' : ''}"></i>Hide my provider in pictures</button>`}</div>`;
     if (ask) {
       const rate = live ? '' : `<div class="rs-rate"><button type="button" data-do="good" aria-pressed="${r.good === true}" aria-label="Good">${exaArt('yes', 64)}<span>Good</span></button><button type="button" data-do="bad" aria-pressed="${r.good === false}" aria-label="Bad">${exaArt('no', 64)}<span>Bad</span></button></div>`;
       const failed = (x) => (x.verdict === 'failed' ? `<p class="rs-bad">${esc(x.note)}</p>` : x.note ? `<p>${esc(x.note)}</p>` : '');
       const name = (x) => `<small>${esc(x.provider)}${x.official ? ' <em>Official</em>' : ''}</small><h3>${esc(x.model)}</h3>`;
       const think = (n) => `<details class="rs-think" id="rsThink${n}" hidden><summary>${live ? 'Thinking' : 'How it was thinking'}${icon('chevron', 14)}</summary><pre></pre></details>`;
-      box.innerHTML = r.rival
-        ? `<p class="rs-prompt">${esc(r.prompt)}</p><div class="rs-duo">${[r, r.rival].map((x, n) => `<div><div class="rs-stage" id="rsStage${n}"></div><div class="rs-info">${name(x)}<div id="rsFacts${n}">${Dubias.stats(x)}${failed(x)}</div></div>${think(n)}</div>`).join('')}</div>${live ? '' : `<div class="rs-end">${rate}<div><p>Does the one from ${esc(r.provider)} hold up? One drawing is a hint, not proof: every run comes out different.</p>${buttons}</div></div>`}`
+      box.innerHTML = r.rivals?.length
+        ? `<p class="rs-prompt">${esc(r.prompt)}</p><div class="rs-duo" style="--n:${Contest.all(r).length === 4 ? 2 : Math.min(3, Contest.all(r).length)}">${Contest.all(r).map((x, n) => `<div><div class="rs-stage" id="rsStage${n}"></div><div class="rs-info">${name(x)}<div id="rsFacts${n}">${Dubias.stats(x)}${failed(x)}</div></div>${think(n)}</div>`).join('')}</div>${live ? '' : `<div class="rs-end">${rate}<div><p>Does the one from ${esc(r.provider)} hold up? One drawing is a hint, not proof: every run comes out different.</p>${buttons}</div></div>`}`
         : `<div class="rs-ask"><div class="rs-stage" id="rsStage0"></div><div class="rs-info">${name(r)}<p>${esc(r.prompt)}</p>${live ? '' : Dubias.stats(r)}${failed(r)}${rate}${buttons}</div></div>${think(0)}`;
-      [r, r.rival].forEach((x, n) => {
-        if (!x) return;
+      Contest.all(r).forEach((x, n) => {
         const busy = live && !x.verdict;
         byId('rsThink' + n).open = busy;
         Dubias.thoughts(x, n, busy);
@@ -665,7 +661,7 @@ const Dubias = {
         toast('Picture copied. Paste it anywhere.');
       } catch { toast('Clipboard copy was blocked. Use Save picture instead.'); }
     } else if (a === 'save') {
-      const b = await Dubias.picture(r), name = `dubias-${r.model}${r.rival ? '-vs-' + Dubias.who(r.rival) : ''}-${new Date(r.id).toISOString().slice(0, 16)}`;
+      const b = await Dubias.picture(r), name = `dubias-${r.model}${r.rivals?.length ? '-vs-' + (r.rivals.length > 1 ? r.rivals.length + '-others' : Dubias.who(r.rivals[0])) : ''}-${new Date(r.id).toISOString().slice(0, 16)}`;
       try {
         const d = await (await fetch('/_api/dubias/image?name=' + encodeURIComponent(name), { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: b.blob })).json();
         toast(d.ok ? 'Saved to Downloads, in Exo reports' : d.message);
@@ -674,8 +670,8 @@ const Dubias = {
       byId('dbPic').querySelector('img').src = (await Dubias.picture(r)).url;
       byId('dbPic').showModal();
     } else if (a === 'again') {
-      if (r.kind === 'ask') { Dubias.pid = r.pid; Dubias.askModel = r.model; Dubias.mode = 'ask'; Dubias.paint(); byId('dbPrompt').value = r.prompt; byId('dbEffort').value = r.effort || ''; Dubias.rival = r.rival ? { pid: r.rival.pid, model: r.rival.model } : null; Dubias.paint(); Dubias.ghost(); Dubias.send(); return; }
-      const d = await post('/_api/dubias/run', { targets: [{ pid: r.pid, model: r.model }] });
+      if (r.kind === 'ask') { Dubias.mode = 'ask'; byId('dbPrompt').value = r.prompt; byId('dbEffort').value = r.effort || ''; Contest.set(Contest.all(r).map(({ pid, model }) => ({ pid, model }))); Dubias.paint(); Dubias.ghost(); Contest.send(); return; }
+      const d = await post('/_api/dubias/run', { targets: [{ pid: r.pid, model: r.model }], ...Pace.of(r.pid) });
       if (!d.ok) toast(d.message);
       byId('view-dubias').firstChild.scrollTo({ top: 0, behavior: calm.matches ? 'auto' : 'smooth' });
     }
@@ -713,7 +709,6 @@ const Dubias = {
   /* ----- prompt test ----- */
   /* The maker's own API, not a relay. The engine checks the same addresses for the report. */
   official: (p) => { try { return ['api.openai.com', 'api.anthropic.com', 'generativelanguage.googleapis.com', 'api.x.ai', 'api.deepseek.com', 'api.moonshot.ai', 'api.moonshot.cn', 'open.bigmodel.cn', 'api.z.ai', 'dashscope.aliyuncs.com', 'dashscope-intl.aliyuncs.com', 'api.mistral.ai', 'api.minimax.io', 'api.minimaxi.com'].includes(new URL(p.base_url).hostname); } catch { return false; } },
-  against: () => (Dubias.rival && S.providers.some((p) => p.id === Dubias.rival.pid && p.key_count && !p.session_only) ? Dubias.rival : null),
   menu(kind, q = '') {
     const box = byId('dbMenu');
     if (!box) return;
@@ -721,29 +716,9 @@ const Dubias = {
     box.hidden = !kind;
     if (!kind) return;
     q = q.toLowerCase();
-    const cur = kind === 'rival' ? Dubias.against() || {} : { pid: Dubias.pid, model: Dubias.askModel };
-    const list = S.providers.filter((p) => p.key_count && !p.session_only && p.probe?.models?.length);
-    // The makers' own addresses come first when comparing.
-    if (kind === 'rival') list.sort((a, b) => Dubias.official(b) - Dubias.official(a));
-    box.innerHTML = kind === 'ideas'
-      ? PROMPTS.map((p, i) => [p, i]).filter(([p]) => p[0].startsWith(q)).map(([p, i], n) => `<button type="button" data-i="${i}"${n ? '' : ' class="on"'}><kbd>/${p[0]}</kbd><span>${esc(p[1])}</span></button>`).join('') || '<p>No idea with that name.</p>'
-      : (kind === 'rival' ? `<button type="button"${cur.model ? '' : ' class="on"'}><span>No comparison</span></button>` : '')
-        + (list.map((p) => `<h4>${esc(p.name)}${Dubias.official(p) ? ' <em>Official</em>' : ''}</h4>${p.probe.models.map((m) => `<button type="button" data-p="${esc(p.id)}" data-m="${esc(m)}"${p.id === cur.pid && m === cur.model ? ' class="on"' : ''}>${brandIcon(modelFamily(m).id, 15)}<span>${esc(m)}</span></button>`).join('')}`).join('') || '<p>No model lists yet. Scan catalogs on the Providers page.</p>');
+    box.innerHTML = PROMPTS.map((p, i) => [p, i]).filter(([p]) => p[0].startsWith(q)).map(([p, i], n) => `<button type="button" data-i="${i}"${n ? '' : ' class="on"'}><kbd>/${p[0]}</kbd><span>${esc(p[1])}</span></button>`).join('') || '<p>No idea with that name.</p>';
     box.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
   },
-  async send() {
-    if (Dubias.asking) { post('/_api/dubias/stop', { ask: true }); return; }
-    const prompt = byId('dbPrompt').value.trim();
-    if (!prompt) { byId('dbPrompt').focus(); return; }
-    const d = await post('/_api/dubias/ask', { pid: Dubias.pid, model: Dubias.askModel, prompt, effort: byId('dbEffort').value, against: Dubias.against() });
-    if (!d.ok) { toast(d.message); return; }
-    // A very quick failure can arrive before this answer does.
-    if (Dubias.data.history.some((r) => r.id === d.record.id)) return;
-    Dubias.asking = d.record;
-    Dubias.busy();
-    Dubias.result();
-  },
-
   /* ----- the picture ----- */
   async picture(r) {
     const old = Dubias.blobs.get(r.id);
@@ -761,7 +736,7 @@ const Dubias = {
   secret: () => Dubias.hide === true,
   who: (r) => (Dubias.secret() && !r.official ? 'Private provider' : r.provider),
   async paintPicture(r) {
-    const ask = r.kind === 'ask', w = Dubias.word(r), W = 1200, duo = !!r.rival, H = duo ? 930 : ask ? 800 : 720, k = 2, cv = document.createElement('canvas'), c = cv.getContext('2d');
+    const ask = r.kind === 'ask', w = Dubias.word(r), duo = !!r.rivals?.length, at = Contest.layout(duo ? r.rivals.length + 1 : 2), W = duo ? at.W : 1200, H = duo ? at.H : ask ? 800 : 720, k = 2, cv = document.createElement('canvas'), c = cv.getContext('2d');
     cv.width = W * k; cv.height = H * k; c.scale(k, k);
     const face = "'Segoe UI Variable Display','Segoe UI',system-ui,sans-serif";
     const text = (s, x, y, size, color, { weight = 400, max = 1e4, align = 'left', min = size } = {}) => {
@@ -808,20 +783,7 @@ const Dubias = {
       } catch { wrap(x.output || (Dubias.who(x) === x.provider ? x.note : '') || 'No answer', bx + 28, by + 44, 18, '#262626', bw - 56, Math.floor((bh - 60) / 27), 27); }
     };
     if (duo) {
-      text(r.prompt.replace(/\s+/g, ' '), 56, 128, 19, '#d4d4d4', { max: 1088 });
-      let x = 56;
-      for (const s of [r, r.rival]) {
-        await drawn(s, x, 154, 532, 440);
-        const n = text(Dubias.who(s), x, 634, 18, '#a3a3a3', { max: 400 });
-        if (s.official) { box(x + n + 12, 616, 78, 25, 13, '#fafafa'); text('Official', x + n + 51, 633, 14, '#0a0a0a', { weight: 600, align: 'center' }); }
-        text(s.model, x, 674, 32, '#fafafa', { weight: 600, max: 532, min: 18 });
-        if (s.verdict === 'failed') wrap(Dubias.who(s) === s.provider ? s.note : 'It did not answer.', x, 712, 17, '#fb923c', 532, 2, 25);
-        else Dubias.facts(s).filter(([k]) => k !== 'First word').slice(0, 5).reduce((at, [k, v]) => { text(k, at, 714, 15, '#a3a3a3'); const a = c.measureText(k).width; return at + Math.max(a, text(v, at, 739, 19, '#fafafa', { weight: 600 })) + 26; }, x);
-        x += 556;
-      }
-      if (exa) c.drawImage(exa, 44, 752, 131, 140);
-      if (r.good != null) { text(r.good ? 'Good' : 'Bad', 192, 822, 34, w.color, { weight: 700 }); text(r.good ? `${Dubias.who(r)} holds up, judged by eye` : `${Dubias.who(r)} falls short, judged by eye`, 192, 852, 18, '#d4d4d4', { max: 600 }); }
-      else text('Same prompt, same moment', 192, 834, 20, '#d4d4d4');
+      await Contest.paint(r, { c, text, wrap, box, drawn, exa, w, at });
     } else if (ask) {
       await drawn(r, 56, 112, 640, 560);
       text(Dubias.who(r), 736, 148, 18, '#a3a3a3', { max: 408 });

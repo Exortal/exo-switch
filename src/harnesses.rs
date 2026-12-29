@@ -2,6 +2,7 @@ use crate::config::{
     atomic_write_file, base_local_url, home_dir, local_port, resolve_active_provider, trace_line,
     ProxyConfig,
 };
+use crate::aggregation::{connection_name, label as model_label, write_limit};
 use crate::wiring::{filter_harness_models, resolve_target_model};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -26,10 +27,22 @@ pub fn openclaw_config_path() -> PathBuf {
     home_dir().join(".openclaw").join("openclaw.json")
 }
 
+/// Hermes keeps its files in the local app data folder on Windows.
+pub fn hermes_home() -> PathBuf {
+    let default = || {
+        if cfg!(windows) {
+            env_dir("LOCALAPPDATA")
+                .unwrap_or_else(|| home_dir().join("AppData").join("Local"))
+                .join("hermes")
+        } else {
+            home_dir().join(".hermes")
+        }
+    };
+    env_dir("HERMES_HOME").unwrap_or_else(default)
+}
+
 pub fn hermes_config_path() -> PathBuf {
-    env_dir("HERMES_HOME")
-        .unwrap_or_else(|| home_dir().join(".hermes"))
-        .join("config.yaml")
+    hermes_home().join("config.yaml")
 }
 
 pub fn pi_agent_dir() -> PathBuf {
@@ -59,10 +72,7 @@ pub fn kimi_config_path() -> PathBuf {
 }
 
 pub fn agy_config_path() -> PathBuf {
-    home_dir()
-        .join(".gemini")
-        .join("config")
-        .join("config.json")
+    home_dir().join(".gemini").join("config").join("config.json")
 }
 
 pub fn copilot_dir() -> PathBuf {
@@ -90,11 +100,16 @@ pub fn codebuddy_dir() -> PathBuf {
     home_dir().join(".codebuddy")
 }
 
+/// ZCode can keep its data somewhere else. Its first settings file, which never moves,
+/// says where; the provider file left behind in the old place is not read any more.
 pub fn zcode_provider_config_path() -> PathBuf {
-    home_dir()
-        .join(".zcode")
-        .join("v2")
-        .join("provider_config.json")
+    let settings = |base: PathBuf| base.join(".zcode").join("v2");
+    let moved = read_json_obj(&settings(home_dir()).join("setting.json"))
+        .get("dataBaseDir")
+        .and_then(Value::as_str)
+        .map(|dir| PathBuf::from(dir.trim()))
+        .filter(|dir| dir.is_absolute());
+    settings(moved.unwrap_or_else(home_dir)).join("provider_config.json")
 }
 
 pub fn qoder_dirs() -> Vec<PathBuf> {
@@ -107,7 +122,7 @@ pub fn qoder_dirs() -> Vec<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Live route detection + traffic classification for all 13 harnesses
+// Live route detection + traffic classification for these harnesses
 // ---------------------------------------------------------------------------
 
 fn route_in_text(text: &str) -> Option<String> {
@@ -130,19 +145,11 @@ pub fn extra_harness_routes() -> Vec<(&'static str, &'static str, Option<String>
         ("openclaw", "OpenClaw", file_route(&openclaw_config_path())),
         ("hermes", "Hermes", file_route(&hermes_config_path())),
         ("pi", "Pi", file_route(&pi_agent_dir().join("models.json"))),
-        (
-            "omp",
-            "Oh My Pi",
-            file_route(&omp_agent_dir().join("models.yml")),
-        ),
+        ("omp", "Oh My Pi", file_route(&omp_agent_dir().join("models.yml"))),
         ("mcode", "MCode", file_route(&mcode_config_path())),
         ("kimi", "Kimi Code", file_route(&kimi_config_path())),
         ("agy", "Antigravity", file_route(&agy_config_path())),
-        (
-            "copilot",
-            "Copilot CLI",
-            file_route(&copilot_providers_path()),
-        ),
+        ("copilot", "Copilot CLI", file_route(&copilot_providers_path())),
         (
             "workbuddy",
             "WorkBuddy",
@@ -163,6 +170,7 @@ pub fn extra_harness_routes() -> Vec<(&'static str, &'static str, Option<String>
                 .iter()
                 .find_map(|d| file_route(&d.join("settings.json"))),
         ),
+        ("b3code", "b3 code", crate::b3code::settings_paths().iter().find_map(|p| file_route(p))),
     ]
 }
 
@@ -213,7 +221,7 @@ fn read_json_obj(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-fn write_json_obj(path: &Path, obj: &Map<String, Value>) -> Result<(), String> {
+pub(crate) fn write_json_obj(path: &Path, obj: &Map<String, Value>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("create dir {} failed: {}", parent.display(), e))?;
@@ -224,7 +232,7 @@ fn write_json_obj(path: &Path, obj: &Map<String, Value>) -> Result<(), String> {
         .map_err(|e| format!("write {} failed: {}", path.display(), e))
 }
 
-fn ensure_obj<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+pub(crate) fn ensure_obj<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
     let slot = parent
         .entry(key.to_string())
         .or_insert_with(|| Value::Object(Map::new()));
@@ -245,7 +253,10 @@ fn toml_quote(s: &str) -> String {
 }
 
 fn strip_toml_sections(text: &str, patterns: &[&str]) -> String {
-    let compiled: Vec<Regex> = patterns.iter().filter_map(|p| Regex::new(p).ok()).collect();
+    let compiled: Vec<Regex> = patterns
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect();
     let any_hdr = Regex::new(r"^\s*\[").unwrap();
     let mut kept = Vec::new();
     let mut skipping = false;
@@ -306,12 +317,7 @@ fn strip_yaml_top_key(text: &str, key: &str) -> String {
 
 /// Upsert a named 2-space-indented child block inside a top-level YAML mapping key
 /// (e.g., `providers:\n  exoproxy:\n    ...` or `custom_provider:\n  exoproxy:\n    ...`).
-fn upsert_yaml_map_child(
-    text: &str,
-    parent_key: &str,
-    child_key: &str,
-    child_block: &str,
-) -> String {
+fn upsert_yaml_map_child(text: &str, parent_key: &str, child_key: &str, child_block: &str) -> String {
     let clean = text
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -409,6 +415,7 @@ pub fn wire_extra_harness(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
+    let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models(kind, entry, available_models, requested_model);
     let target_model = harness_models
         .first()
@@ -479,6 +486,10 @@ pub fn wire_extra_harness(
             wire_qoder(&display_name, &local_url, &primary_model, &models_list)?;
             "Qoder"
         }
+        "b3code" => {
+            crate::b3code::wire(&pid)?;
+            "b3 code"
+        }
         _ => return Err(format!("Unsupported harness '{}'.", kind)),
     };
 
@@ -527,7 +538,7 @@ fn wire_grok(
         toml_quote(primary_model)
     ));
     let safe_name = format!("{} (Exo)", display_name);
-    for m in models.iter().take(40) {
+    for m in models.iter().take(write_limit(models, 40)) {
         out.push_str(&format!(
             "\n[model.{}]\nmodel = {}\nbase_url = {}\nname = {}\napi_key = \"exo-local-key\"\napi_backend = \"responses\"\ncontext_window = 500000\n",
             toml_quote(m),
@@ -554,7 +565,7 @@ fn wire_openclaw(local_url: &str, primary_model: &str, models: &[String]) -> Res
         let provs = ensure_obj(models_obj, "providers");
         let model_entries: Vec<Value> = models
             .iter()
-            .map(|m| json!({ "id": m, "name": m }))
+            .map(|m| json!({ "id": m, "name": model_label(m) }))
             .collect();
         provs.insert(
             "exoproxy".to_string(),
@@ -641,7 +652,7 @@ fn wire_hermes(local_url: &str, primary_model: &str, models: &[String]) -> Resul
         "  - name: exoproxy\n    base_url: {}\n    api_key: \"exo-local-key\"\n    api_mode: chat_completions\n    models:",
         yaml_quote(local_url)
     );
-    for m in models.iter().take(60) {
+    for m in models.iter().take(write_limit(models, 60)) {
         exo_item.push_str(&format!("\n      - {}", yaml_quote(m)));
     }
 
@@ -697,7 +708,7 @@ fn wire_pi(
         let provs = ensure_obj(&mut models_root, "providers");
         let model_entries: Vec<Value> = models
             .iter()
-            .map(|m| json!({ "id": m, "name": m }))
+            .map(|m| json!({ "id": m, "name": model_label(m) }))
             .collect();
         provs.insert(
             "exoproxy".to_string(),
@@ -728,12 +739,12 @@ fn wire_omp(local_url: &str, primary_model: &str, models: &[String]) -> Result<(
         "  exoproxy:\n    baseUrl: {}\n    apiKey: \"exo-local-key\"\n    api: openai-completions\n    models:",
         yaml_quote(local_url)
     );
-    for m in models.iter().take(60) {
+    for m in models.iter().take(write_limit(models, 60)) {
         let q = yaml_quote(m);
-        exo_block.push_str(&format!("\n      - id: {}\n        name: {}", q, q));
+        let name = yaml_quote(&model_label(m));
+        exo_block.push_str(&format!("\n      - id: {}\n        name: {}", q, name));
     }
-    let updated_models =
-        upsert_yaml_map_child(&existing_models, "providers", "exoproxy", &exo_block);
+    let updated_models = upsert_yaml_map_child(&existing_models, "providers", "exoproxy", &exo_block);
     atomic_write_file(&models_path, updated_models.as_bytes())
         .map_err(|e| format!("write omp models.yml failed: {}", e))?;
 
@@ -742,10 +753,7 @@ fn wire_omp(local_url: &str, primary_model: &str, models: &[String]) -> Result<(
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
         .replace('\r', "\n");
-    let stripped = strip_yaml_top_key(
-        &strip_yaml_top_key(&clean_cfg, "defaultProvider"),
-        "defaultModel",
-    );
+    let stripped = strip_yaml_top_key(&strip_yaml_top_key(&clean_cfg, "defaultProvider"), "defaultModel");
     let mut cfg_out = format!(
         "defaultProvider: exoproxy\ndefaultModel: {}\n",
         yaml_quote(primary_model)
@@ -777,11 +785,8 @@ fn wire_mcode(
         yaml_quote(&format!("{} (Exo)", display_name)),
         yaml_quote(local_url)
     );
-    for m in models.iter().take(60) {
-        exo_block.push_str(&format!(
-            "\n      {}:\n        enabled: true",
-            yaml_quote(m)
-        ));
+    for m in models.iter().take(write_limit(models, 60)) {
+        exo_block.push_str(&format!("\n      {}:\n        enabled: true", yaml_quote(m)));
     }
     let with_provider =
         upsert_yaml_map_child(&without_def, "custom_provider", "exoproxy", &exo_block);
@@ -820,7 +825,7 @@ fn wire_kimi(local_url: &str, primary_model: &str, models: &[String]) -> Result<
         "\n\n[providers.exoproxy]\ntype = \"openai\"\nbase_url = {}\napi_key = \"exo-local-key\"\n",
         toml_quote(local_url)
     ));
-    for m in models.iter().take(40) {
+    for m in models.iter().take(write_limit(models, 40)) {
         let key = format!("exoproxy/{}", m);
         out.push_str(&format!(
             "\n[models.{}]\nprovider = \"exoproxy\"\nmodel = {}\nmax_context_size = 200000\n",
@@ -936,7 +941,7 @@ fn wire_buddy_dir(
     for m in models {
         arr.push(json!({
             "id": format!("{}{}", id_prefix, m),
-            "name": format!("{} (Exo)", m),
+            "name": format!("{} (Exo)", model_label(m)),
             "vendor": display_name,
             "url": chat_url,
             "apiKey": "exo-local-key",
@@ -968,15 +973,7 @@ fn wire_workbuddy(
     models: &[String],
 ) -> Result<(), String> {
     for dir in workbuddy_dirs() {
-        wire_buddy_dir(
-            &dir,
-            "exo:",
-            display_name,
-            local_url,
-            primary_model,
-            models,
-            false,
-        )?;
+        wire_buddy_dir(&dir, "exo:", display_name, local_url, primary_model, models, false)?;
     }
     Ok(())
 }
@@ -1015,14 +1012,16 @@ fn wire_zcode(display_name: &str, local_url: &str, models: &[String]) -> Result<
         .unwrap_or_default();
 
     let model_ids: Vec<Value> = models.iter().map(|m| json!(m)).collect();
+    // ZCode checks the whole file at once: one unknown name or field here and it
+    // drops every provider in it, the user's own too.
     let exo_rule = json!({
         "providerId": "exoproxy",
         "providerName": format!("{} (Exo)", display_name),
         "enabled": true,
         "config": {
             "group": "standard-personal",
-            "access": { "apiKey": "exo-local-key" },
-            "api": { "type": "openai", "baseUrl": local_url },
+            "access": { "type": "api-key", "apiKey": "exo-local-key" },
+            "api": { "type": "openai-chat-completions", "baseUrl": local_url },
             "personalModelIds": model_ids.clone(),
             "modelOrder": model_ids
         }

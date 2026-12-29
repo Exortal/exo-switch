@@ -1,11 +1,11 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const HOST: &str = "127.0.0.1";
 static ACTIVE_ADDR: OnceLock<std::net::SocketAddr> = OnceLock::new();
@@ -55,6 +55,12 @@ pub fn resolved_update_repo(cfg_repo: &str) -> String {
 
 pub fn base_local_url() -> String {
     format!("http://{}", active_addr())
+}
+
+/// Tests and the UI demo have their own home folder. They must not touch the apps,
+/// windows or startup settings of this computer.
+pub fn sandboxed() -> bool {
+    cfg!(test) && std::env::var_os("EXO_TEST_PROFILE").is_some()
 }
 
 pub fn home_dir() -> PathBuf {
@@ -177,6 +183,11 @@ pub fn claude_desktop_profile_path() -> PathBuf {
     threep_dir
         .join("configLibrary")
         .join(format!("{}.json", EXO_CLAUDE_DESKTOP_PROFILE_ID))
+}
+
+/// Where Gemini CLI keeps how it signs in, among other settings.
+pub fn gemini_settings_path() -> PathBuf {
+    home_dir().join(".gemini").join("settings.json")
 }
 
 pub fn gemini_env_path() -> PathBuf {
@@ -332,6 +343,12 @@ pub struct ProxyConfig {
     /// Deliver notifications for blocked models (independent of enforcement).
     #[serde(default = "default_true")]
     pub notify_luna: bool,
+    /// Ask providers what is left while the Providers page is open.
+    #[serde(default = "default_true")]
+    pub show_balances: bool,
+    /// Relays and signed-in accounts that answered when the user asked by hand.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub balance_providers: BTreeSet<String>,
     /// Show notices on top of other windows.
     #[serde(default = "default_true")]
     pub exa_overlay: bool,
@@ -433,6 +450,8 @@ impl Default for ProxyConfig {
             blocked_models: Vec::new(),
             hide_mascot: false,
             notify_luna: true,
+            show_balances: true,
+            balance_providers: Default::default(),
             exa_overlay: true,
             auto_check: Default::default(),
             dubias: Default::default(),
@@ -588,20 +607,94 @@ pub fn resolve_provider_display_name(pid: &str, entry: Option<&ProviderEntry>) -
     }
 }
 
+/// Why the settings can't be saved, when saving could destroy the only copy.
+static SAVING_BLOCKED: Mutex<Option<String>> = Mutex::new(None);
+/// What to tell the person about damaged settings.
+static SETTINGS_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why the last save failed, until one works.
+static SAVE_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn settings_notice() -> Option<String> {
+    let read = |m: &Mutex<Option<String>>| m.lock().ok().and_then(|n| n.clone());
+    read(&SAVE_PROBLEM).or_else(|| read(&SETTINGS_NOTICE))
+}
+
+fn backup_path() -> PathBuf {
+    data_dir().join("proxy_config.backup.json")
+}
+
+fn parse_config(raw: &[u8]) -> Option<ProxyConfig> {
+    serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()
+}
+
+/// Reads a file, waiting a moment if a virus scanner or sync tool holds it.
+fn read_patiently(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    for wait in [20, 60, 150] {
+        match fs::read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    fs::read(path)
+}
+
+/// Moves damaged settings out of the way, so they can still be repaired by hand.
+fn set_aside(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let aside = data_dir().join(format!("proxy_config.damaged-{stamp}-{}.json", uuid::Uuid::new_v4().simple()));
+    fs::rename(path, &aside).or_else(|_| fs::copy(path, &aside).map(|_| ()))?;
+    Ok(aside)
+}
+
+/// The saved settings. Damaged ones are kept aside and the last good copy is used.
+fn read_config() -> ProxyConfig {
+    let path = config_path();
+    let raw = match read_patiently(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !backup_path().exists() => {
+            return ProxyConfig::default();
+        }
+        raw => raw,
+    };
+    if let Some((raw, cfg)) = raw.as_ref().ok().and_then(|raw| Some((raw, parse_config(raw)?))) {
+        if fs::read(backup_path()).ok().as_ref() != Some(raw) {
+            let _ = atomic_write_file(&backup_path(), raw);
+        }
+        return cfg;
+    }
+
+    let backup = fs::read(backup_path()).ok().and_then(|raw| parse_config(&raw));
+    let (problem, safe) = match raw {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("Your settings file was missing.".to_string(), true),
+        Err(e) => (format!("Exo couldn't read {}: {e}.", path.display()), backup.is_some()),
+        Ok(_) => match set_aside(&path) {
+            Ok(aside) => (format!("Your settings file was damaged. It is kept as {}.", aside.display()), true),
+            Err(e) => (format!("Your settings file {} is damaged and couldn't be moved: {e}.", path.display()), backup.is_some()),
+        },
+    };
+    let used = if backup.is_some() { "Exo is using the last good copy." } else { "Exo started with default settings." };
+    let notice = format!("{problem} {used}");
+    trace_line(&format!("SETTINGS        | {notice}"));
+    if !safe {
+        *SAVING_BLOCKED.lock().unwrap() = Some(format!("{problem} Fix the file and restart Exo."));
+    }
+    *SETTINGS_NOTICE.lock().unwrap() = Some(notice);
+    let restored = backup.is_some() && safe;
+    let cfg = backup.unwrap_or_default();
+    if restored {
+        let _ = save_config(&cfg);
+    }
+    cfg
+}
+
 pub fn load_config() -> ProxyConfig {
     let _ = fs::create_dir_all(data_dir());
-    let path = config_path();
-    let mut cfg = if path.exists() {
-        match fs::read_to_string(&path) {
-            Ok(raw) => {
-                let clean = raw.trim_start_matches('\u{feff}');
-                serde_json::from_str::<ProxyConfig>(clean).unwrap_or_default()
-            }
-            Err(_) => ProxyConfig::default(),
-        }
-    } else {
-        ProxyConfig::default()
-    };
+    *SAVING_BLOCKED.lock().unwrap() = None;
+    *SETTINGS_NOTICE.lock().unwrap() = None;
+    *SAVE_PROBLEM.lock().unwrap() = None;
+    let mut cfg = read_config();
 
     // Migrate legacy aggressive turn-trimming defaults (80/30) to 0/0 (off) so Codex
     // never silently loses mid-conversation context or repeats completed tool steps.
@@ -668,11 +761,34 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
     Ok(())
 }
 
+/// Saves the settings. Many callers can't answer with an error, so a failure is
+/// also shown in the dashboard.
 pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
+    let saved = write_config(cfg);
+    let problem = saved.as_ref().err().map(|e| {
+        format!("Exo couldn't save your settings, so the last change will be lost when it closes. {e}")
+    });
+    if let Some(problem) = &problem {
+        trace_line(&format!("SETTINGS        | {problem}"));
+    }
+    if let Ok(mut shown) = SAVE_PROBLEM.lock() {
+        *shown = problem;
+    }
+    saved
+}
+
+fn write_config(cfg: &ProxyConfig) -> Result<(), String> {
+    if let Some(problem) = SAVING_BLOCKED.lock().ok().and_then(|b| b.clone()) {
+        return Err(problem);
+    }
     let path = config_path();
     let body =
         serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize config failed: {}", e))?;
-    atomic_write_file(&path, format!("{}\n", body).as_bytes())
+    let body = format!("{body}\n");
+    atomic_write_file(&path, body.as_bytes())?;
+    // Second, so at least one of the two is whole at any moment.
+    let _ = atomic_write_file(&backup_path(), body.as_bytes());
+    Ok(())
 }
 
 fn is_valid_env_name(name: &str) -> bool {
@@ -880,10 +996,23 @@ fn linux_autostart_path() -> PathBuf {
         .join("exo-switch.desktop")
 }
 
+/// Fixtures with their own profile keep user variables in memory, never in the real account.
+#[cfg(test)]
+fn test_env() -> Option<std::sync::MutexGuard<'static, std::collections::HashMap<String, String>>> {
+    static VARS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::LazyLock::new(Default::default);
+    std::env::var_os("EXO_TEST_PROFILE")?;
+    Some(VARS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub fn get_user_env_var(name: &str) -> String {
     let key = name.trim();
     if key.is_empty() {
         return String::new();
+    }
+    #[cfg(test)]
+    if let Some(vars) = test_env() {
+        return vars.get(key).cloned().unwrap_or_default();
     }
     // On Unix, read our synchronized managed env file first (and respect tombstones)
     // so we never invoke unsafe multi-threaded `std::env::set_var` / `remove_var`.
@@ -932,6 +1061,11 @@ pub fn set_user_env_var(name: &str, value: &str) {
         return;
     }
     let clean = value.trim();
+    #[cfg(test)]
+    if let Some(mut vars) = test_env() {
+        vars.insert(key.to_string(), clean.to_string());
+        return;
+    }
     #[cfg(windows)]
     {
         std::env::set_var(key, clean);
@@ -967,6 +1101,11 @@ pub fn delete_user_env_var(name: &str) {
     if !is_valid_env_name(key) {
         return;
     }
+    #[cfg(test)]
+    if let Some(mut vars) = test_env() {
+        vars.remove(key);
+        return;
+    }
     #[cfg(windows)]
     {
         std::env::remove_var(key);
@@ -999,6 +1138,9 @@ pub fn delete_user_env_var(name: &str) {
 }
 
 pub fn is_auto_start_enabled() -> bool {
+    if sandboxed() {
+        return false;
+    }
     #[cfg(windows)]
     {
         use winreg::enums::HKEY_CURRENT_USER;
@@ -1025,6 +1167,9 @@ pub fn is_auto_start_enabled() -> bool {
 }
 
 pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    if sandboxed() {
+        return Err("Not in the demo.".to_string());
+    }
     #[cfg(windows)]
     {
         use winreg::enums::HKEY_CURRENT_USER;
@@ -1179,5 +1324,116 @@ mod first_launch_tests {
         assert!(desktop.contains("Exec=\"/home/a \\\\$b/exo-switch\" --background\n"));
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true\n"));
         assert_eq!(extract_host("http://[::1]:8791/v1"), "::1");
+    }
+}
+
+#[cfg(test)]
+mod damaged_settings_tests {
+    use super::*;
+    use crate::app_settings::tests::{fresh_profile, isolated_at};
+
+    fn with_provider() -> ProxyConfig {
+        let mut cfg = load_config();
+        let mut mine = cfg.providers.values().next().unwrap().clone();
+        mine.keys = vec!["fixture-only".into()];
+        cfg.providers.insert("mine".into(), mine);
+        save_config(&cfg).unwrap();
+        cfg
+    }
+
+    fn kept_aside() -> Vec<String> {
+        fs::read_dir(data_dir())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("damaged"))
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_damaged_settings_file_never_loses_providers() {
+        isolated_at("config::damaged_settings_tests::a_damaged_settings_file_never_loses_providers", || {
+            for damage in ["", "{ \"providers\": {", "\0\0\0\0", "{\"providers\":\"not a list\"}"] {
+                fresh_profile();
+                with_provider();
+                fs::write(config_path(), damage).unwrap();
+                for start in 1..=2 {
+                    let cfg = load_config();
+                    assert_eq!(cfg.providers["mine"].keys, ["fixture-only"], "{damage:?}, start {start}");
+                    save_config(&cfg).unwrap();
+                }
+                assert_eq!(kept_aside(), [damage]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_damaged_file_without_a_backup_is_kept() {
+        isolated_at("config::damaged_settings_tests::a_damaged_file_without_a_backup_is_kept", || {
+            fresh_profile();
+            fs::create_dir_all(data_dir()).unwrap();
+            let damaged = "{ \"providers\": { \"mine\": { \"api_key\": \"fixture-only\"";
+            fs::write(config_path(), damaged).unwrap();
+            assert!(!load_config().providers.is_empty());
+            load_config();
+            assert_eq!(kept_aside(), [damaged]);
+        });
+    }
+
+    #[test]
+    fn settings_that_cant_be_read_are_not_replaced() {
+        isolated_at("config::damaged_settings_tests::settings_that_cant_be_read_are_not_replaced", || {
+            for has_backup in [true, false] {
+                fresh_profile();
+                with_provider();
+                if !has_backup {
+                    fs::remove_file(backup_path()).unwrap();
+                }
+                let locked = lock(&config_path());
+                let cfg = load_config();
+                drop(locked);
+                unlock(&config_path());
+                assert!(settings_notice().is_some());
+                assert_eq!(cfg.providers.contains_key("mine"), has_backup);
+                assert_eq!(save_config(&cfg).is_ok(), has_backup);
+                assert!(fs::read_to_string(config_path()).unwrap().contains("fixture-only"));
+                // Everything is normal again once the file can be read.
+                assert!(load_config().providers.contains_key("mine"));
+                assert_eq!(settings_notice(), None);
+                save_config(&cfg).unwrap();
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn lock(path: &std::path::Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+    #[cfg(windows)]
+    fn unlock(_: &std::path::Path) {}
+
+    #[cfg(unix)]
+    fn lock(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+    }
+    #[cfg(unix)]
+    fn unlock(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn a_removed_provider_stays_removed() {
+        isolated_at("config::damaged_settings_tests::a_removed_provider_stays_removed", || {
+            fresh_profile();
+            let mut cfg = with_provider();
+            cfg.providers.remove("mine");
+            save_config(&cfg).unwrap();
+            fs::write(config_path(), "{").unwrap();
+            assert!(!load_config().providers.contains_key("mine"));
+            assert!(!fs::read_to_string(backup_path()).unwrap().contains("fixture-only"));
+        });
     }
 }

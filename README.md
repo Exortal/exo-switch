@@ -41,14 +41,27 @@ First launch opens **Setup** with artwork suppressed. Choose **Hide mascot and d
 - **Bring providers from 9Router or OmniRoute.** Choose a 9Router database JSON export or an OmniRoute legacy settings JSON export. Setup previews custom OpenAI Chat, Responses and Anthropic nodes, matches active API keys by node ID, and reports skipped nodes and unmapped accounts. Confirm to save. Existing provider IDs are preserved. Built-in services, OAuth sessions, client-facing gateway keys, combos and usage history are excluded.
 - **Connect session accounts.** Choose Codex `auth.json`, Claude Code credentials JSON containing `claudeAiOauth.accessToken`, or enter an access token and select its service. Tokens stay in memory and go to the corresponding fixed official endpoint with redirects disabled. Reimport after expiry or restart. Codex requires streaming Responses. Select **Allow rotation** to use additional imported accounts. For a self-hosted subscription gateway, choose **Local sub2api** (`http://127.0.0.1:8080/v1`) in the provider drawer and enter a key issued by your gateway; for a web-backed model bridge choose **Local web2api** (`http://127.0.0.1:8081/v1`) and select the protocol that build exposes. Sub2API accepts `responses`, `anthropic` and compatible groups; Gemini-web2api commonly exposes `chat_completions` plus native Gemini and optionally Responses. If a local server disables authentication, enter a placeholder key such as `none`.
 
+## Chats and shared tools
+
+- **Chats:** search and read old chats from every supported app in one place, then continue one in a terminal or copy its command. Exo only reads the apps' files. Its search index is `chats.db` in Exo's data folder and holds the text of your chats, so treat it like the chats themselves.
+- **Tools:** set up MCP servers, instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) and skills once, then switch them on per app. Exo never replaces an app's own entry with the same name. Changes to servers and instructions can be undone; a removed skill is moved to `removed_skills` in Exo's data folder. Rules that CC Switch keeps in the same files stay where they are.
+- **Find skills:** browse the skills in a list of GitHub repositories that you can change, or search the public directory at skills.sh. Exo keeps one copy and switches it on for the apps you choose. **Check for updates** in Skills shows newer versions. Your old copy moves to `removed_skills`. Exo downloads from GitHub only when you open or refresh this list, install, update or check for updates. A search sends your words to skills.sh.
+- **App plugins:** install, switch, update and remove the plugins of Claude Code, Codex, Grok Build, MCode, OpenClaw and Pi. Exo runs the app's own command for this, so the app must be installed as a terminal command. MCode has no command for updates. Marketplaces can be changed for Claude Code, Codex and Grok Build. If a Claude Code plugin wants to run a command to install itself, Exo gives you the line to run in a terminal instead of agreeing for you.
+
+## Usage, Apps and Settings
+
+- **Usage:** cost, requests, tokens and cache hits for any period, from Exo's own log and the apps' logs. Filter by app, provider, model or status, open a request to see what each part cost, set your own prices, and save what you see as a CSV file. Costs are estimates at list prices.
+- **Apps:** connect an app, choose its models from several providers, undo the last change or take Exo out.
+- **Settings:** backup providers, model upgrades, long chats, request limits, privacy, updates and backups. Release notes open from the tag icon in the footer.
+
 ## Routing and workspace tools
 
 | Control | Behavior |
 | --- | --- |
-| Align Codex history | After wiring Codex, quit its clients and review **Align Codex history** in Wiring & Engine. Exo calls the separately installed [codex-threadripper CLI](https://github.com/Wangnov/codex-threadripper) on PATH with the stable `custom` provider. Its backups are in `backups/` beside each database; its rollout journal covers session metadata. Busy or unsafe files can be skipped: check the report before retrying. No chats are moved by Setup. |
+| Align Codex history | After wiring Codex, quit its clients and review **Align Codex history** on the Apps page. Exo calls the separately installed [codex-threadripper CLI](https://github.com/Wangnov/codex-threadripper) on PATH with the stable `custom` provider. Its backups are in `backups/` beside each database; its rollout journal covers session metadata. Busy or unsafe files can be skipped: check the report before retrying. No chats are moved by Setup. |
 | Edit workspace | Edit Codex, Claude Code, Gemini CLI and OpenCode user instructions, skills and MCP sections. Pi, Oh My Pi and Copilot have instruction and skill editors. OpenClaw uses its default workspace. Hermes and the shared agents directory have skill editors. For the other wired harnesses, the picker discovers existing AGENTS.md files, skills directories and conventional mcp.json files. The JSON editor recognizes the mcpServers section. JSON MCP editing preserves unrelated settings and requires strict JSON. Saves check for stale edits and back up the original. |
 | Local plugin marketplaces | Select a checked-out Codex or Claude Code marketplace directory in **Edit workspace** to resolve local entries to their plugin manifests and versions. External references are labeled. This is separate from Exo Switch's own local plugin host below. |
-| Local plugins | Open **Wiring & Engine → Plugins** to load reviewed folders from `~/ExoProxy/plugins/`. Declarative `provider.route` rules pin a provider/model, `provider.observe` writes bounded JSONL telemetry, explicit actions integrate harnesses, providers or app workflows, and `provider.quota` lets a provider-scoped action receive the current session's imported OAuth accounts on stdin (never environment or logs). Included samples: routing + telemetry, a native-first harness themer (Codex `.tmTheme` + `[tui]` and Desktop `[desktop]` chrome themes, OpenCode theme JSON + `cli.json` and an OpenCode Desktop GUI theme plugin, Claude Desktop injection/patch only where no native config exists) and an OAuth quota viewer for Codex/Anthropic usage. The host is off by default, validates manifests and runs commands with a minimal environment and timeout. See [docs/PLUGINS.md](docs/PLUGINS.md) and [plugins/](plugins/). |
+| Local plugins | Open **Apps → Plugins** to load reviewed folders from `~/ExoProxy/plugins/`. Declarative `provider.route` rules pin a provider/model, `provider.observe` writes bounded JSONL telemetry, explicit actions integrate harnesses, providers or app workflows, and `provider.quota` lets a provider-scoped action receive the current session's imported OAuth accounts on stdin (never environment or logs). Included samples: routing + telemetry, a native-first harness themer (Codex `.tmTheme` + `[tui]` and Desktop `[desktop]` chrome themes, OpenCode theme JSON + `cli.json` and an OpenCode Desktop GUI theme plugin, Claude Desktop injection/patch only where no native config exists) and an OAuth quota viewer for Codex/Anthropic usage. The host is off by default, validates manifests and runs commands with a minimal environment and timeout. See [docs/PLUGINS.md](docs/PLUGINS.md) and [plugins/](plugins/). |
 | OpenCode wiring | Rewiring the same provider preserves model capabilities, limits, variants and adapter settings. See [OpenCode wiring](docs/OPENCODE.md) for per-provider overrides in `~/ExoProxy/opencode-overrides.json`. |
 | Provider and model notes | Edit the provider note under **Edit / Keys** and a model note from its catalog entry. The route prepends the provider note, then the matching model note, before the harness instructions. Failover selects notes from the provider and model that receive the request. |
 | Batch actions | Choose **Select providers** to scan, test or remove a subset. **All listed** follows the current filter. |
@@ -151,7 +164,7 @@ Prefer a portable folder? Download **`exo-switch-v2.0.4-windows-x64.zip`**, extr
 
 ## SHA-256 Verified Auto-Updates
 
-Exo Switch checks GitHub Releases directly from the topbar or **Wiring & Engine → Updates**:
+Exo Switch checks GitHub Releases directly from the footer or **Settings → Startup and updates**:
 
 1. **Strict Host Allowlist** — Downloads are restricted exclusively to official GitHub release hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`).
 2. **Mandatory Checksum Verification** — Computes a pure-Rust RFC 6234 SHA-256 digest and matches it against `SHA256SUMS.txt`. Any release without a matching checksum is refused.
@@ -221,7 +234,8 @@ To validate without real providers, credentials, or chat history:
 
 ```powershell
 cargo test --locked
-cargo test --locked -- --ignored      # optional: codex-threadripper on PATH, disposable history
+cargo test --locked -- --ignored      # optional: internet, Claude Code and codex-threadripper on PATH, disposable history
+node scripts/demo.mjs                 # the page with made-up data on http://127.0.0.1:8977
 node scripts/smoke-dashboard.mjs      # Node 22+ and Chromium; CHROME_BIN can select a binary
 ```
 
@@ -231,7 +245,7 @@ node scripts/smoke-dashboard.mjs      # Node 22+ and Chromium; CHROME_BIN can se
 
 - **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` sits in the same folder as `exo-switch.exe` (the installer handles this automatically). If missing, Exo falls back to an Edge/Chrome app window.
 - **Port `8791` already in use** — Exo Switch automatically chooses another local port. Re-run wiring for tools that cached the previous route; the active address is shown in the dashboard and tray tooltip.
-- **Codex still pointing to an old provider** — Open **Wiring & Engine** and re-apply wiring, or click **Restore Backup** to revert `~/.codex/config.toml`.
+- **Codex still pointing to an old provider** — Open **Apps** and connect Codex again, or click **Restore Backup** to revert `~/.codex/config.toml`.
 - **Need help or want to share a provider preset?** Join the [Exo Switch Discord](https://discord.gg/mp72DbHSK).
 
 <br />

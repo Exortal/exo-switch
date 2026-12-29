@@ -58,6 +58,9 @@ pub fn dismiss() {
 
 /// Ensures at most one overlay process is active at any time (atomic check + spawn).
 fn ensure_running(id: i64) -> bool {
+    if crate::config::sandboxed() {
+        return false;
+    }
     let Ok(mut slot) = CHILD.lock() else {
         return false;
     };

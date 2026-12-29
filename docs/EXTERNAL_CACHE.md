@@ -5,7 +5,7 @@ requests. It saves upstream cost when the same provider route, request body and
 relevant headers are sent again within the configured TTL. It is not a
 semantic cache and does not extend a provider's native prompt cache.
 
-Enable it in **Wiring & Engine → External Cache**. Leave the directory blank to
+Enable it in **Settings → Caching → External Cache**. Leave the directory blank to
 use `~/ExoProxy/external-cache`; a relative directory is resolved from
 `~/ExoProxy`, and an absolute path is honored for a separate drive or shared
 local folder.

@@ -23,7 +23,7 @@ ship this plugin as a built-in feature; it is a reference implementation.
 ## Install and use
 
 1. Copy this folder to `~/ExoProxy/plugins/oauth-quota/`.
-2. In Exo Switch, open **Wiring & Engine → Codex & model tools → Plugins**,
+2. In Exo Switch, open **Apps → Codex & model tools → Plugins**,
    enable **local plugins**, and reload the catalog.
 3. Import Codex `auth.json` and/or Claude credentials through the normal
    **Import auth.json** dialog (see the main README). Up to 64 credentials per

@@ -27,6 +27,9 @@ pub struct CcImportSummary {
     pub failover_added: usize,
     pub usage_days_imported: usize,
     pub usage_requests_imported: u64,
+    /// Requests in the copy the Usage page reads, and why it is missing if it is.
+    pub usage_history_requests: u64,
+    pub usage_problem: Option<String>,
 }
 
 impl CcImportSummary {
@@ -44,6 +47,11 @@ impl CcImportSummary {
             self.usage_days_imported,
             self.usage_requests_imported
         );
+        let msg = match (&self.usage_problem, self.usage_history_requests) {
+            (Some(problem), _) => format!("{msg} The Usage page got nothing: {problem}"),
+            (None, 0) => msg,
+            (None, n) => format!("{msg} The Usage page now includes {n} requests from CC Switch."),
+        };
         json!({
             "ok": true,
             "source": source,
@@ -56,6 +64,8 @@ impl CcImportSummary {
             "failover_added": self.failover_added,
             "usage_days_imported": self.usage_days_imported,
             "usage_requests_imported": self.usage_requests_imported,
+            "usage_history_requests": self.usage_history_requests,
+            "usage_problem": self.usage_problem,
             "message": msg,
         })
     }
@@ -625,6 +635,75 @@ fn read_db_providers(conn: &Connection) -> Result<Vec<RawCcRow>, String> {
     Ok(raw_rows)
 }
 
+/// Daily totals with Exo's meaning of input: everything the model read, cached or not.
+/// CC Switch says per row what its own number holds (`sql_helpers.rs` there): 2 is new
+/// input only, 1 is everything, and 0 (older rows) depends on the app.
+/// The last 30 days or so are only in the request log, older ones only as totals.
+fn read_usage_days(conn: &Connection) -> rusqlite::Result<Vec<DailyTokenBucket>> {
+    let mut days: BTreeMap<String, DailyTokenBucket> = BTreeMap::new();
+    for (table, date, requests, good) in [
+        ("usage_daily_rollups", "date", "request_count", "success_count"),
+        ("proxy_request_logs", "date(created_at, 'unixepoch', 'localtime')", "1", "status_code BETWEEN 200 AND 299"),
+    ] {
+        let there = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+            .exists([table])?;
+        if !there {
+            continue;
+        }
+        for day in read_days_from(conn, table, date, requests, good)? {
+            let sum = days.entry(day.date.clone()).or_default();
+            sum.date = day.date;
+            sum.requests += day.requests;
+            sum.failed += day.failed;
+            sum.input_tokens += day.input_tokens;
+            sum.output_tokens += day.output_tokens;
+            sum.cached_tokens += day.cached_tokens;
+        }
+    }
+    Ok(days.into_values().collect())
+}
+
+fn read_days_from(
+    conn: &Connection,
+    table: &str,
+    date: &str,
+    requests: &str,
+    good: &str,
+) -> rusqlite::Result<Vec<DailyTokenBucket>> {
+    let has = |column: &str| {
+        conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+            .exists([table, column])
+    };
+    let or_zero = |column: &'static str| has(column).map(|yes| if yes { column } else { "0" });
+    let kind = or_zero("input_token_semantics")?;
+    let written = or_zero("cache_creation_tokens")?;
+    let app = if has("app_type")? { "app_type" } else { "''" };
+    let input = format!(
+        "input_tokens + CASE
+            WHEN {kind} = 1 THEN 0
+            WHEN {kind} = 0 AND {app} IN ('codex','gemini','grokbuild','agy') THEN {written}
+            ELSE cache_read_tokens + {written} END"
+    );
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {date} AS day, SUM({requests}), SUM({good}), SUM({input}), SUM(output_tokens), SUM(cache_read_tokens)
+         FROM {table} WHERE TRIM(day) <> '' GROUP BY day ORDER BY day"
+    ))?;
+    let days = stmt.query_map([], |r| {
+        let n = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
+        let requests = n(1)?;
+        Ok(DailyTokenBucket {
+            date: r.get(0)?,
+            requests,
+            failed: requests.saturating_sub(n(2)?),
+            input_tokens: n(3)?,
+            output_tokens: n(4)?,
+            cached_tokens: n(5)?,
+        })
+    })?;
+    days.collect()
+}
+
 pub fn import_from_cc_switch_db(
     state: &AppState,
     custom_path: Option<&str>,
@@ -700,32 +779,13 @@ pub fn import_from_cc_switch_db(
 
     // Optional usage history migration (skips dates that already have data in Exo Switch)
     if import_usage {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT date, SUM(request_count), SUM(success_count), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens)
-             FROM usage_daily_rollups
-             GROUP BY date
-             ORDER BY date ASC",
-        ) {
-            let mut imported_days: Vec<(String, u64, u64, u64, u64, u64)> = Vec::new();
-            if let Ok(rows) = stmt.query_map([], |r| {
-                let reqs = r.get::<_, i64>(1).unwrap_or(0).max(0) as u64;
-                let ok_cnt = r.get::<_, i64>(2).unwrap_or(0).max(0) as u64;
-                let failed = reqs.saturating_sub(ok_cnt);
-                Ok((
-                    r.get::<_, String>(0)?,
-                    reqs,
-                    failed,
-                    r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
-                    r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
-                    r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    if !row.0.trim().is_empty() {
-                        imported_days.push(row);
-                    }
-                }
-            }
+        match crate::usage_sync::import_cc_history(&conn) {
+            Ok(requests) => summary.usage_history_requests = requests,
+            Err(e) => summary.usage_problem = Some(e),
+        }
+        // Exo is still counting today itself.
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        if let Ok(imported_days) = read_usage_days(&conn) {
             if !imported_days.is_empty() {
                 if let Ok(mut buckets) = state.daily_buckets.lock() {
                     let mut add_req = 0u64;
@@ -733,27 +793,18 @@ pub fn import_from_cc_switch_db(
                     let mut add_in = 0u64;
                     let mut add_out = 0u64;
                     let mut add_cache = 0u64;
-                    for (date, reqs, failed, inp, outp, cached) in imported_days {
-                        if !buckets.contains_key(&date) {
-                            buckets.insert(
-                                date.clone(),
-                                DailyTokenBucket {
-                                    date,
-                                    requests: reqs,
-                                    failed,
-                                    input_tokens: inp,
-                                    output_tokens: outp,
-                                    cached_tokens: cached,
-                                },
-                            );
-                            add_req += reqs;
-                            add_fail += failed;
-                            add_in += inp;
-                            add_out += outp;
-                            add_cache += cached;
-                            summary.usage_days_imported += 1;
-                            summary.usage_requests_imported += reqs;
+                    for day in imported_days {
+                        if day.date == today || buckets.contains_key(&day.date) {
+                            continue;
                         }
+                        add_req += day.requests;
+                        add_fail += day.failed;
+                        add_in += day.input_tokens;
+                        add_out += day.output_tokens;
+                        add_cache += day.cached_tokens;
+                        summary.usage_days_imported += 1;
+                        summary.usage_requests_imported += day.requests;
+                        buckets.insert(day.date.clone(), day);
                     }
                     if add_req > 0 || add_in > 0 || add_out > 0 {
                         state.total_requests.fetch_add(add_req, Ordering::Relaxed);
@@ -1201,6 +1252,45 @@ pub fn export_cc_switch_json(cfg: &ProxyConfig, include_keys: bool) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_input_always_includes_cached_tokens() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE usage_daily_rollups(date TEXT, app_type TEXT, request_count INTEGER, success_count INTEGER,
+                input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+                input_token_semantics INTEGER);
+             INSERT INTO usage_daily_rollups VALUES
+                ('fresh','codex',1,1,70,5,10,20,2),
+                ('total','codex',1,1,100,5,10,20,1),
+                ('legacy','codex',1,1,80,5,10,20,0),
+                ('claude','claude',1,1,70,5,10,20,0),
+                ('mixed','codex',2,1,70,5,10,20,2),
+                ('mixed','claude',1,1,70,5,10,20,0);",
+        )
+        .unwrap();
+        let days = read_usage_days(&db).unwrap();
+        for d in ["fresh", "total", "legacy", "claude"] {
+            let day = days.iter().find(|b| b.date == d).unwrap();
+            assert_eq!((day.input_tokens, day.cached_tokens), (100, 10), "{d}");
+        }
+        let mixed = days.iter().find(|b| b.date == "mixed").unwrap();
+        assert_eq!((mixed.requests, mixed.failed, mixed.input_tokens), (3, 1, 200));
+    }
+
+    #[test]
+    fn usage_import_accepts_databases_from_before_these_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE usage_daily_rollups(date TEXT, app_type TEXT, request_count INTEGER, success_count INTEGER,
+                input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER);
+             INSERT INTO usage_daily_rollups VALUES('codex','codex',1,1,90,5,10),('claude','claude',1,1,80,5,10);",
+        )
+        .unwrap();
+        let days = read_usage_days(&db).unwrap();
+        assert!(days.iter().all(|d| d.input_tokens == 90 && d.cached_tokens == 10));
+        assert!(read_usage_days(&Connection::open_in_memory().unwrap()).unwrap().is_empty());
+    }
+
     use super::*;
 
     fn add(cfg: &mut ProxyConfig, id: &str, app: &str, base: &str, key: &str) {

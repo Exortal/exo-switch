@@ -16,7 +16,7 @@ accounts for provider-scoped quota actions. The plugin layer is loaded from
 ```
 
 Copy a checked-in sample folder from `plugins/` into `~/ExoProxy/plugins/`, open
-**Wiring & Engine → Plugins**, enable the master switch, and click **Reload
+**Apps → Plugins**, enable the master switch, and click **Reload
 catalog**. A malformed manifest is shown as a catalog error and is not loaded.
 The `harness-themer` and `oauth-quota` demos use dependency-free Node.js
 scripts; see their READMEs for runtime requirements.

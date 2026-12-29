@@ -5,6 +5,7 @@ use crate::config::{
     trace_line, ProviderEntry, ProxyConfig, EXO_CLAUDE_DESKTOP_PROFILE_ID,
     EXO_CLAUDE_DESKTOP_PROFILE_NAME,
 };
+use crate::aggregation::{connection_name, for_claude_code, is_qualified, label as model_label};
 use axum::http::HeaderMap;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
+pub const CLAUDE_MODEL_DISCOVERY: &str = "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY";
 pub const CODEX_MODEL_PROVIDER_ID: &str = "custom";
 
 pub fn resolve_target_model(
@@ -100,6 +102,10 @@ pub fn filter_harness_models(
     available_models: &[String],
     requested_model: Option<&str>,
 ) -> Vec<String> {
+    // A list the user put together is written as it is.
+    if available_models.iter().any(|m| is_qualified(m)) {
+        return available_models.to_vec();
+    }
     let mut usable: Vec<String> = Vec::new();
     for m in available_models {
         let t = m.trim();
@@ -137,7 +143,8 @@ pub fn filter_harness_models(
     out
 }
 
-fn try_codex_bundled_template(exe: &str) -> Option<Value> {
+/// The models a Codex program knows by itself.
+fn codex_bundled_models(exe: &str) -> Option<Vec<Value>> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["debug", "models", "--bundled"]);
     #[cfg(windows)]
@@ -151,15 +158,34 @@ fn try_codex_bundled_template(exe: &str) -> Option<Value> {
         return None;
     }
     let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let arr = val.get("models").and_then(|v| v.as_array())?;
-    arr.iter()
-        .find(|m| {
-            m.is_object()
-                && m.get("visibility").and_then(|v| v.as_str()) == Some("list")
-                && m.get("supported_in_api").and_then(|v| v.as_bool()) == Some(true)
-        })
-        .or_else(|| arr.iter().find(|m| m.is_object()))
-        .cloned()
+    let models: Vec<Value> = val["models"].as_array()?.iter().filter(|m| m.is_object()).cloned().collect();
+    (!models.is_empty()).then_some(models)
+}
+
+/// What Codex should know about a model. Codex talks to its newest models in a
+/// way no other model understands, so only the same model gets that description.
+fn codex_template(known: &[Value], slug: &str) -> Value {
+    let name = slug.rsplit('/').next().unwrap_or(slug);
+    if let Some(own) = known.iter().find(|m| m["slug"] == name) {
+        return own.clone();
+    }
+    let is_plain = |m: &&Value| m["use_responses_lite"] != true && m["tool_mode"].is_null();
+    let is_offered = |m: &&Value| m["visibility"] == "list" && m["supported_in_api"] == true;
+    let found = known
+        .iter()
+        .find(|m| is_offered(m) && is_plain(m))
+        .or_else(|| known.iter().find(is_offered))
+        .or_else(|| known.first());
+    let mut plain = found.cloned().unwrap_or_default();
+    if let Some(about) = plain.as_object_mut() {
+        about.remove("tool_mode");
+        for special in ["use_responses_lite", "supports_search_tool"] {
+            if about.contains_key(special) {
+                about.insert(special.to_string(), json!(false));
+            }
+        }
+    }
+    plain
 }
 
 fn find_windows_codex_msix_cli() -> Option<String> {
@@ -192,11 +218,11 @@ foreach ($p in $pkgs) {
     None
 }
 
-fn load_codex_bundled_template() -> Option<Value> {
+fn load_codex_bundled_models() -> Option<Vec<Value>> {
     // Cache both positive and negative results so missing Codex CLI never blocks
     // Tokio worker threads repeatedly on every `wire_codex` call.
-    static CACHED_TPL: OnceLock<Option<Value>> = OnceLock::new();
-    CACHED_TPL
+    static CACHED: OnceLock<Option<Vec<Value>>> = OnceLock::new();
+    CACHED
         .get_or_init(|| {
             let mut candidates: Vec<String> = vec!["codex".to_string()];
             if let Ok(env_cli) = std::env::var("CODEX_CLI_PATH") {
@@ -237,8 +263,8 @@ fn load_codex_bundled_template() -> Option<Value> {
             }
 
             for exe in candidates {
-                if let Some(tpl) = try_codex_bundled_template(&exe) {
-                    return Some(tpl);
+                if let Some(models) = codex_bundled_models(&exe) {
+                    return Some(models);
                 }
             }
 
@@ -258,7 +284,7 @@ fn build_codex_model_entry(
 ) -> Value {
     let mut obj = template.as_object().cloned().unwrap_or_default();
     obj.insert("slug".to_string(), json!(slug));
-    obj.insert("display_name".to_string(), json!(slug));
+    obj.insert("display_name".to_string(), json!(model_label(slug)));
     obj.insert(
         "description".to_string(),
         json!(format!("{} ({})", slug, provider_name)),
@@ -286,8 +312,8 @@ fn write_codex_model_catalog(
     }
 
     let catalog_path = codex_dir.join("exo_model_catalog.json");
-    let Some(tpl) = (!models.is_empty())
-        .then(load_codex_bundled_template)
+    let Some(known) = (!models.is_empty())
+        .then(load_codex_bundled_models)
         .flatten()
     else {
         // Never write a guessed fallback schema; remove any stale catalog file so Codex always boots cleanly.
@@ -300,7 +326,7 @@ fn write_codex_model_catalog(
     let entries: Vec<Value> = models
         .iter()
         .enumerate()
-        .map(|(i, slug)| build_codex_model_entry(&tpl, slug, provider_name, i + 1))
+        .map(|(i, slug)| build_codex_model_entry(&codex_template(&known, slug), slug, provider_name, i + 1))
         .collect();
 
     let body = serde_json::to_string_pretty(&json!({ "models": entries }))
@@ -373,7 +399,7 @@ fn escape_toml_basic_str(s: &str) -> String {
     out
 }
 
-fn reject_session_only(
+pub fn reject_session_only(
     cfg: &ProxyConfig,
     pid: &str,
     entry: &ProviderEntry,
@@ -403,6 +429,7 @@ pub fn wire_codex(
         return Err("Add a provider with an API key first.".to_string());
     };
     let entry = entry_ref.clone();
+    let display_name = connection_name(display_name, available_models);
     if !via_proxy && cfg.sessions.slots(&pid, &entry).is_some() {
         return Err("Session credentials require the Exo Switch proxy.".into());
     }
@@ -479,7 +506,7 @@ pub fn wire_codex(
 
     let mut harness_models =
         filter_harness_models("codex", &entry, available_models, requested_model);
-    if via_proxy {
+    if via_proxy && !available_models.iter().any(|m| is_qualified(m)) {
         for id in crate::aggregation::selected(cfg) {
             if !harness_models.contains(id) {
                 harness_models.push(id.clone());
@@ -672,17 +699,15 @@ struct OpenCodeOverrides {
     legacy_models: std::collections::HashMap<String, serde_json::Map<String, Value>>,
 }
 
-fn opencode_overrides(pid: &str) -> Result<OpenCodeOverrides, String> {
+fn opencode_overrides() -> Result<std::collections::HashMap<String, OpenCodeOverrides>, String> {
     let path = crate::config::data_dir().join("opencode-overrides.json");
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(format!("Cannot read opencode-overrides.json: {e}")),
     };
-    let mut overrides: std::collections::HashMap<String, OpenCodeOverrides> =
-        serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|e| format!("Cannot parse opencode-overrides.json: {e}"))?;
-    Ok(overrides.remove(pid).unwrap_or_default())
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("Cannot parse opencode-overrides.json: {e}"))
 }
 
 fn merge_model_fields(
@@ -701,6 +726,23 @@ fn merge_model_fields(
     }
 }
 
+/// A model as OpenCode lists it, with the thinking levels to choose from there. One
+/// that got its level in Exo has nothing to choose.
+fn opencode_model(id: &str, v2: bool) -> Value {
+    let mut entry = json!({ "name": model_label(id) });
+    if crate::aggregation::thinking(id).is_some() || !crate::thinking::can_think(id) {
+        return entry;
+    }
+    let levels = crate::thinking::COMMON;
+    if v2 {
+        entry["capabilities"] = json!({ "reasoning": { "supported": true, "effort": levels } });
+    } else {
+        entry["reasoning"] = json!(true);
+        entry["variants"] = levels.iter().map(|l| (l.to_string(), json!({ "reasoningEffort": l }))).collect();
+    }
+    entry
+}
+
 pub fn wire_opencode(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
@@ -712,6 +754,7 @@ pub fn wire_opencode(
         return Err("Add a provider with an API key first.".to_string());
     };
     reject_session_only(cfg, &pid, entry, "OpenCode")?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models =
         filter_harness_models("opencode", entry, available_models, requested_model);
     let target_model = harness_models
@@ -730,8 +773,10 @@ pub fn wire_opencode(
     // Desktop resolves V2 first. Keep the V1 CLI route in sync where it already
     // exists or the file has no V2 providers, without adding it to V2-only files.
     let legacy = data.get("providers").is_none() || data["provider"].get("exoproxy").is_some();
-    let overrides = opencode_overrides(&pid)?;
-    for (section, settings, package_key, default_package, adapter, fields) in [
+    let all_overrides = opencode_overrides()?;
+    let empty = OpenCodeOverrides::default();
+    let overrides = all_overrides.get(&pid).unwrap_or(&empty);
+    for (section, settings, package_key, default_package, adapter) in [
         (
             "providers",
             "settings",
@@ -742,7 +787,6 @@ pub fn wire_opencode(
                 "@opencode/ai/providers/openai-compatible"
             },
             overrides.package.as_deref(),
-            &overrides.models,
         ),
         (
             "provider",
@@ -750,7 +794,6 @@ pub fn wire_opencode(
             "npm",
             "@ai-sdk/openai-compatible",
             overrides.npm.as_deref(),
-            &overrides.legacy_models,
         ),
     ] {
         if section == "provider" && !legacy {
@@ -777,16 +820,26 @@ pub fn wire_opencode(
         let catalog = opencode_object(exo, "models")?.as_object_mut().unwrap();
         let mut selected = serde_json::Map::new();
         for id in &harness_models {
-            let mut model = match catalog.remove(id).filter(|_| same) {
-                Some(Value::Object(model)) => model,
+            let qualified = crate::aggregation::parse(id);
+            let (owner, slug) = qualified.unwrap_or((&pid, id));
+            let overrides = all_overrides.get(owner).unwrap_or(&empty);
+            let fields = if section == "providers" { &overrides.models } else { &overrides.legacy_models };
+            let generated = || opencode_model(id,section == "providers").as_object().unwrap().clone();
+            let mut model = match catalog.remove(id).filter(|_| same || qualified.is_some()) {
+                Some(Value::Object(model)) if model.keys().any(|key| key != "name") => model,
+                Some(Value::Object(old)) => {
+                    let mut model = generated();
+                    model.extend(old);
+                    model
+                },
                 Some(_) => {
                     return Err(format!(
                         "Expected an object for model '{id}' in opencode.json"
                     ))
                 }
-                None => serde_json::Map::new(),
+                None => generated(),
             };
-            if let Some(patch) = fields.get(id) {
+            if let Some(patch) = fields.get(id).or_else(|| fields.get(slug)) {
                 merge_model_fields(&mut model, patch);
             }
             if !model
@@ -794,7 +847,7 @@ pub fn wire_opencode(
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                model.insert("name".into(), json!(id));
+                model.insert("name".into(), json!(model_label(id)));
             }
             selected.insert(id.clone(), Value::Object(model));
         }
@@ -856,6 +909,7 @@ pub fn wire_cli_env(
         return Err("Add a provider with an API key first.".to_string());
     };
     reject_session_only(cfg, &pid, entry, "CLI Environment")?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models("cli", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
@@ -885,6 +939,9 @@ pub fn wire_cli_env(
 }
 
 pub fn restart_codex_desktop_app() {
+    if crate::config::sandboxed() {
+        return;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1015,6 +1072,9 @@ if (-not $launched) {
 /// or DeepSeek Harness Desktop) without ever touching terminal/CLI processes.
 /// Returns true if a desktop launch/restart was dispatched for this harness kind.
 pub fn restart_harness_desktop_app(kind: &str) -> bool {
+    if crate::config::sandboxed() {
+        return false;
+    }
     if kind.eq_ignore_ascii_case("codex") {
         restart_codex_desktop_app();
         return true;
@@ -1794,7 +1854,10 @@ pub fn wire_claude_code(
         return Err("Add a provider with an API key first.".to_string());
     };
     reject_session_only(cfg, &pid, entry, "Claude Code")?;
-    let harness_models = filter_harness_models("claude", entry, available_models, requested_model);
+    let display_name = connection_name(display_name, available_models);
+    let picked_models = filter_harness_models("claude", entry, available_models, requested_model);
+    let combined = picked_models.iter().any(|m| is_qualified(m));
+    let harness_models: Vec<String> = picked_models.iter().map(|m| for_claude_code(m)).collect();
     let target_model = harness_models
         .first()
         .cloned()
@@ -1835,6 +1898,16 @@ pub fn wire_claude_code(
             *env_obj = json!({});
         }
         let map = env_obj.as_object_mut().unwrap();
+        // Claude Code asks Exo for the combined list at startup when this is on.
+        let was_combined = map
+            .get("ANTHROPIC_MODEL")
+            .and_then(Value::as_str)
+            .is_some_and(is_qualified);
+        if combined {
+            map.insert(CLAUDE_MODEL_DISCOVERY.into(), json!("1"));
+        } else if was_combined {
+            map.shift_remove(CLAUDE_MODEL_DISCOVERY);
+        }
         map.insert("ANTHROPIC_BASE_URL".into(), json!(local_url));
         map.insert("ANTHROPIC_AUTH_TOKEN".into(), json!("exo-local-key"));
         if let Some(ref m) = target_model {
@@ -1868,7 +1941,7 @@ pub fn wire_claude_code(
 
     // Also configure Claude Desktop 3P (deploymentMode="3p" + configLibrary profile + _meta.json)
     // using Claude Desktop's validated inferenceModels schema so Claude Desktop switches off 1P Free Plan.
-    let desktop_models = wire_claude_desktop_3p(&local_url, &harness_models)?;
+    let desktop_models = wire_claude_desktop_3p(&local_url, &picked_models)?;
 
     trace_line(&format!(
         "WIRE_CLAUDE     | pid={:<11} | model={} | models={} | desktop_models={} | url={}",
@@ -1939,6 +2012,28 @@ fn normalize_dotted_claude_id(raw: &str) -> String {
     re.replace_all(without_1m, "$1-$2").to_string()
 }
 
+const LASTING_ROUTE_PREFIX: &str = "claude-sonnet-5-exo";
+
+/// The same model always gets the same ID, so a chat opened before the list
+/// changed can't end up at another provider.
+fn lasting_claude_route_id(id: &str, used: &std::collections::HashSet<String>) -> String {
+    // FNV-1a: small, and the same in every version of Exo.
+    let mut number = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    loop {
+        let route = format!("{LASTING_ROUTE_PREFIX}{:09}", number % 1_000_000_000);
+        if !used.contains(&route) {
+            return route;
+        }
+        number = number.wrapping_add(1);
+    }
+}
+
+pub fn is_lasting_claude_route(model: &str) -> bool {
+    model.starts_with(LASTING_ROUTE_PREFIX)
+}
+
 fn next_claude_safe_route_id(used: &std::collections::HashSet<String>) -> String {
     const FALLBACK_SLOTS: &[&str] = &[
         "claude-sonnet-5",
@@ -1991,11 +2086,15 @@ fn build_claude_desktop_models(harness_models: &[String]) -> (Vec<Value>, Vec<(S
             }
             (norm, None)
         } else {
-            let safe_id = next_claude_safe_route_id(&used_ids);
+            let safe_id = if is_qualified(raw_trimmed) {
+                lasting_claude_route_id(raw_trimmed, &used_ids)
+            } else {
+                next_claude_safe_route_id(&used_ids)
+            };
             used_ids.insert(safe_id.clone());
             emitted_ids.insert(safe_id.clone());
             aliases.push((safe_id.clone(), raw_trimmed.to_string()));
-            (safe_id, Some(raw_trimmed.to_string()))
+            (safe_id, Some(model_label(raw_trimmed)))
         };
 
         let supports_1m = !route_id.to_ascii_lowercase().contains("haiku");
@@ -2119,6 +2218,21 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
     Ok(model_count)
 }
 
+/// Without this choice Gemini CLI asks for a Google sign-in and never reaches Exo.
+fn use_gemini_api_key() -> Result<(), String> {
+    let path = crate::config::gemini_settings_path();
+    let text = if path.exists() {
+        fs::read_to_string(&path).map_err(|e| format!("read {} failed: {e}", path.display()))?
+    } else {
+        String::new()
+    };
+    let mut settings = crate::app_settings::merge::parse_json(&text)
+        .map_err(|e| format!("Exo can't change {}: {e}.", path.display()))?;
+    let auth = crate::harnesses::ensure_obj(crate::harnesses::ensure_obj(&mut settings, "security"), "auth");
+    auth.insert("selectedType".to_string(), json!("gemini-api-key"));
+    crate::harnesses::write_json_obj(&path, &settings)
+}
+
 pub fn wire_gemini_cli(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
@@ -2130,12 +2244,14 @@ pub fn wire_gemini_cli(
         return Err("Add a provider with an API key first.".to_string());
     };
     reject_session_only(cfg, &pid, entry, "Gemini CLI")?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models("gemini", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
         .cloned()
         .or_else(|| resolve_target_model(entry, requested_model));
-    let local_url = format!("{}/p/{}/v1", base_local_url(), pid);
+    // Google's own client adds the version to the address itself.
+    let local_url = format!("{}/p/{}", base_local_url(), pid);
     let path = gemini_env_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create .gemini dir failed: {}", e))?;
@@ -2146,22 +2262,22 @@ pub fn wire_gemini_cli(
         .lines()
         .filter(|l| {
             let t = l.trim();
-            if t.starts_with("OPENAI_BASE_URL=") || t.starts_with("OPENAI_API_KEY=") {
-                return false;
-            }
-            if has_model && (t.starts_with("GEMINI_MODEL=") || t.starts_with("OPENAI_MODEL=")) {
-                return false;
-            }
-            true
+            // Older Exo versions wrote OpenAI's names, which Gemini CLI doesn't read.
+            let old_exo = t.starts_with("OPENAI_")
+                && (crate::app_settings::mentions_exo(t) || t.starts_with("OPENAI_MODEL=exo/"));
+            let replaced = t.starts_with("GOOGLE_GEMINI_BASE_URL=")
+                || t.starts_with("GEMINI_API_KEY=")
+                || (has_model && t.starts_with("GEMINI_MODEL="));
+            !old_exo && !replaced
         })
         .map(|l| l.to_string())
         .collect();
-    lines.push(format!("OPENAI_BASE_URL={}", local_url));
-    lines.push("OPENAI_API_KEY=exo-local-key".to_string());
+    lines.push(format!("GOOGLE_GEMINI_BASE_URL={}", local_url));
+    lines.push("GEMINI_API_KEY=exo-local-key".to_string());
     if let Some(ref m) = target_model {
         lines.push(format!("GEMINI_MODEL={}", m));
-        lines.push(format!("OPENAI_MODEL={}", m));
     }
+    use_gemini_api_key()?;
     crate::config::atomic_write_file(&path, format!("{}\n", lines.join("\n")).as_bytes())
         .map_err(|e| format!("write ~/.gemini/.env failed: {}", e))?;
     trace_line(&format!(
@@ -2283,7 +2399,8 @@ fn update_dsh_cordis_patch(
         pi_block.push_str("\n        models:");
         for m in harness_models {
             let q = yaml_quote(m);
-            pi_block.push_str(&format!("\n          - id: {}\n            name: {}", q, q));
+            let name = yaml_quote(&model_label(m));
+            pi_block.push_str(&format!("\n          - id: {}\n            name: {}", q, name));
         }
     }
     new_blocks.push(pi_block);
@@ -2299,6 +2416,25 @@ fn update_dsh_cordis_patch(
         .map_err(|e| format!("write cordis.patch.yml failed: {}", e))
 }
 
+/// The DeepSeek Harness Desktop profile, plus web and any other existing profiles.
+pub fn dsh_patch_targets() -> Vec<std::path::PathBuf> {
+    let profiles_dir = dsh_home_dir().join("profiles");
+    let mut patch_targets = vec![profiles_dir.join("desktop").join("cordis.patch.yml")];
+    let web_dir = profiles_dir.join("web");
+    if web_dir.exists() {
+        patch_targets.push(web_dir.join("cordis.patch.yml"));
+    }
+    if let Ok(rd) = fs::read_dir(&profiles_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path().join("cordis.patch.yml");
+            if p.exists() && !patch_targets.contains(&p) {
+                patch_targets.push(p);
+            }
+        }
+    }
+    patch_targets
+}
+
 pub fn wire_deepseek_harness(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
@@ -2310,6 +2446,7 @@ pub fn wire_deepseek_harness(
         return Err("Add a provider with an API key first.".to_string());
     };
     reject_session_only(cfg, &pid, entry, "DeepSeek Harness")?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models =
         filter_harness_models("deepseek", entry, available_models, requested_model);
     let target_model = harness_models
@@ -2325,21 +2462,7 @@ pub fn wire_deepseek_harness(
     let dsh_home = dsh_home_dir();
     update_dsh_credentials_yaml(&dsh_home, "EXO_PROXY_KEY", "exo-local-key")?;
 
-    // Update DeepSeek Harness Desktop profile (and web / any other existing profiles)
-    let profiles_dir = dsh_home.join("profiles");
-    let mut patch_targets = vec![profiles_dir.join("desktop").join("cordis.patch.yml")];
-    let web_dir = profiles_dir.join("web");
-    if web_dir.exists() {
-        patch_targets.push(web_dir.join("cordis.patch.yml"));
-    }
-    if let Ok(rd) = fs::read_dir(&profiles_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path().join("cordis.patch.yml");
-            if p.exists() && !patch_targets.iter().any(|x| x == &p) {
-                patch_targets.push(p);
-            }
-        }
-    }
+    let patch_targets = dsh_patch_targets();
     for target in &patch_targets {
         update_dsh_cordis_patch(
             target,
@@ -2435,5 +2558,25 @@ mod opencode_route_tests {
             "https://api.example.test/p/provider/v1",
             "https://api.example.test:8443/p/provider/v1"
         ));
+    }
+}
+
+#[cfg(test)]
+mod codex_template_tests {
+    use super::*;
+
+    #[test]
+    fn only_codex_own_models_get_its_special_tool_format() {
+        let special = json!({"slug":"gpt-new","visibility":"list","supported_in_api":true,"tool_mode":"code_mode_only","use_responses_lite":true,"supports_search_tool":true});
+        let plain = json!({"slug":"gpt-old","visibility":"list","supported_in_api":true,"tool_mode":null,"use_responses_lite":false,"supports_search_tool":true});
+        let known = [special.clone(), plain];
+        assert_eq!(codex_template(&known, "exo/one/gpt-new"), special);
+        for slug in ["exo/two/claude-sonnet-5-6", "deepseek-v4", "exo/one/org/other:free"] {
+            let got = codex_template(&known, slug);
+            assert_eq!((&got["slug"], &got["supports_search_tool"]), (&json!("gpt-old"), &json!(false)));
+        }
+        // A Codex that only knows special models still gives a usable description.
+        let got = codex_template(&known[..1], "deepseek-v4");
+        assert!(got.get("tool_mode").is_none() && got["use_responses_lite"] == false, "{got}");
     }
 }
