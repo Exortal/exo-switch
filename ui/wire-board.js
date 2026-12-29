@@ -8,11 +8,15 @@ const Board = {
   saved: [],
   error: '',
   saving: false,
+  view: 0,
   wires: {},
   drawn: '',
   frame: 0,
 
-  id: (pid, model) => `exo/${pid}/${model}`,
+  id(pid, model) {
+    const pick = Thinking.split(model);
+    return pick.provider ? pick.id : `exo/${pid}/${model}`;
+  },
   part(id) { const [, pid, ...model] = id.split('/'); return { pid, model: model.join('/') }; },
   provider(pid) { return S.providers.find((p) => p.id === pid); },
   ids() { return [...Board.picked].map(([id, level]) => (level ? id.replace(/^exo\/([^/]*)/, `exo/$1@${level}`) : id)); },
@@ -21,18 +25,22 @@ const Board = {
   /* ---- Opening and leaving an app ---- */
   open(app) {
     if (app === Board.app || !Board.leave()) return;
+    Board.view++;
     Board.app = app;
     Board.error = '';
     Board.load();
     // A model that was selected first is what the app was clicked for.
     const id = Board.id(selectedPid, selectedModel);
-    if (selectedModel && !Board.picked.has(id) && !Board.blocked(selectedPid)) Board.picked.set(id, '');
+    if (selectedModel && !Board.picked.has(id) && !Board.blocked(Board.part(id).pid)) {
+      Board.picked.set(id, Thinking.split(selectedModel).level);
+    }
     Board.show();
     AppSettings.refresh();
   },
   close() {
     if (!Board.leave()) return;
     const row = document.querySelector(`.app-row[data-app="${Board.app}"]`);
+    Board.view++;
     Board.app = '';
     selectedModel = '';
     Board.show();
@@ -126,10 +134,11 @@ const Board = {
       const text = whole ? `It can use any model from ${whole} now. Tick models to choose them yourself.`
         : 'Tick the models it should use. Pick another provider on the left to add more.';
       setHtml(byId('boardHead'), `<span class="board-mark">${AppRail.mark(Board.app, 24)}</span><div><h2>${esc(name)}</h2><p>${esc(text)}</p></div>
-        <button type="button" class="btn btn-sm" data-do="undo"${app?.steps ? '' : ' disabled'} title="Undo the last change to ${esc(name)}">Undo${app?.steps ? ` (${app.steps})` : ''}</button>
-        <button type="button" class="btn btn-sm" data-do="remove"${app?.connected || app?.steps ? '' : ' disabled'}>Remove Exo</button>
+        <button type="button" class="btn btn-sm" data-do="undo"${app?.steps && !Board.saving ? '' : ' disabled'} title="Undo the last change to ${esc(name)}">Undo${app?.steps ? ` (${app.steps})` : ''}</button>
+        <button type="button" class="btn btn-sm" data-do="remove"${(app?.connected || app?.steps) && !Board.saving ? '' : ' disabled'}>Remove Exo</button>
         <button type="button" class="side-btn" data-do="close" aria-label="Close ${esc(name)}">${icon('x', 15)}</button>`);
       setHtml(byId('boardBar'), Board.bar(app));
+      for (const control of document.querySelectorAll('#boardBar select, #boardBar button:not([data-do=save]), .mthink select')) control.disabled = Board.saving;
     }
     Board.soon();
   },
@@ -147,20 +156,16 @@ const Board = {
   },
   async act(button) {
     const what = button?.dataset.do;
-    if (!what) return;
+    if (!what || (Board.saving && what !== 'close')) return;
     if (what === 'close') Board.close();
     else if (what === 'cancel') { Board.load(); Board.changed(); }
     else if (what === 'restart') { await toggleRestartMode(); Board.paint(); }
     else if (what === 'save') await Board.save();
-    else {
-      await AppSettings.run(Board.app, what, button);
-      await Promise.all([Context.refresh(), AppSettings.refresh()]);
-      Board.load();
-      Board.show();
-    }
+    else if (what === 'undo' || what === 'remove') await AppSettings.run(Board.app, what, button);
   },
   async save() {
-    const app = Board.app, ids = Board.ids();
+    if (Board.saving || !Board.app || !Board.dirty || !Board.picked.size) return;
+    const app = Board.app, ids = Board.ids(), view = Board.view;
     if (app === 'cli' && !confirmCliWiring()) return;
     Board.saving = true;
     Board.error = '';
@@ -170,17 +175,20 @@ const Board = {
       const d = await r.json();
       if (d.ok) toast(d.message);
       // Another app may have been opened in the meantime.
-      if (Board.app !== app) { if (!d.ok) toast(d.message, 9000); } else if (d.ok) Board.saved = ids;
+      if (view !== Board.view) { if (!d.ok) toast(d.message, 9000); } else if (d.ok) Board.saved = ids;
       else Board.error = d.message;
     } catch {
       const problem = `Exo didn't answer, so ${AppRail.name(app)} may not be saved. Try again.`;
-      if (Board.app === app) Board.error = problem;
+      if (Board.view === view) Board.error = problem;
       else toast(problem, 9000);
     }
-    Board.saving = false;
-    await Promise.all([AppSettings.refresh(), Context.refresh()]);
-    Board.show();
-    fetchState();
+    try {
+      await Promise.all([AppSettings.refresh(), Context.refresh()]);
+    } finally {
+      Board.saving = false;
+      Board.show();
+      fetchState();
+    }
   },
 
   /* ---- Lines ---- */
@@ -223,13 +231,19 @@ const Board = {
     const drawn = JSON.stringify([box.width, box.height, lines]);
     if (drawn === Board.drawn) return;
     Board.drawn = drawn;
-    canvas.textContent = '';
-    root.querySelectorAll(':scope > .comet').forEach((c) => c.remove());
-    Board.wires = {};
+    // Reuse paths while a balance or probe updates. In-flight comets finish
+    // on their original trajectories even if a row has moved.
+    const previous = Board.wires;
+    Board.wires = Object.create(null);
     for (const { key, cls, color, at } of lines) {
       const [x1, x2] = [at[0] - box.left, at[2] - box.left], [y1, y2] = [at[1] - box.top, at[3] - box.top], m = (x1 + x2) / 2;
-      Board.wires[key] = { color, el: svg('path', { d: `M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}`, class: `wire ${cls}`, style: `--c:${color}` }, canvas) };
+      const el = previous[key]?.el || svg('path', {}, canvas);
+      el.setAttribute('d', `M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}`);
+      el.setAttribute('class', `wire ${cls}`);
+      el.style.setProperty('--c', color);
+      Board.wires[key] = { color, el };
     }
+    for (const [key, wire] of Object.entries(previous)) if (!Board.wires[key]) wire.el.remove();
   },
   /* A request runs from the app to the provider, and its answer back. */
   send(id, back) {
@@ -250,13 +264,14 @@ const Board = {
     const grid = byId('modelsGrid');
     for (const id of ['boardHead', 'boardBar']) byId(id).addEventListener('click', (e) => Board.act(e.target.closest('[data-do]')));
     byId('boardBar').addEventListener('change', (e) => {
+      if (Board.saving) return;
       const { value } = e.target, all = [...Board.picked];
       if (e.target.dataset.set === 'first') Board.picked = new Map([...all.filter(([id]) => id === value), ...all.filter(([id]) => id !== value)]);
       else if (e.target.dataset.set === 'all' && value !== 'mixed') Board.picked = new Map(all.map(([id]) => [id, value]));
       Board.changed();
     });
     grid.addEventListener('change', (e) => {
-      if (!e.target.dataset.level) return;
+      if (Board.saving || !e.target.dataset.level) return;
       Board.picked.set(e.target.dataset.level, e.target.value);
       Board.changed(e.target.dataset.level);
     });
@@ -267,7 +282,7 @@ const Board = {
       list.addEventListener('scroll', Board.soon, { passive: true });
       list.addEventListener('transitionend', Board.soon);
       resized.observe(list);
-      rebuilt.observe(list, { childList: true, subtree: true });
+      rebuilt.observe(list, { childList: true });
     }
   },
 };

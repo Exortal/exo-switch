@@ -245,9 +245,11 @@ const Chats = {
   /* Code blocks, code in a line, bold and headings. Everything else stays as written. */
   rich(text) {
     const line = (part) => esc(part).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/^#{1,4} (.+)$/gm, '<b>$1</b>');
-    return text.split(/^(```[^\n]*\n[\s\S]*?\n?```[ \t]*)$/m).map((part, i) => {
+    return String(text ?? '').replace(/\r\n?/g, '\n').split(/^(```[^\n]*\n[\s\S]*?\n?```[ \t]*)$/m).map((part, i) => {
       if (i % 2 === 0) return line(part.replace(i ? /^\n/ : /^$/, ''));
-      const [, name, code] = /^```([^\n]*)\n([\s\S]*?)\n?```[ \t]*$/.exec(part);
+      const block = /^```([^\n]*)\n([\s\S]*?)\n?```[ \t]*$/.exec(part);
+      if (!block) return line(part);
+      const [, name, code] = block;
       return `<div class="ch-code"><small>${esc(name.trim() || 'Code')}<button type="button" data-act="copyCode">Copy</button></small><pre>${esc(code)}</pre></div>`;
     }).join('');
   },
@@ -302,7 +304,12 @@ const Chats = {
     }
   },
   copy() { return this.put(this.chat.info.command, this.chat.info.command); },
-  copyOne(button) { return this.put(this.chat.messages[button.dataset.at].text, 'this message'); },
+  copyOne(button) {
+    const message = this.chat?.messages[button.dataset.at];
+    if (!message) return;
+    if (message.cut) return toast('This message was shortened. Export the chat to get the full text.', 7000);
+    return this.put(message.text, 'this message');
+  },
   copyCode(button) { return this.put(button.closest('.ch-code').querySelector('pre').textContent, 'this code'); },
 
   show(button) {

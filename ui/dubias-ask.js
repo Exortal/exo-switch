@@ -32,9 +32,11 @@ const Contest = {
   },
   /* A provider that isn't in the test yet, with the same model if it has it. */
   next() {
-    const { model } = Contest.sides[0], used = new Set(Contest.sides.map((s) => s.pid));
-    const free = Contest.usable().filter((p) => !used.has(p.id));
-    const p = free.find((x) => Contest.models(x.id).includes(model)) || free[0] || Contest.usable()[0];
+    const providers = Contest.usable();
+    if (!providers.length || Contest.sides.length >= Contest.MOST) return null;
+    const model = Contest.sides[0]?.model, used = new Set(Contest.sides.map((s) => s.pid));
+    const free = providers.filter((p) => !used.has(p.id));
+    const p = free.find((x) => Contest.models(x.id).includes(model)) || free[0] || providers[0];
     return { pid: p.id, model: Contest.models(p.id).includes(model) ? model : Contest.first(p.id) };
   },
 
@@ -50,7 +52,7 @@ const Contest = {
         <select class="limit-select" data-side="${i}" data-set="model" aria-label="Model ${i + 1}">${models.map((m) => option(m, m, m === s.model)).join('') || '<option value="">No models listed yet</option>'}</select>
         <button type="button" class="btn btn-sm" data-drop="${i}" aria-label="Remove provider ${i + 1}"${n > 1 ? '' : ' disabled'}>Remove</button></li>`; }).join('')}</ol>
       <div class="ds-foot"><button type="button" class="btn btn-sm" data-add="1"${n < Contest.MOST ? '' : ' disabled'}>Add a provider</button><p>${n > 1 ? `All ${n} get the same prompt at the same moment.` : 'Add more providers to compare them side by side.'}</p></div>`
-      : '<p class="db-help">Add a provider and its key on the Providers page first.</p>');
+      : '<p class="db-help">Choose a local provider or add a provider with a key on the Providers page first.</p>');
   },
   attach() {
     const box = byId('dbSides');
@@ -66,8 +68,12 @@ const Contest = {
     });
     box.addEventListener('click', (e) => {
       const { add, drop } = e.target.closest('button')?.dataset || {};
-      if (add) Contest.set([...Contest.sides, Contest.next()]);
-      else if (drop) Contest.set(Contest.sides.filter((_, i) => i !== Number(drop)));
+      if (add) {
+        Contest.tidy();
+        const next = Contest.next();
+        if (next) Contest.set([...Contest.sides, next]);
+        else Contest.draw();
+      } else if (drop) Contest.set(Contest.sides.filter((_, i) => i !== Number(drop)));
     });
   },
 
@@ -75,6 +81,11 @@ const Contest = {
     if (Dubias.asking) { post('/_api/dubias/stop', { ask: true }); return; }
     const prompt = byId('dbPrompt').value.trim();
     if (!prompt) { byId('dbPrompt').focus(); return; }
+    const available = new Set(Contest.usable().map((p) => p.id));
+    if (Contest.sides.some((s) => !available.has(s.pid))) {
+      Contest.draw();
+      return toast('A provider is no longer available. Check the selection before sending.');
+    }
     const [first, ...against] = Contest.sides;
     if (!first?.model || against.some((s) => !s.model)) { toast('Pick a model for every provider first'); return; }
     const d = await post('/_api/dubias/ask', { ...first, prompt, effort: byId('dbEffort').value, against });

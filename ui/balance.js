@@ -2,23 +2,35 @@
 // Exo asks the providers and keeps the answers; this only shows them.
 const Balance = (() => {
   const LOOK_AGAIN = 60e3, WHILE_CHECKING = 1500, LOW_PERCENT = 10;
-  let items = {}, known = false, busy = '', at = 0, timer = 0, loading = false;
+  let items = {}, known = false, busy = '', due = 0, timer = 0, loading = false, revision = 0;
 
-  const later = (ms) => { clearTimeout(timer); timer = setTimeout(() => { if (onTab('providers')) load(true); }, ms); };
+  function later(ms) {
+    clearTimeout(timer);
+    due = Date.now() + ms;
+    timer = setTimeout(() => { if (onTab('providers')) load(true); }, ms);
+  }
+
+  document.addEventListener('visibilitychange', () => { if (onTab('providers')) load(); });
 
   async function load(now = false) {
-    if (loading || (!now && Date.now() - at < LOOK_AGAIN)) return;
+    if (loading || busy || !onTab('providers') || (!now && Date.now() < due)) return;
     loading = true;
-    at = Date.now();
+    const turn = revision;
     let checking = false;
     try {
       const r = await fetch('/_api/balances');
       const d = await r.json();
+      if (turn !== revision) return;
+      if (!r.ok || !d.ok) throw Error();
       checking = !!d.checking;
-      if (d.ok) { known = !checking; show(d.items || {}); }
-    } catch { /* Exo is away; the page already says so. */ }
-    loading = false;
-    later(checking ? WHILE_CHECKING : LOOK_AGAIN);
+      known = !checking;
+      show(d.items || {});
+    } catch {
+      if (turn === revision) { known = false; show({}); }
+    } finally {
+      loading = false;
+      if (turn === revision) later(checking ? WHILE_CHECKING : LOOK_AGAIN);
+    }
   }
 
   function show(next) {
@@ -31,16 +43,19 @@ const Balance = (() => {
 
   async function check(pid) {
     if (!pid || busy) return;
+    revision++;
     busy = pid;
     show(items);
     let found;
     try {
       const r = await fetch('/_api/balance/' + encodeURIComponent(pid), { method: 'POST' });
       found = await r.json();
+      if (!r.ok || typeof found?.ok !== 'boolean') throw Error();
     } catch {
-      found = { ...items[pid], detail: "Exo couldn't ask. Try again in a moment." };
+      found = { ok: false, detail: "Exo couldn't ask. Try again in a moment." };
     }
     busy = '';
+    later(LOOK_AGAIN);
     show({ ...items, [pid]: found });
   }
 
@@ -65,10 +80,12 @@ const Balance = (() => {
   }
 
   function parts(b) {
-    const money = b.windows.length ? [] : b.amounts.map((a) =>
+    const rows = (list) => Array.isArray(list) ? list.filter((row) => Number.isFinite(row?.left)) : [];
+    const windows = rows(b.windows);
+    const money = windows.length ? [] : rows(b.amounts).map((a) =>
       `<div class="left-part${b.low ? ' low' : ''}"><span>Balance</span><b>${esc(cash(a.left, a.currency))}</b><span>${a.total ? `of ${esc(cash(a.total, a.currency))}` : 'left'}</span></div>`);
-    const plan = b.windows.map((w) => {
-      const left = Math.round(w.left);
+    const plan = windows.map((w) => {
+      const left = Math.max(0, Math.min(100, Math.round(w.left)));
       return `<div class="left-part${left <= LOW_PERCENT ? ' low' : ''}"><span>${esc(w.name)}</span><b>${left}% left</b>
         <div class="left-bar" aria-hidden="true"><i style="width:${left}%"></i></div><span>${w.resets_at ? until(w.resets_at) : 'No reset time given'}</span></div>`;
     });

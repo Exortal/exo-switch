@@ -206,7 +206,7 @@ async function exportUsage() {
     link.href = url;
     link.download = `exo-usage-${UA.data?.start_date || 'all'}-to-${UA.data?.end_date || 'now'}.csv`;
     link.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
     toast('Saved as ' + link.download);
   } catch {
     toast('Exo couldn\'t export your usage.');

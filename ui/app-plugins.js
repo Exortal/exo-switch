@@ -13,21 +13,28 @@ const AppPlugins = {
     try {
       const { apps } = await this.ask();
       if (stale()) return;
-      this.apps = apps;
-      this.app = this.current() ? this.app : (apps.find((a) => a.ready) || apps[0]).id;
+      this.apps = Array.isArray(apps) ? apps : [];
+      if (!this.current()) {
+        const next = this.apps.find((a) => a.ready) || this.apps[0];
+        Object.assign(this, { app: next?.id || '', mine: null, catalog: null, markets: [] });
+      }
+      if (!this.apps.length) {
+        setHtml(byId('tlActs'), '');
+        return this.draw();
+      }
       this.drawBar();
       if (!this.current().ready) return this.draw();
       if (!this.mine) this.waiting();
       const mine = await this.ask({ app: this.app });
       if (stale()) return;
-      this.mine = mine.plugins;
-      this.markets = mine.markets;
+      this.mine = mine.plugins || [];
+      this.markets = mine.markets || [];
       setText(byId('tlProblem'), mine.problem || '');
       this.draw();
       if (this.where !== 'catalog') return;
       const { plugins } = await this.ask({ app: this.app, catalog: true });
       if (stale()) return;
-      this.catalog = plugins;
+      this.catalog = plugins || [];
       this.draw();
     } catch (error) {
       if (stale()) return;
@@ -61,7 +68,7 @@ const AppPlugins = {
   },
 
   /// The installed plugin that a row in the catalog stands for.
-  installed(p) { return this.mine.find((m) => m.id === p.id || (p.also && m.id === p.also) || (m.also && m.also === p.id)); },
+  installed(p) { return (this.mine || []).find((m) => m.id === p.id || (p.also && m.id === p.also) || (m.also && m.also === p.id)); },
 
   row(p) {
     const mine = this.where === 'installed' ? p : this.installed(p), button = (act, label, kind = '') =>
@@ -81,12 +88,13 @@ const AppPlugins = {
   draw() {
     if (Tools.part !== 'plugins') return;
     const app = this.current();
+    if (!app) return setHtml(byId('tlBody'), Tools.empty('No supported apps found', 'Install a supported app, then open this page again.'));
     if (!app.ready) {
       return setHtml(byId('tlBody'), Tools.empty(`${esc(app.name)} isn't installed as a terminal command`,
         `Exo manages plugins through the app's own command. Install it, start it once, then open this page again.`));
     }
     const list = this.where === 'installed' ? this.mine : this.catalog;
-    if (!list) return this.waiting();
+    if (!list || !this.mine) return this.waiting();
     const words = this.find.toLowerCase().split(/\s+/).filter(Boolean);
     const all = list.filter((p) => words.every((w) => [p.name, p.id, p.about, p.market].join(' ').toLowerCase().includes(w)));
     const none = this.find ? Tools.empty('No plugin matches', 'Try other words.')

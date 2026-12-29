@@ -44,6 +44,12 @@ const server = http.createServer(async (req, res) => {
         const data = raw ? JSON.parse(raw) : null;
         posts.push({p, data});
         if (p === '/_api/shared/list') return json({ok:true, apps:[{id:'codex',name:'Codex',installed:true},{id:'claude',name:'Claude Code',installed:true},{id:'gemini',name:'Gemini CLI',installed:false}], servers:{servers:[{name:'docs',spec:{type:'http',url:'https://docs.test'},apps:['codex'],states:{codex:'on',claude:'off'}},{name:'files',spec:{type:'http',url:'https://files.test'},apps:[],states:{codex:'own',claude:'off'}}],waiting:0}, instructions:{instructions:[],states:{},waiting:[]}, undo:null});
+        if (p === '/_api/app-plugins/list') return json({ok:true, apps:[]});
+        if (p === '/_api/skill-finder/list') {
+          if (data.do === 'sources') return json({ok:true, sources:['user/broken', 'user/good']});
+          if (data.source === 'user/broken') return json({ok:false, message:'Repository unavailable'});
+          return json({ok:true, sources:[{id:data.source, count:1}], skills:[{name:'example', about:'Works', source:data.source, page:'https://github.com/user/good'}]});
+        }
         if (p === '/_api/shared/scan') return json({ok:true, problems:['Exo can\'t read x.'], plugins:[{app:'claude',name:'tools@m'}],
           servers:[{id:'Cursor|web',name:'web',place:'Cursor',about:'npx',listed:false,problem:null},{id:'VS Code|asks',name:'asks',place:'VS Code',about:'x',listed:false,problem:'Only works there'}],
           skills:[{id:'C:\\a\\new',name:'<b>new',place:'Project shop',about:'<img src=x onerror=window.bad=1>',listed:false},{id:'C:\\a\\old',name:'old',place:'CC Switch',about:'',listed:true}]});
@@ -126,6 +132,7 @@ try {
     if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
   }
+  const inPage = (fn) => evaluate('(' + fn.toString() + ')()');
   async function until(expr) {
     for (let i=0;i<100;i++) { if (await evaluate(expr)) return; await sleep(60); }
     const diag = await evaluate("JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText.slice(0,100),toolStatus:document.querySelector('#toolStatus')?.textContent,guide:typeof openGuide,state:typeof S,ready:document.readyState})");
@@ -184,6 +191,15 @@ try {
   assert.deepEqual(await evaluate("[...document.querySelectorAll('.rule-card .rule')].map(r=>r.innerText.replace(/\\s+/g,' '))"), ['ECC 12 rules','Instructions Your own text','Skills 3','Model lock On']);
   assert.deepEqual(await evaluate("[Rules.why('pi'),Rules.why('agy')]"), ['Bad file',"Exo can't read this app's own rules."]);
   assert.equal(saves().length,0);
+  assert.deepEqual(await inPage(async () => {
+    const saved = window.confirm;
+    let asked = 0;
+    window.confirm = () => { asked++; return false; };
+    for (const action of ['undo', 'remove']) await Board.act(document.querySelector('[data-do="' + action + '"]'));
+    window.confirm = saved;
+    return [Board.dirty, asked, Board.id('mock', 'exo/other@high/provider/model')];
+  }), [true, 2, 'exo/other/provider/model']);
+  assert.ok(!posts.some((x) => /app-settings.*(undo|remove)/.test(x.p)));
   refuse = 'The fixture says no.';
   await evaluate("Board.save()");
   assert.equal(await evaluate("Board.dirty && document.querySelector('.board-problem').textContent"),'The fixture says no.');
@@ -198,6 +214,9 @@ try {
   let release; hold = go => { release = go; };
   await evaluate("window.confirm=()=>true;document.querySelector('.mchip.ticked').click();document.querySelector('.mchip').click();Board.picked.set('exo/mock/other','');Board.save();Board.open('codex');Board.picked.set('exo/mock/new','');window.kept=Board.saved.join();1");
   while (!release) await new Promise(r => setTimeout(r, 20));
+  await evaluate("Board.save(); Board.act({dataset:{do:'undo'}}); 1");
+  assert.equal(await evaluate("Board.app === 'codex' && Board.saving"), true);
+  assert.ok(!posts.some(x => x.p.includes('/app-settings/codex/')));
   hold = null; release();
   await until("!Board.saving");
   assert.deepEqual(await evaluate("[Board.app, Board.saved.join()===window.kept, Board.dirty]"), ['codex', true, true]);
@@ -270,6 +289,19 @@ try {
   assert.deepEqual(switched(), {do:'add_found', skills:['C:\\a\\new'], servers:['Cursor|web']});
   await evaluate("document.querySelector('.ts-link').click()");
   assert.equal(await evaluate("Tools.part"),'plugins');
+  await until("byId('tlBody').textContent.includes('No supported apps')");
+  assert.equal(await evaluate("AppPlugins.installed({id: 'missing'}) == null"), true);
+  await evaluate("document.querySelector('.shr-nav [data-part=find]').click()");
+  await until("Finder.all?.sources.length === 2 && Finder.all.sources.every(s => !s.waiting)");
+  assert.match(await evaluate("byId('tlBody').textContent"), /Repository unavailable/);
+  assert.equal(await evaluate("byId('tlBody').querySelector('a').hostname"), 'github.com');
+  assert.deepEqual(await inPage(() => {
+    const invalid = ['javascript:void(0)', '/relative', 'data:text/plain,no', 'https://skills.sh@invalid.test',
+      'https://user@github.com/example', 'https://github.com.invalid.test', 'http://skills.sh/a', 'https://github.com:9090/a'];
+    const valid = ['https://skills.sh/user/name/id', 'https://github.com/owner/name/tree/dev/path%20here'];
+    return [invalid.every((page) => !Finder.review(page)), valid.every((page) => Finder.review(page).includes('noopener noreferrer')),
+      Tools.parsePaste(JSON.stringify({command:['server', 'a'], args:'--port 3000'}))[1].args];
+  }), [true, true, ['a', '--port 3000']]);
   await evaluate("document.querySelector('.shr-nav [data-part=servers]').click()");
   await until("Tools.part === 'servers' && document.querySelector('.mx')");
   // Two thousand skills with odd names.
@@ -277,6 +309,14 @@ try {
   await evaluate("byId('tlSync').click()");
   await until("!Tools.busy");
   assert.deepEqual(switched(), {do:'sync'});
+  assert.equal(await inPage(() => {
+    const link = document.createElement('button');
+    link.dataset.goRule = 'tools:texts';
+    byId('ruleList').append(link);
+    link.click();
+    link.remove();
+    return Tools.part === 'texts' && !byId('tlActs').children.length && !byId('tlBody').children.length;
+  }), true, 'Rules clears old actions before the next Tools request resolves');
   // Chats: text stays text, code gets a block, and the talk can be saved without the steps.
   await evaluate("switchView('chats')");
   await until("document.querySelector('.ch-open')");
@@ -287,6 +327,28 @@ try {
   await until("window.savedAs === '2026-12-01 Fix it.md'");
   assert.equal(await evaluate("document.querySelectorAll('.ch-steps').length"),0);
   assert.deepEqual(posts.find(x => x.p === '/_api/chats/save').data, {key:7, steps:false, json:false});
+  assert.deepEqual(await inPage(() => {
+    const copy = Chats.put, msg = Chats.chat.messages[0];
+    let copied = false;
+    Chats.put = () => { copied = true; };
+    msg.cut = true;
+    Chats.copyOne({dataset:{at:0}});
+    msg.cut = false;
+    Chats.put = copy;
+    const div = document.createElement('div');
+    div.innerHTML = Chats.rich('```js\r\n<tag>\r\n```\r\n\n```unfinished');
+    return [div.querySelector('pre').textContent, !div.querySelector('tag'), div.textContent.includes('unfinished'), copied];
+  }), ['<tag>', true, true, false]);
+  assert.deepEqual(await inPage(() => {
+    const providers = S.providers, sides = Contest.sides;
+    Contest.sides = [];
+    const one = Contest.next();
+    S.providers = [];
+    const none = Contest.next();
+    S.providers = providers;
+    Contest.sides = sides;
+    return [one.pid, none];
+  }), ['mock', null]);
   // Dubias: how many prompts, and several providers with one prompt.
   state.providers.push(extra);
   await evaluate("fetchState()");
@@ -351,6 +413,16 @@ try {
   await until("document.querySelector('#sfPresets [aria-pressed=true]')?.textContent === 'Save the most room'");
   state.providers.pop();
   await evaluate("fetchState()");
+  // A stale live map can outlast the provider that created a link.
+  assert.equal(await inPage(() => {
+    const { links, picked } = Relay;
+    try {
+      Relay.links = [{ pid: 'removed', model: 'm', app: 'codex' }];
+      Relay.picked = 'p:removed';
+      Relay.draw();
+      return Relay.note().includes('removed');
+    } finally { Object.assign(Relay, { links, picked }); }
+  }), true);
   // After a request, only the pages that show the apps ask for them again.
   await evaluate("window.asked=0;window.realRefresh=Context.refresh;Context.refresh=()=>{asked++;Context.stale=false};switchView('settings');Context.soon()");
   await new Promise((r) => setTimeout(r, 1500));
@@ -378,9 +450,10 @@ try {
   } else {
     assert.equal(await evaluate("EdgeLight.failed"),true);
   }
-  await evaluate("WinFrame.until=0;S.activity=[];Relay.flows.clear()");
+  await evaluate("WinFrame.until=0;S.activity=[];Relay.flows.clear();WinFrame.show()");
   await until("!EdgeLight.running && !byId('winFrame').classList.contains('busy')");
-  await evaluate("HTMLCanvasElement.prototype.getContext=realContext;Look.set('edge','ring');WinFrame.until=0");
+  assert.deepEqual(await evaluate("[WinFrame.fade, WinFrame.wake]"), [0, 0], 'no recurring timers while idle');
+  await evaluate("HTMLCanvasElement.prototype.getContext=realContext;Look.set('edge','ring');WinFrame.until=0;WinFrame.show()");
   console.log('Edge light drawn here: ' + drawn);
   // The routing map: what is set up, a request on its way, and following one model.
   await evaluate("switchView('traffic')");
@@ -452,6 +525,19 @@ try {
   const left = await evaluate("({text:byId('detBalance').innerText, parts:document.querySelectorAll('.left-part').length, low:document.querySelectorAll('.left-part.low').length, tags:document.querySelectorAll('#detBalance i:not(.left-bar i), #detBalance b b').length})");
   assert.ok(/Starts again in 1 h (29|30) min/.test(left.text) && left.text.includes('<b>Week</b>') && left.text.includes('No reset time given') && left.text.includes('Plan: <i>Pro</i>'), left.text);
   assert.deepEqual([left.parts, left.low, left.tags], [2, 1, 0]);
+  balances = {mock:{ok:true, display:'Plan', checked_at:1, windows:[{name:'bad',left:-5},{name:'over',left:200},null]}};
+  await evaluate("Balance.load(true)");
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.left-bar i')].map(e=>e.style.width)"), ['0%', '100%']);
+  assert.deepEqual(await inPage(async () => {
+    const fetch = window.fetch;
+    try {
+      window.fetch = () => Promise.reject(new Error('offline'));
+      await Balance.check('mock');
+      return [Balance.tag('mock'), byId('detBalance').textContent.includes("couldn't ask")];
+    } finally { window.fetch = fetch; }
+  }), ['', true]);
+  balances = {mock:{ok:true, display:'Plan', checked_at:1}};
+  await evaluate("Balance.load(true)");
   const errorWins = await evaluate(`(() => { const p = S.providers.find(x => x.id === 'mock'), was = p.probe; p.probe = {...was, state:'auth', detail:'Auth 401', model_results:{}, models:[]};
     renderProviderList(); const hidden = !document.querySelector('.prow[data-pid=mock] .bal'), state = getEffectiveBadge(p).state; p.probe = was; renderProviderList(); return [hidden, state, !!document.querySelector('.prow[data-pid=mock] .bal')]; })()`);
   assert.deepEqual([errorWins[0], errorWins[2]], [true, true], 'a problem shows instead of the balance: ' + errorWins);
@@ -464,6 +550,7 @@ try {
   await until("S.settings.history_sources?.length === 0");
   await evaluate("toggleBoolSetting('show_balances')");
   await until("S.settings.show_balances === false");
+  assert.deepEqual(problems,[]);
   console.log('PASS: neutral first paint, opt-in CC migration and session import, no refresh tokens, persisted preferences, protocol and UA editing, decacher/cache settings, provider presets and plugin action.');
 } finally {
   // Asked to close, the browser lets go of its files. Killed, it can hold on to them for a while.

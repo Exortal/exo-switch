@@ -841,6 +841,7 @@ const Look = {
     if (key === 'edge' || key === 'glow') WinFrame.until = Date.now() + 5000;
     try { localStorage.setItem('exo.look', JSON.stringify(Look.state)); } catch { /* lasts until closed */ }
     Look.apply();
+    WinFrame.show();
   },
   apply() {
     const { glass, material, accent, glow, motion, rail } = Look.state;
@@ -941,28 +942,49 @@ const WinFrame = {
   working() {
     const now = Date.now(), ids = new Set();
     let open = Relay.flows.size > 0;
+    WinFrame.expires = Infinity;
     for (const a of S.activity || []) {
       if (a.status) continue;
       ids.add(a.id);
       if (!WinFrame.seen.has(a.id)) { WinFrame.seen.set(a.id, now); EdgeLight.pulse(); }
       // A request that never reported back must not light the window forever.
-      open ||= now - WinFrame.seen.get(a.id) < 5 * 60000;
+      const expires = WinFrame.seen.get(a.id) + 5 * 60000;
+      if (expires > now) { open = true; WinFrame.expires = Math.min(WinFrame.expires, expires); }
     }
     for (const id of WinFrame.seen.keys()) if (!ids.has(id)) WinFrame.seen.delete(id);
     return open || !!Setup.job || !!Exa.data.checking || !!S.batch_running || Dubias.working || (S.providers || []).some((p) => p.probe?.testing);
   },
   until: 0,
   style: () => (['ring', 'off'].includes(Look.state.edge) ? Look.state.edge : 'frame'),
+  wake: 0, fade: 0,
   show() {
-    const box = byId('winFrame'), style = WinFrame.style(), busy = style !== 'off' && (WinFrame.until > Date.now() || WinFrame.working());
-    if (busy && style === 'frame') { box.classList.toggle('drawn', EdgeLight.start()); WinFrame.left = 3; }
-    // The light fades out first, then the drawing stops.
-    else if (WinFrame.left && !--WinFrame.left) EdgeLight.stop();
-    if (style === 'ring') box.classList.remove('drawn');
+    clearTimeout(WinFrame.wake);
+    WinFrame.wake = 0;
+    const box = byId('winFrame'), style = WinFrame.style(), now = Date.now();
+    const enabled = !document.hidden && style !== 'off';
+    const busy = enabled && (WinFrame.working() || WinFrame.until > now);
+    if (busy && style === 'frame') {
+      clearTimeout(WinFrame.fade);
+      WinFrame.fade = 0;
+      box.classList.toggle('drawn', EdgeLight.start());
+    } else if (EdgeLight.running && !WinFrame.fade) {
+      // Let the CSS transition finish. There is no polling when the window is idle.
+      WinFrame.fade = setTimeout(() => {
+        WinFrame.fade = 0;
+        EdgeLight.stop();
+        box.classList.remove('drawn');
+      }, 900);
+    }
+    if (style !== 'frame') box.classList.remove('drawn');
     box.classList.toggle('busy', busy);
+    if (enabled) {
+      const next = Math.min(WinFrame.expires, WinFrame.until > now ? WinFrame.until : Infinity);
+      if (Number.isFinite(next)) WinFrame.wake = setTimeout(WinFrame.show, next - now);
+    }
   },
   attach() {
-    setInterval(() => { if (!document.hidden) WinFrame.show(); }, 300);
+    document.addEventListener('visibilitychange', WinFrame.show);
+    WinFrame.show();
   },
 };
 
@@ -1058,6 +1080,7 @@ const Setup = {
   },
   async next() {
     const j = Setup.job = Setup.queue.shift() || null;
+    WinFrame.show();
     if (!j) { Exa.badge(); return; }
     Object.assign(j, { phase: S.settings?.test_on_wire ? 'check' : 'save', began: 0, tested: false });
     Setup.build('busy');
@@ -1171,6 +1194,7 @@ const Setup = {
     }
     const wait = Setup.queue.length ? 2500 : ok && !none ? 7000 : 15000;
     Setup.job = null;
+    WinFrame.show();
     Setup.timer = setTimeout(() => (Setup.queue.length ? Setup.next() : Setup.close()), wait);
     Exa.badge();
   },

@@ -79,7 +79,7 @@ const Rules = {
       if (card) Board.open(card.dataset.rules);
       if (!go) return;
       const [page, part] = go.split(':');
-      if (page === 'tools') Tools.part = part;
+      if (page === 'tools') Tools.changePart(part);
       switchView(page);
       if (page === 'settings') SettingsPage.go(part);
     });

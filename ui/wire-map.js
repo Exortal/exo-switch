@@ -96,7 +96,7 @@ const Relay = {
       Relay.wires[key] = { color, el: svg('path', { d: `M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}`, class: 'wire', style: `--c:${color}` }, canvas) };
     };
     for (const l of Relay.links) {
-      const [app, model, provider] = Relay.path(l), color = Relay.provider(l.pid).accent;
+      const [app, model, provider] = Relay.path(l), color = Relay.provider(l.pid)?.accent || 'var(--glow)';
       link(app, model, color);
       link(model, provider, color);
     }
@@ -164,7 +164,7 @@ const Relay = {
     const key = Relay.picked, mine = Relay.links.filter((l) => !key || Relay.path(l).includes(key));
     const count = (of) => new Set(mine.map(of)).size;
     if (!key) return `<span>${Relay.plural(count((l) => l.app), 'app')}, ${Relay.plural(count((l) => `${l.pid}/${l.model}`), 'model')}, ${Relay.plural(count((l) => l.pid), 'provider')}. Click one to follow its lines.</span>`;
-    const from = list(mine.map((l) => Relay.provider(l.pid).name));
+    const from = list(mine.map((l) => Relay.provider(l.pid)?.name || l.pid));
     const apps = list(mine.map((l) => Relay.app(l.app) + (key.startsWith('m:') && l.level ? ` (${Thinking.LEVELS[l.level]} thinking)` : '')));
     const names = list(mine.map((l) => l.model || 'any model'));
     const recent = S.activity.filter((a) => Relay.path({ app: a.client, model: Relay.model(a.selected_model), pid: a.pid }).includes(key));
@@ -196,7 +196,7 @@ const Relay = {
     if (d.phase === 'end') {
       if (!onTab('traffic')) { Relay.flows.delete(d.id); return; }
       if (old) Relay.flows.set(d.id, { ...old, rate: 0, tokens: d.tokens });
-      setTimeout(() => { Relay.flows.delete(d.id); Relay.paint(); }, 900);
+      setTimeout(() => { Relay.flows.delete(d.id); Relay.paint(); WinFrame.show(); }, 900);
       Relay.paint();
       return;
     }

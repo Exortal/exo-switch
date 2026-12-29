@@ -2210,6 +2210,7 @@ function updateFilterCounts() {
 }
 
 function renderAll() {
+  WinFrame.show();
   byId('gwBtn').hidden = !!S.enabled;
   setText(byId('gwState'), S.enabled ? 'Running' : 'Paused');
   setText(byId('btnPause'), S.enabled ? 'Pause' : 'Resume');
@@ -3621,13 +3622,16 @@ async function resetUsageStats() {
   fetchState();
 }
 const AppSettings = {
-  apps: [],
+  apps: [], turn: 0,
   async refresh() {
+    const turn = ++this.turn;
     const list = document.getElementById('appSettingsList');
     try {
       const r = await fetch('/_api/app-settings', { cache: 'no-store' });
       if (!r.ok) throw Error('HTTP ' + r.status);
-      this.apps = (await r.json()).apps;
+      const { apps } = await r.json();
+      if (turn !== this.turn) return;
+      this.apps = apps;
       Board.sync();
       Relay.layout();
       const pick = document.getElementById('appSettingsAdd');
@@ -3637,6 +3641,7 @@ const AppSettings = {
       list.innerHTML = this.apps.filter(a => a.connected || a.steps || a.problem).map(a => this.row(a)).join('')
         || '<div class="sys-row"><div class="sys-desc">No app is connected to Exo yet.</div></div>';
     } catch (e) {
+      if (turn !== this.turn) return;
       list.innerHTML = '<div class="sys-row"><div class="sys-desc">Couldn\'t load app settings. Reopen this page to try again.</div></div>';
     }
   },
@@ -3674,18 +3679,28 @@ const AppSettings = {
     fetchState();
   },
   async run(id, action, btn) {
-    const app = this.apps.find(a => a.id === id);
+    const app = this.apps.find(a => a.id === id), view = Board.view;
+    if (!app || Board.saving || !['undo', 'remove'].includes(action)) return;
+    if (Board.app === id && Board.dirty && !confirm(`Discard the unsaved model selection for ${app.name}?`)) return;
     if (action === 'remove' && !confirm(`Remove Exo from ${app.name}? This also clears its undo steps. You can connect it again anytime.`)) return;
+    Board.saving = true;
     btn.disabled = true;
+    Board.paint();
     try {
       const r = await fetch('/_api/app-settings/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
       const d = await r.json();
-      if (d.ok) toast(d.message); else alert(d.message);
-    } catch (e) {
+      if (!d.ok) { alert(d.message); return; }
+      toast(d.message);
+      await Promise.all([this.refresh(), Context.refresh()]);
+      if (Board.view === view && Board.app === id) { Board.error = ''; Board.load(); }
+    } catch {
       toast('Exo didn\'t answer. Check that it is running and try again.');
+    } finally {
+      Board.saving = false;
+      btn.disabled = false;
+      Board.show();
+      fetchState();
     }
-    await this.refresh();
-    fetchState();
   }
 };
 async function restoreCodexBackup() {
@@ -4181,6 +4196,7 @@ function connectSSE() {
       } else if (msg.kind === 'update_progress' && msg.data) {
         renderUpdateProgress(msg.data);
       }
+      if (['activity', 'probe_update', 'checking', 'flow'].includes(msg.kind) || msg.kind.startsWith('dubias')) WinFrame.show();
     } catch {}
   };
   es.onerror = () => {

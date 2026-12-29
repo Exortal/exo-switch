@@ -47,10 +47,7 @@ const Tools = {
       if (!button || button.disabled) return;
       const { part, act } = button.dataset;
       if (part) {
-        // Nothing of the old part may be clicked while the new one loads.
-        if (part !== this.part) { setHtml(byId('tlBody'), ''); setHtml(byId('tlActs'), ''); this.rows = []; }
-        this.part = part;
-        this.shown = this.PAGE;
+        this.changePart(part);
         this.load();
       }
       const other = this.other();
@@ -70,6 +67,20 @@ const Tools = {
       if (e.target.dataset.act === 'pickAll') ToolScan.pickAll(e.target.checked);
     });
     view.addEventListener('submit', (e) => { e.preventDefault(); this.submit(); });
+  },
+
+  changePart(part) {
+    if (part !== this.part) {
+      // Also used by Rules, which can open Tools before its first render.
+      this.turn++;
+      if (this.part === 'find') { clearTimeout(Finder.timer); Finder.turn++; }
+      if (this.part === 'plugins') AppPlugins.turn++;
+      for (const id of ['tlBody', 'tlActs', 'tlMenu']) setHtml(byId(id), '');
+      setText(byId('tlProblem'), '');
+      this.rows = [];
+      this.part = part;
+    }
+    this.shown = this.PAGE;
   },
 
   ABOUT: {
@@ -341,7 +352,10 @@ const Tools = {
     if (!command && !url) throw new Error('nothing to use');
     const kind = doc.type || doc.transport;
     const type = command ? 'stdio' : kind === 'sse' ? 'sse' : 'http';
-    return [name, { type, command, args: [...rest, ...(doc.args || [])], env: doc.env || doc.environment, cwd: doc.cwd, url, headers: doc.headers }];
+    // A scalar is one literal argument, never a command line or a list of characters.
+    const args = doc.args == null ? [] : [].concat(doc.args);
+    if (![command, ...rest, ...args].every((v) => v == null || typeof v === 'string')) throw new Error('invalid command arguments');
+    return [name, { type, command, args: [...rest, ...args], env: doc.env || doc.environment, cwd: doc.cwd, url, headers: doc.headers }];
   },
 
   paste(text) {
