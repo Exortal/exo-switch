@@ -389,13 +389,23 @@ fn parse_codex_session_jsonl(path: &Path, fallback_ts: i64) -> Vec<RawParsedEven
             let ts = parse_ts_from_value(&v, fallback_ts);
 
             let (raw_in, raw_cached, raw_out) = if let Some(tot) = info.get("total_token_usage") {
-                let ti = tot.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let ti = tot
+                    .get("input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
                 let tc = tot
                     .get("cached_input_tokens")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0);
-                let to = tot.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                if saw_total && ti == prev_total_in && tc == prev_total_cached && to == prev_total_out {
+                let to = tot
+                    .get("output_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                if saw_total
+                    && ti == prev_total_in
+                    && tc == prev_total_cached
+                    && to == prev_total_out
+                {
                     continue;
                 }
                 let di = if saw_total && ti >= prev_total_in {
@@ -428,7 +438,10 @@ fn parse_codex_session_jsonl(path: &Path, fallback_ts: i64) -> Vec<RawParsedEven
                 saw_total = true;
                 (di, dc, dout)
             } else if let Some(last) = info.get("last_token_usage") {
-                let di = last.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let di = last
+                    .get("input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
                 let dc = last
                     .get("cached_input_tokens")
                     .and_then(|x| x.as_u64())
@@ -449,10 +462,9 @@ fn parse_codex_session_jsonl(path: &Path, fallback_ts: i64) -> Vec<RawParsedEven
             let fresh = raw_in.saturating_sub(cached);
             let cost_micros = usd_to_micros(estimate_cost(&current_model, fresh, cached, raw_out));
             let mut est_ttft_ms = 0u32;
-            if let (Some(u_ms), Some(s)) = (
-                last_user_ts_ms,
-                v.get("timestamp").and_then(|x| x.as_str()),
-            ) {
+            if let (Some(u_ms), Some(s)) =
+                (last_user_ts_ms, v.get("timestamp").and_then(|x| x.as_str()))
+            {
                 if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
                     let diff = dt.timestamp_millis() - u_ms;
                     if diff > 100 && diff < 600_000 {
@@ -688,7 +700,12 @@ impl UsageSyncStore {
                 0,
             );
 
-            collect_files_by_ext(&home.join(".gemini").join("tmp"), "json", &mut gemini_files, 0);
+            collect_files_by_ext(
+                &home.join(".gemini").join("tmp"),
+                "json",
+                &mut gemini_files,
+                0,
+            );
         }
         let proxy_path = proxy_events_log_path();
 
@@ -847,7 +864,13 @@ impl UsageSyncStore {
         let (start_ts, end_ts, chart_mode, start_date, end_date) = match range {
             "24h" => {
                 let s = (now - ChronoDuration::hours(23)).timestamp();
-                (s, now.timestamp() + 60, "hourly", today - ChronoDuration::days(1), today)
+                (
+                    s,
+                    now.timestamp() + 60,
+                    "hourly",
+                    today - ChronoDuration::days(1),
+                    today,
+                )
             }
             "7d" => {
                 let sd = today - ChronoDuration::days(6);
@@ -1020,28 +1043,30 @@ impl UsageSyncStore {
 
         let mut models_out: Vec<Value> = model_agg
             .into_iter()
-            .map(|((pid, mid), (reqs, fresh, cached, out_t, cost_m, failed))| {
-                let tin = fresh + cached;
-                let tot = tin + out_t;
-                let chr = if tin > 0 {
-                    ((cached as f64 / tin as f64) * 1000.0).round() / 10.0
-                } else {
-                    0.0
-                };
-                let cost = (cost_m as f64 / 100.0).round() / 10000.0;
-                json!({
-                    "provider": prov_names.resolve(pid),
-                    "model": model_names.resolve(mid),
-                    "requests": reqs,
-                    "failed": failed,
-                    "fresh_input": fresh,
-                    "cached_input": cached,
-                    "output_tokens": out_t,
-                    "tokens": tot,
-                    "cost": cost,
-                    "cache_hit_rate": chr,
-                })
-            })
+            .map(
+                |((pid, mid), (reqs, fresh, cached, out_t, cost_m, failed))| {
+                    let tin = fresh + cached;
+                    let tot = tin + out_t;
+                    let chr = if tin > 0 {
+                        ((cached as f64 / tin as f64) * 1000.0).round() / 10.0
+                    } else {
+                        0.0
+                    };
+                    let cost = (cost_m as f64 / 100.0).round() / 10000.0;
+                    json!({
+                        "provider": prov_names.resolve(pid),
+                        "model": model_names.resolve(mid),
+                        "requests": reqs,
+                        "failed": failed,
+                        "fresh_input": fresh,
+                        "cached_input": cached,
+                        "output_tokens": out_t,
+                        "tokens": tot,
+                        "cost": cost,
+                        "cache_hit_rate": chr,
+                    })
+                },
+            )
             .collect();
         models_out.sort_by(|a, b| {
             b["tokens"]
@@ -1225,7 +1250,13 @@ fn build_buckets(
             } else {
                 None
             };
-            out.push(bucket_to_json(&key, &label, map.get(&key), Some(wd), month_lbl));
+            out.push(bucket_to_json(
+                &key,
+                &label,
+                map.get(&key),
+                Some(wd),
+                month_lbl,
+            ));
             d += ChronoDuration::days(1);
         }
         return out;

@@ -242,7 +242,9 @@ fn load_codex_bundled_template() -> Option<Value> {
                 }
             }
 
-            trace_line("CODEX_CATALOG   | bundled codex template unavailable; omitting model_catalog_json");
+            trace_line(
+                "CODEX_CATALOG   | bundled codex template unavailable; omitting model_catalog_json",
+            );
             None
         })
         .clone()
@@ -1134,7 +1136,9 @@ fn desktop_restart_checks_process_ownership() {
 #[cfg(target_os = "linux")]
 fn linux_system_app_dirs(data_dirs: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
     let defaults = "/usr/local/share:/usr/share:/var/lib/flatpak/exports/share";
-    let dirs = data_dirs.filter(|s| !s.is_empty()).unwrap_or(defaults.as_ref());
+    let dirs = data_dirs
+        .filter(|s| !s.is_empty())
+        .unwrap_or(defaults.as_ref());
     std::env::split_paths(dirs)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("applications"))
@@ -1230,7 +1234,12 @@ fn linux_restart_desktop_app(kind: &str) -> bool {
                 &["opencode-desktop"],
             ),
             "deepseek" => (
-                &["deepseek-harness", "deepseek-desktop", "dsh-desktop", "deepseek"],
+                &[
+                    "deepseek-harness",
+                    "deepseek-desktop",
+                    "dsh-desktop",
+                    "deepseek",
+                ],
                 &["deepseek-harness", "deepseek-desktop", "dsh-desktop"],
                 &["deepseek-harness", "dsh-desktop"],
             ),

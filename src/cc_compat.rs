@@ -1150,7 +1150,10 @@ pub fn export_cc_switch_json(cfg: &ProxyConfig, include_keys: bool) -> Value {
                 if !entry.default_model.trim().is_empty() {
                     toml_lines.push(format!(
                         "model = \"{}\"",
-                        entry.default_model.replace('\\', "\\\\").replace('"', "\\\"")
+                        entry
+                            .default_model
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
                     ));
                 }
                 json!({
@@ -1460,9 +1463,24 @@ mod tests {
         for (pid, proto, model, url) in [
             ("p_auto", "auto", "gpt-5.4", "https://auto.example/v1"),
             ("p_resp", "responses", "gpt-5.4", "https://resp.example/v1"),
-            ("p_chat", "chat_completions", "deepseek-v3", "https://chat.example/v1"),
-            ("p_anth", "anthropic", "claude-sonnet-4-6", "https://anth.example/v1"),
-            ("p_gem", "gemini", "gemini-2.5-pro", "https://gem.example/v1beta"),
+            (
+                "p_chat",
+                "chat_completions",
+                "deepseek-v3",
+                "https://chat.example/v1",
+            ),
+            (
+                "p_anth",
+                "anthropic",
+                "claude-sonnet-4-6",
+                "https://anth.example/v1",
+            ),
+            (
+                "p_gem",
+                "gemini",
+                "gemini-2.5-pro",
+                "https://gem.example/v1beta",
+            ),
         ] {
             cfg.providers.insert(
                 pid.to_string(),

@@ -365,11 +365,11 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
 
 /// Lower right corner of the main screen, clear of the taskbar.
 fn overlay_position(app: &AppHandle) -> (f64, f64) {
-    let monitor = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()));
+    let monitor = app.primary_monitor().ok().flatten().or_else(|| {
+        app.available_monitors()
+            .ok()
+            .and_then(|mut m| m.drain(..).next())
+    });
     let Some(screen) = monitor else {
         return (0.0, 0.0);
     };

@@ -368,11 +368,23 @@ fn asset_rank_for(name: &str, os: &str, arch: &str, windows_inno: bool) -> u8 {
     match os {
         "windows" => {
             if is_installer(&low) {
-                if windows_inno { 3 } else { 1 }
+                if windows_inno {
+                    3
+                } else {
+                    1
+                }
             } else if is_windows_zip(&low, arch) {
-                if windows_inno { 2 } else { 3 }
+                if windows_inno {
+                    2
+                } else {
+                    3
+                }
             } else if matches!(low.as_str(), "exo-switch.exe" | "exoproxy.exe") {
-                if windows_inno { 1 } else { 2 }
+                if windows_inno {
+                    1
+                } else {
+                    2
+                }
             } else {
                 0
             }
@@ -496,9 +508,8 @@ async fn check_latest_release_via_redirect(repo_clean: &str) -> Option<UpdateChe
         return None;
     }
     let latest_ver = tag.trim_start_matches(['v', 'V']).to_string();
-    let checksum_url = format!(
-        "https://github.com/{repo_clean}/releases/download/{tag}/SHA256SUMS.txt"
-    );
+    let checksum_url =
+        format!("https://github.com/{repo_clean}/releases/download/{tag}/SHA256SUMS.txt");
     let mut asset_name = String::new();
     let mut asset_url = String::new();
     let mut verified_checksum_url = String::new();
@@ -550,7 +561,10 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         );
     }
 
-    let url = format!("https://api.github.com/repos/{}/releases/latest", repo_clean);
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        repo_clean
+    );
     let mut req = client
         .get(&url)
         .timeout(Duration::from_secs(10))
@@ -596,7 +610,10 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         return base_result(
             repo_clean,
             "no_releases",
-            format!("No published GitHub Releases found yet for '{}'.", repo_clean),
+            format!(
+                "No published GitHub Releases found yet for '{}'.",
+                repo_clean
+            ),
             true,
         );
     }
@@ -627,7 +644,10 @@ pub async fn check_latest_release(client: &reqwest::Client, repo: &str) -> Updat
         return base_result(
             repo_clean,
             "up_to_date",
-            format!("You are running the latest stable release (v{}).", APP_VERSION),
+            format!(
+                "You are running the latest stable release (v{}).",
+                APP_VERSION
+            ),
             true,
         );
     }
@@ -799,7 +819,9 @@ async fn download_and_stage_update_inner(
         ));
     }
     if !is_allowed_github_download_host(resp.url()) {
-        return Err("Refused update: final download host is not an allowed GitHub host.".to_string());
+        return Err(
+            "Refused update: final download host is not an allowed GitHub host.".to_string(),
+        );
     }
 
     let total_bytes = resp.content_length().unwrap_or(0);
@@ -840,7 +862,9 @@ async fn download_and_stage_update_inner(
     }
     let low_asset = req.asset_name.to_lowercase();
     if low_asset.ends_with(".exe") && !bytes.starts_with(b"MZ") {
-        return Err("Downloaded file is not a valid Windows executable (missing PE header).".to_string());
+        return Err(
+            "Downloaded file is not a valid Windows executable (missing PE header).".to_string(),
+        );
     }
     if low_asset.ends_with(".zip") && !bytes.starts_with(b"PK\x03\x04") {
         return Err("Downloaded file is not a valid ZIP archive.".to_string());
@@ -967,7 +991,10 @@ async fn download_and_stage_update_inner(
             "restarting",
             bytes.len() as u64,
             bytes.len() as u64,
-            &format!("Verified v{} (SHA-256). Restarting Exo Switch...", req.latest_version),
+            &format!(
+                "Verified v{} (SHA-256). Restarting Exo Switch...",
+                req.latest_version
+            ),
         );
         Ok(ApplyUpdateResult {
             ok: true,
@@ -1006,7 +1033,10 @@ async fn download_and_stage_update_inner(
             "restarting",
             bytes.len() as u64,
             bytes.len() as u64,
-            &format!("Verified v{} (SHA-256). Restarting Exo Switch...", req.latest_version),
+            &format!(
+                "Verified v{} (SHA-256). Restarting Exo Switch...",
+                req.latest_version
+            ),
         );
         Ok(ApplyUpdateResult {
             ok: true,
@@ -1044,10 +1074,7 @@ async fn download_and_stage_update_inner(
 }
 
 fn clean_checksum_filename(raw: &str) -> String {
-    let norm = raw
-        .trim()
-        .trim_start_matches('*')
-        .replace('\\', "/");
+    let norm = raw.trim().trim_start_matches('*').replace('\\', "/");
     let no_dot = norm.strip_prefix("./").unwrap_or(&norm);
     no_dot.rsplit('/').next().unwrap_or(no_dot).to_string()
 }
@@ -1083,10 +1110,7 @@ fn find_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String> {
             continue;
         };
         let clean_name = clean_checksum_filename(rest).to_lowercase();
-        if hash.len() == 64
-            && hash.chars().all(|c| c.is_ascii_hexdigit())
-            && clean_name == target
-        {
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && clean_name == target {
             return Some(hash.to_lowercase());
         }
     }
@@ -1502,7 +1526,12 @@ mod tests {
             Some("exo-switch.exe")
         );
         assert_eq!(
-            pick_for(&["other.exe", "exo-switch-ui.exe"], "windows", "x86_64", true),
+            pick_for(
+                &["other.exe", "exo-switch-ui.exe"],
+                "windows",
+                "x86_64",
+                true
+            ),
             None
         );
 

@@ -145,7 +145,8 @@ const DEFAULT_CODEX_UA: &str = "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64
 const DEFAULT_CLAUDE_UA: &str = "claude-cli/2.1.0 (external, cli)";
 
 fn observed_ua_store() -> &'static Mutex<(Option<String>, Option<String>, Option<String>)> {
-    static STORE: OnceLock<Mutex<(Option<String>, Option<String>, Option<String>)>> = OnceLock::new();
+    static STORE: OnceLock<Mutex<(Option<String>, Option<String>, Option<String>)>> =
+        OnceLock::new();
     STORE.get_or_init(|| Mutex::new((None, None, None)))
 }
 
@@ -462,13 +463,21 @@ impl AppState {
             .build()
             .expect("build session client");
         // Never redirect a provider's custom API-key headers to another origin.
-        let client = client_builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() < 10 && attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        })).build().expect("build reqwest client");
+        let client = client_builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 10
+                    && attempt
+                        .previous()
+                        .first()
+                        .is_some_and(|first| first.origin() == attempt.url().origin())
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()
+            .expect("build reqwest client");
 
         let (events_tx, _) = broadcast::channel(256);
 
@@ -1697,12 +1706,7 @@ async fn try_reactive_session_rescue(
             // Fallback when provider lacks /responses/compact or escalation is off: tighter lossless fold (keep=6)
             let tight = fold_body_reactive(raw_unfolded_body, sf_session_key, 6);
             if tight.changed {
-                mark_fold_sticky(
-                    sf_session_key,
-                    6,
-                    tight.dual_before,
-                    tight.new_boundary,
-                );
+                mark_fold_sticky(sf_session_key, 6, tight.dual_before, tight.new_boundary);
                 *base_body = tight.body;
                 *req_body = rebridge_body(bridge_mode, base_body, sent_model);
                 state.turns_folded.fetch_add(1, Ordering::Relaxed);
@@ -1972,8 +1976,10 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
             client_had_x_api_key = true;
             continue; // Preserve the auth scheme, never the client's credential.
         }
-        if matches!(kl.as_str(), "x-goog-api-key" | "cookie" | "chatgpt-account-id")
-            || REQ_STRIP_HEADERS.contains(&kl.as_str())
+        if matches!(
+            kl.as_str(),
+            "x-goog-api-key" | "cookie" | "chatgpt-account-id"
+        ) || REQ_STRIP_HEADERS.contains(&kl.as_str())
         {
             continue;
         }
@@ -2184,7 +2190,10 @@ impl ReasoningLoopGuard {
     // entire loop arrived in the initial peek or the server forced SSE.
     fn end_event(&mut self, bytes: &[u8]) -> Option<Bytes> {
         let trigger = self.feed(&String::from_utf8_lossy(bytes), Instant::now())?;
-        trace_line(&format!("REASONING_LOOP  | count={} | same_len={} ({}x)", trigger.count, trigger.dominant_len, trigger.dominant_count));
+        trace_line(&format!(
+            "REASONING_LOOP  | count={} | same_len={} ({}x)",
+            trigger.count, trigger.dominant_len, trigger.dominant_count
+        ));
         let error = json!({"type":"error","error":{"type":"reasoning_loop_detected","message":
             format!("Stopped runaway upstream reasoning loop ({} empty items in 30 seconds). Retry manually.", trigger.count)}});
         Some(Bytes::from(format!("\n\nevent: error\ndata: {error}\n\n")))
@@ -2409,7 +2418,14 @@ async fn forward(
 ) -> Response {
     let mut pending = None;
     let response = forward_routed(
-        state.clone(), explicit_pid, subpath, method, uri, headers, body_bytes, &mut pending,
+        state.clone(),
+        explicit_pid,
+        subpath,
+        method,
+        uri,
+        headers,
+        body_bytes,
+        &mut pending,
     )
     .await;
     match pending {
@@ -2479,17 +2495,18 @@ async fn forward_routed(
             (Some(pid), None)
         } else if is_compact_path {
             qualified = false;
-            let usable_parsed = crate::aggregation::parse(&req_model_any).and_then(|(pid, model)| {
-                let m = model.trim();
-                let ok = !m.is_empty()
-                    && !blocked(m, &cfg_snap.blocked_models)
-                    && cfg_snap.providers.get(pid).is_some_and(|e| {
-                        !e.base_url.trim().is_empty()
-                            && (e.keys.iter().any(|k| !k.trim().is_empty())
-                                || cfg_snap.sessions.slots(pid, e).is_some())
-                    });
-                ok.then(|| (pid.to_owned(), m.to_owned()))
-            });
+            let usable_parsed =
+                crate::aggregation::parse(&req_model_any).and_then(|(pid, model)| {
+                    let m = model.trim();
+                    let ok = !m.is_empty()
+                        && !blocked(m, &cfg_snap.blocked_models)
+                        && cfg_snap.providers.get(pid).is_some_and(|e| {
+                            !e.base_url.trim().is_empty()
+                                && (e.keys.iter().any(|k| !k.trim().is_empty())
+                                    || cfg_snap.sessions.slots(pid, e).is_some())
+                        });
+                    ok.then(|| (pid.to_owned(), m.to_owned()))
+                });
             if let Some((pid_owned, model_owned)) = usable_parsed {
                 body_bytes = rewrite_request_model(&body_bytes, &model_owned);
                 req_model_any = model_owned;
@@ -2499,9 +2516,7 @@ async fn forward_routed(
                 let res = watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref());
                 let valid_fallback = |m: &str| {
                     let t = m.trim();
-                    !t.is_empty()
-                        && !t.starts_with("exo/")
-                        && !blocked(t, &cfg_snap.blocked_models)
+                    !t.is_empty() && !t.starts_with("exo/") && !blocked(t, &cfg_snap.blocked_models)
                 };
                 let fallback_m = resolve_active_provider(&cfg_snap, res.0.as_deref())
                     .map(|(_, e, _)| e.default_model.trim().to_string())
@@ -2572,9 +2587,12 @@ async fn forward_routed(
         &state.client
     };
     if session.is_some()
-        && (!(matches!(clean_sub.trim_end_matches('/'), "responses" | "chat/completions")
-            || (primary_pid == crate::auth_import::ANTHROPIC && clean_sub == "messages")) || (primary_pid == crate::auth_import::CODEX
-            && (!is_stream || clean_sub.trim_end_matches('/') != "responses")))
+        && (!(matches!(
+            clean_sub.trim_end_matches('/'),
+            "responses" | "chat/completions"
+        ) || (primary_pid == crate::auth_import::ANTHROPIC && clean_sub == "messages"))
+            || (primary_pid == crate::auth_import::CODEX
+                && (!is_stream || clean_sub.trim_end_matches('/') != "responses")))
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Session imports are for inference only. Codex OAuth requires streaming Responses."}}))).into_response();
     }
@@ -2609,7 +2627,12 @@ async fn forward_routed(
             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
             state.usage_dirty.store(true, Ordering::Relaxed);
             state.emit_usage_snapshot();
-            return luna_block_response(&req_model_any, &primary_pid, "outbound", StatusCode::BAD_REQUEST);
+            return luna_block_response(
+                &req_model_any,
+                &primary_pid,
+                "outbound",
+                StatusCode::BAD_REQUEST,
+            );
         }
         let Some(upgrade_target) = [
             primary_entry.default_model.trim().to_string(),
@@ -2681,7 +2704,13 @@ async fn forward_routed(
     if track_inference {
         crate::live::note_route(&primary_pid, &selected_model);
         if let Some(key) = crate::external_cache::cache_key(
-            &cfg_snap, &primary_pid, &selected_model, clean_sub, &uri, &headers, &body_bytes,
+            &cfg_snap,
+            &primary_pid,
+            &selected_model,
+            clean_sub,
+            &uri,
+            &headers,
+            &body_bytes,
         ) {
             if let Some(hit) = crate::external_cache::lookup(&state, &cfg_snap, &key) {
                 return hit;
@@ -2731,8 +2760,8 @@ async fn forward_routed(
         2
     };
     let shaped_raw = body_bytes;
-    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
-        .unwrap_or(reqwest::Method::POST);
+    let req_method =
+        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_body =
@@ -2803,9 +2832,8 @@ async fn forward_routed(
             if !track_inference {
                 return None;
             }
-            crate::agents_md::compose(entry, requested, sent).map(|notes| {
-                crate::privacy::Guard::from_config(&cfg_snap).protect_note(notes.text)
-            })
+            crate::agents_md::compose(entry, requested, sent)
+                .map(|notes| crate::privacy::Guard::from_config(&cfg_snap).protect_note(notes.text))
         };
         let mut current_notes = note_for(&selected_model, &sent_model);
         if let Some(text) = current_notes.as_deref() {
@@ -2847,7 +2875,8 @@ async fn forward_routed(
             req_body = base_body.clone();
             active_session_alias = pf.session_alias;
             if pf.decrypt_repaired {
-                let (rep, ch) = crate::session_filter::strip_undecryptable_content(&raw_unfolded_body);
+                let (rep, ch) =
+                    crate::session_filter::strip_undecryptable_content(&raw_unfolded_body);
                 if ch {
                     raw_unfolded_body = rep;
                 }
@@ -3040,7 +3069,10 @@ async fn forward_routed(
             if let Some(q) = uri.query() {
                 if !q.is_empty() && bridge_mode != BridgeMode::Gemini {
                     // A Gemini SDK may put its local proxy credential in ?key=.
-                    if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                    if is_gemini_provider
+                        || is_gemini_path(eff_sub)
+                        || uri.path().contains("/v1beta/")
+                    {
                         if let Ok(mut url) = reqwest::Url::parse(&target_url) {
                             let mut input = url.clone();
                             input.set_query(Some(q));
@@ -3056,7 +3088,10 @@ async fn forward_routed(
                             let mut input = url.clone();
                             input.set_query(Some(q));
                             for (key, value) in input.query_pairs() {
-                                if !matches!(key.to_ascii_lowercase().as_str(), "key" | "api_key" | "access_token") {
+                                if !matches!(
+                                    key.to_ascii_lowercase().as_str(),
+                                    "key" | "api_key" | "access_token"
+                                ) {
                                     url.query_pairs_mut().append_pair(&key, &value);
                                 }
                             }
@@ -3082,7 +3117,8 @@ async fn forward_routed(
                     &base_url,
                     &sent_model,
                 );
-                if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/")
+                {
                     up_headers.remove("x-api-key");
                     up_headers.remove(reqwest::header::AUTHORIZATION);
                     if let Ok(value) = HeaderValue::from_str(&slot.key) {
@@ -3298,8 +3334,7 @@ async fn forward_routed(
                             {
                                 used_fallback = true;
                                 let previous_notes = current_notes.take();
-                                let rewritten =
-                                    rewrite_request_model(&base_body, &fallback_model);
+                                let rewritten = rewrite_request_model(&base_body, &fallback_model);
                                 let (mapped_m, mapped_b) = maybe_append_free_suffix(
                                     &base_url,
                                     entry,
@@ -3803,8 +3838,8 @@ async fn forward_routed(
 
                         // Native Responses SSE streaming path
                         let mut runaway = (clean_sub
-                                .trim_end_matches('/')
-                                .eq_ignore_ascii_case("responses"))
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case("responses"))
                         .then(ReasoningLoopGuard::default);
                         let mut buffered: Vec<Bytes> = Vec::with_capacity(12);
                         let mut carry = String::new();
@@ -3875,7 +3910,9 @@ async fn forward_routed(
                                     }
                                     // Check before the short/empty-stream retry decision. A
                                     // whole stuck stream can fit in a single HTTP body chunk.
-                                    if let Some(end) = runaway.as_mut().and_then(|g| g.end_event(&chunk)) {
+                                    if let Some(end) =
+                                        runaway.as_mut().and_then(|g| g.end_event(&chunk))
+                                    {
                                         peek_runaway = Some(end);
                                         break;
                                     }
@@ -4098,8 +4135,9 @@ async fn forward_routed(
                                 match chunk_res {
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
-                                        if let Some(end) =
-                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
+                                        if let Some(end) = runaway
+                                            .as_mut()
+                                            .and_then(|guard| guard.end_event(&chunk))
                                         {
                                             if sf_mode != crate::session_filter::FilterMode::Off {
                                                 crate::session_filter::mark_fold_sticky(
@@ -4298,8 +4336,8 @@ async fn forward_routed(
                         let state_bg = state.clone();
                         let pid_bg = cand_pid.clone();
                         let mut runaway = (clean_sub
-                                .trim_end_matches('/')
-                                .eq_ignore_ascii_case("responses")
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case("responses")
                             && matches!(bridge_mode, BridgeMode::None))
                         .then(ReasoningLoopGuard::default);
                         let sf_key_bg = sf_session_key.clone();
@@ -4321,8 +4359,9 @@ async fn forward_routed(
                                 match chunk_res {
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
-                                        if let Some(end) =
-                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
+                                        if let Some(end) = runaway
+                                            .as_mut()
+                                            .and_then(|guard| guard.end_event(&chunk))
                                         {
                                             if sf_mode != crate::session_filter::FilterMode::Off {
                                                 crate::session_filter::mark_fold_sticky(
@@ -4877,7 +4916,14 @@ mod forwarding_policy_tests {
     #[test]
     fn rebuilds_auth_using_only_the_selected_provider() {
         let mut input = HeaderMap::new();
-        for name in ["authorization","x-api-key","x-goog-api-key","cookie","proxy-authorization","chatgpt-account-id"] {
+        for name in [
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "cookie",
+            "proxy-authorization",
+            "chatgpt-account-id",
+        ] {
             input.insert(name, HeaderValue::from_static("local-client-only"));
         }
         input.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
@@ -4886,19 +4932,28 @@ mod forwarding_policy_tests {
         assert_eq!(out["user-agent"], "fixture-desktop/1");
         assert!(!out.values().any(|v| v == "local-client-only"));
         input.remove("authorization");
-        assert_eq!(build_upstream_headers(&input, "chosen")["x-api-key"], "chosen");
+        assert_eq!(
+            build_upstream_headers(&input, "chosen")["x-api-key"],
+            "chosen"
+        );
     }
 
     #[test]
     fn explicit_ua_wins_over_compat_and_legacy_headers_for_this_provider_only() {
-        let mut entry: ProviderEntry = serde_json::from_value(json!({"name":"test","base_url":"https://relay.example/v1",
-            "user_agent":"fixture-harness/2", "extra_headers":{"user-agent":"legacy/1"}})).unwrap();
+        let mut entry: ProviderEntry =
+            serde_json::from_value(json!({"name":"test","base_url":"https://relay.example/v1",
+            "user_agent":"fixture-harness/2", "extra_headers":{"user-agent":"legacy/1"}}))
+            .unwrap();
         let mut h = HeaderMap::new();
         h.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
         apply_anthropic_compat_headers(&mut h, "test", "messages", &entry.base_url, "test");
         apply_provider_headers(&mut h, &entry, &entry.base_url);
         assert_eq!(h["user-agent"], "fixture-harness/2");
-        assert_eq!(crate::probe::relay_headers(&entry, "https://relay.example/v1/messages", "test", false)["user-agent"], "fixture-harness/2");
+        assert_eq!(
+            crate::probe::relay_headers(&entry, "https://relay.example/v1/messages", "test", false)
+                ["user-agent"],
+            "fixture-harness/2"
+        );
         entry.user_agent.clear();
         apply_provider_headers(&mut h, &entry, &entry.base_url);
         assert_eq!(h["user-agent"], "legacy/1");

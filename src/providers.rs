@@ -166,10 +166,7 @@ pub const BUILTIN_PROVIDERS: &[BuiltinProvider] = &[
         accent: "#22C55E",
         default_key: "",
         default_model: "gpt-6.3-astra:free",
-        headers: &[
-            ("X-ExosAI-Client", "codex"),
-            ("X-ExosAI-Free-Only", "true"),
-        ],
+        headers: &[("X-ExosAI-Client", "codex"), ("X-ExosAI-Free-Only", "true")],
     },
     BuiltinProvider {
         id: "fxqidian",

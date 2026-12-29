@@ -15,8 +15,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -208,7 +207,9 @@ fn read_manifest_limited(path: &Path, limit: u64) -> Option<String> {
     let file = fs::File::open(path).ok()?;
     let mut raw = String::new();
     use std::io::Read;
-    file.take(limit.saturating_add(1)).read_to_string(&mut raw).ok()?;
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut raw)
+        .ok()?;
     (raw.len() as u64 <= limit).then_some(raw)
 }
 
@@ -231,7 +232,9 @@ fn validate_command(argv: &[String]) -> Result<(), String> {
         return Err("Each platform command needs between 1 and 64 arguments.".into());
     }
     if !argv.iter().all(|arg| valid_token(arg)) {
-        return Err("Command arguments must be non-empty, at most 1024 bytes and printable.".into());
+        return Err(
+            "Command arguments must be non-empty, at most 1024 bytes and printable.".into(),
+        );
     }
     Ok(())
 }
@@ -245,7 +248,10 @@ fn load_manifest(dir: &Path, raw: &str) -> Result<LoadedPlugin, String> {
     if manifest.name.trim().is_empty() || manifest.name.len() > 120 {
         return Err("Plugin name is required and must be at most 120 bytes.".into());
     }
-    if manifest.version.len() > 64 || manifest.author.len() > 120 || manifest.description.len() > 2000 {
+    if manifest.version.len() > 64
+        || manifest.author.len() > 120
+        || manifest.description.len() > 2000
+    {
         return Err("Plugin metadata is too long.".into());
     }
     if manifest.capabilities.len() > 32 || manifest.capabilities.iter().any(|c| !valid_token(c)) {
@@ -268,7 +274,11 @@ fn load_manifest(dir: &Path, raw: &str) -> Result<LoadedPlugin, String> {
             return Err(format!("Duplicate action id '{}'.", action.id));
         }
     }
-    for argv in [&manifest.commands.windows, &manifest.commands.linux, &manifest.commands.macos] {
+    for argv in [
+        &manifest.commands.windows,
+        &manifest.commands.linux,
+        &manifest.commands.macos,
+    ] {
         if !argv.is_empty() {
             validate_command(argv)?;
         }
@@ -278,7 +288,10 @@ fn load_manifest(dir: &Path, raw: &str) -> Result<LoadedPlugin, String> {
         return Err("At most 64 routes are allowed per plugin.".into());
     }
     for route in &manifest.routes {
-        if route.provider.as_deref().is_none_or(|s| s.trim().is_empty())
+        if route
+            .provider
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
             && route.provider_capture.is_none()
         {
             return Err("Each route needs a provider or provider_capture.".into());
@@ -296,7 +309,11 @@ fn load_manifest(dir: &Path, raw: &str) -> Result<LoadedPlugin, String> {
         {
             return Err("Route capture group does not exist in model_regex.".into());
         }
-        if route.path_prefix.as_deref().is_some_and(|p| p.len() > 256 || p.chars().any(char::is_control)) {
+        if route
+            .path_prefix
+            .as_deref()
+            .is_some_and(|p| p.len() > 256 || p.chars().any(char::is_control))
+        {
             return Err("Route path_prefix is invalid.".into());
         }
         routes.push(CompiledRoute {
@@ -323,12 +340,21 @@ pub struct RouteDecision {
 }
 
 impl Catalog {
-    pub fn route_decision(&self, cfg: &ProxyConfig, model: &str, path: &str) -> Option<RouteDecision> {
+    pub fn route_decision(
+        &self,
+        cfg: &ProxyConfig,
+        model: &str,
+        path: &str,
+    ) -> Option<RouteDecision> {
         if !cfg.plugins.enabled {
             return None;
         }
         for plugin in &self.plugins {
-            if cfg.plugins.disabled.iter().any(|s| s == &plugin.manifest.slug)
+            if cfg
+                .plugins
+                .disabled
+                .iter()
+                .any(|s| s == &plugin.manifest.slug)
                 || !plugin.manifest.capabilities.iter().any(|c| c == CAP_ROUTE)
             {
                 continue;
@@ -363,21 +389,35 @@ impl Catalog {
                     .model_capture
                     .and_then(|i| captures.get(i).map(|m| m.as_str().trim().to_owned()))
                     .filter(|m| !m.is_empty());
-                return Some(RouteDecision { slug: plugin.manifest.slug.clone(), provider, model });
+                return Some(RouteDecision {
+                    slug: plugin.manifest.slug.clone(),
+                    provider,
+                    model,
+                });
             }
         }
         None
     }
 }
 
-pub fn route_silent(state: &AppState, cfg: &ProxyConfig, model: &str, path: &str) -> Option<RouteDecision> {
+pub fn route_silent(
+    state: &AppState,
+    cfg: &ProxyConfig,
+    model: &str,
+    path: &str,
+) -> Option<RouteDecision> {
     let Ok(catalog) = state.plugins.lock() else {
         return None;
     };
     catalog.route_decision(cfg, model, path)
 }
 
-pub fn route(state: &AppState, cfg: &ProxyConfig, model: &str, path: &str) -> Option<RouteDecision> {
+pub fn route(
+    state: &AppState,
+    cfg: &ProxyConfig,
+    model: &str,
+    path: &str,
+) -> Option<RouteDecision> {
     let decision = route_silent(state, cfg, model, path)?;
     trace_line(format!(
         "PLUGIN_ROUTE      | slug={:<18} | provider={} model={}",
@@ -497,17 +537,30 @@ pub async fn run_action(state: Arc<AppState>, req: ActionReq) -> Result<Value, S
         return Err("Enable local plugins first.".into());
     }
     let (plugin, action) = {
-        let catalog = state.plugins.lock().map_err(|_| "Plugin catalog unavailable.")?;
+        let catalog = state
+            .plugins
+            .lock()
+            .map_err(|_| "Plugin catalog unavailable.")?;
         let plugin = catalog
             .plugins
             .iter()
             .find(|p| p.manifest.slug == req.slug)
             .cloned()
             .ok_or("Plugin not found.")?;
-        if cfg.plugins.disabled.iter().any(|s| s == &plugin.manifest.slug) {
+        if cfg
+            .plugins
+            .disabled
+            .iter()
+            .any(|s| s == &plugin.manifest.slug)
+        {
             return Err("This plugin is disabled.".into());
         }
-        if !plugin.manifest.capabilities.iter().any(|c| c == CAP_ACTIONS) {
+        if !plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c == CAP_ACTIONS)
+        {
             return Err("This plugin does not declare the actions capability.".into());
         }
         let action = plugin
@@ -529,7 +582,11 @@ pub async fn run_action(state: Arc<AppState>, req: ActionReq) -> Result<Value, S
         &plugin.manifest.slug,
         argv,
         payload,
-        plugin.manifest.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).clamp(100, MAX_TIMEOUT_MS),
+        plugin
+            .manifest
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(100, MAX_TIMEOUT_MS),
     )
     .await?;
     Ok(value)
@@ -625,8 +682,18 @@ fn safe_env(cmd: &mut Command) {
     // environment needed to start the platform shell and locate the plugin.
     #[cfg(windows)]
     for key in [
-        "PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP",
-        "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
     ] {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
@@ -649,7 +716,10 @@ async fn read_limited<R: AsyncRead + Unpin>(mut reader: R) -> io::Result<Vec<u8>
             break;
         }
         if out.len() + n > MAX_COMMAND_OUTPUT {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "plugin output exceeds 1 MiB"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "plugin output exceeds 1 MiB",
+            ));
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -672,9 +742,10 @@ async fn run_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     safe_env(&mut cmd);
-    cmd.env("EXO_PLUGIN_SLUG", slug)
-        .env("EXO_PLUGIN_DIR", dir);
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start plugin command: {e}"))?;
+    cmd.env("EXO_PLUGIN_SLUG", slug).env("EXO_PLUGIN_DIR", dir);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start plugin command: {e}"))?;
     let payload = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -709,7 +780,10 @@ async fn run_command(
         .map_err(|e| format!("Plugin command failed: {e}"))?;
     if !status.success() {
         let message = String::from_utf8_lossy(&err);
-        return Err(format!("Plugin command exited with {status}: {}", message.trim()));
+        return Err(format!(
+            "Plugin command exited with {status}: {}",
+            message.trim()
+        ));
     }
     let text = String::from_utf8(out).map_err(|_| "Plugin output is not UTF-8.")?;
     let text = text.trim();
@@ -758,21 +832,31 @@ mod tests {
             }))
             .unwrap(),
         );
-        let catalog = Catalog { plugins: vec![plugin], errors: vec![] };
+        let catalog = Catalog {
+            plugins: vec![plugin],
+            errors: vec![],
+        };
         assert_eq!(
             catalog.route_decision(&cfg, "demo-route/relay/gpt-5", "responses"),
             Some(RouteDecision {
-                slug: "demo-route".into(), provider: "relay".into(), model: Some("gpt-5".into())
+                slug: "demo-route".into(),
+                provider: "relay".into(),
+                model: Some("gpt-5".into())
             })
         );
-        assert!(catalog.route_decision(&cfg, "other-model", "responses").is_none());
+        assert!(catalog
+            .route_decision(&cfg, "other-model", "responses")
+            .is_none());
         cfg.plugins.disabled.push("demo-route".into());
-        assert!(catalog.route_decision(&cfg, "demo-route/relay/gpt-5", "responses").is_none());
+        assert!(catalog
+            .route_decision(&cfg, "demo-route/relay/gpt-5", "responses")
+            .is_none());
     }
 
     #[test]
     fn invalid_manifest_is_reported_without_loading_a_plugin() {
-        let dir = std::env::temp_dir().join(format!("exo-plugin-invalid-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("exo-plugin-invalid-test-{}", uuid::Uuid::new_v4()));
         let plugin_dir = dir.join("bad");
         fs::create_dir_all(&plugin_dir).unwrap();
         fs::write(
@@ -806,14 +890,11 @@ mod tests {
             .expect("sample plugin should load");
         assert!(sample.manifest.capabilities.iter().any(|c| c == CAP_ROUTE));
         let dir = sample.dir.clone();
-        let argv: Vec<String> = sample
-            .manifest
-            .commands
-            .current()
-            .iter()
-            .cloned()
-            .collect();
-        assert!(!argv.is_empty(), "sample plugin needs a command for this OS");
+        let argv: Vec<String> = sample.manifest.commands.current().iter().cloned().collect();
+        assert!(
+            !argv.is_empty(),
+            "sample plugin needs a command for this OS"
+        );
         let result = run_command(
             &dir,
             "demo-router-telemetry",
@@ -845,8 +926,20 @@ mod tests {
                 if let Ok(entries) = std::fs::read_dir(&apps) {
                     let mut candidates: Vec<PathBuf> = entries
                         .flatten()
-                        .filter(|entry| entry.file_name().to_string_lossy().starts_with("OpenAI.CodexPrimaryRuntime."))
-                        .map(|entry| entry.path().join("dependencies").join("node").join("bin").join("node.exe"))
+                        .filter(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("OpenAI.CodexPrimaryRuntime.")
+                        })
+                        .map(|entry| {
+                            entry
+                                .path()
+                                .join("dependencies")
+                                .join("node")
+                                .join("bin")
+                                .join("node.exe")
+                        })
                         .filter(|path| path.is_file())
                         .collect();
                     candidates.sort();
@@ -859,14 +952,24 @@ mod tests {
         None
     }
 
-    fn test_plugin_with_action(slug: &str, caps: &[&str], scope: &str) -> (LoadedPlugin, ActionDecl) {
+    fn test_plugin_with_action(
+        slug: &str,
+        caps: &[&str],
+        scope: &str,
+    ) -> (LoadedPlugin, ActionDecl) {
         let plugin = manifest(
             Path::new("."),
             &format!(
                 r#"{{"slug":"{slug}","name":"Test","capabilities":{caps:?},"actions":[{{"id":"run","name":"Run","scope":"{scope}"}}]}}"#
             ),
         );
-        let action = plugin.manifest.actions.iter().find(|a| a.id == "run").cloned().unwrap();
+        let action = plugin
+            .manifest
+            .actions
+            .iter()
+            .find(|a| a.id == "run")
+            .cloned()
+            .unwrap();
         (plugin, action)
     }
 
@@ -874,11 +977,23 @@ mod tests {
     fn oauth_accounts_only_attach_to_provider_quota_actions() {
         let mut cfg = ProxyConfig::default();
         cfg.providers.clear();
-        cfg.sessions.test_insert(crate::auth_import::CODEX, "slot-codex", "synthetic-codex-token", Some("acct-1"));
-        cfg.sessions.test_insert(crate::auth_import::ANTHROPIC, "slot-claude", "synthetic-claude-token", None);
-        cfg.sessions.test_insert("openai-session", "slot-api", "synthetic-api-key", None);
+        cfg.sessions.test_insert(
+            crate::auth_import::CODEX,
+            "slot-codex",
+            "synthetic-codex-token",
+            Some("acct-1"),
+        );
+        cfg.sessions.test_insert(
+            crate::auth_import::ANTHROPIC,
+            "slot-claude",
+            "synthetic-claude-token",
+            None,
+        );
+        cfg.sessions
+            .test_insert("openai-session", "slot-api", "synthetic-api-key", None);
 
-        let (plugin, provider_action) = test_plugin_with_action("quota-demo", &[CAP_ACTIONS, CAP_QUOTA], "provider");
+        let (plugin, provider_action) =
+            test_plugin_with_action("quota-demo", &[CAP_ACTIONS, CAP_QUOTA], "provider");
         let payload = action_payload(&cfg, &plugin, &provider_action, json!({"dryRun": true}));
         let accounts = payload["context"]["oauth_accounts"].as_array().unwrap();
         assert_eq!(accounts.len(), 2);
@@ -893,11 +1008,13 @@ mod tests {
         }));
         assert!(accounts.iter().all(|a| a["provider"] != "openai-session"));
 
-        let (_, app_action) = test_plugin_with_action("quota-demo", &[CAP_ACTIONS, CAP_QUOTA], "app");
+        let (_, app_action) =
+            test_plugin_with_action("quota-demo", &[CAP_ACTIONS, CAP_QUOTA], "app");
         let app_payload = action_payload(&cfg, &plugin, &app_action, json!({}));
         assert!(app_payload["context"].get("oauth_accounts").is_none());
 
-        let (plain_plugin, plain_action) = test_plugin_with_action("plain-demo", &[CAP_ACTIONS], "provider");
+        let (plain_plugin, plain_action) =
+            test_plugin_with_action("plain-demo", &[CAP_ACTIONS], "provider");
         let plain_payload = action_payload(&cfg, &plain_plugin, &plain_action, json!({}));
         assert!(plain_payload["context"].get("oauth_accounts").is_none());
     }
@@ -914,15 +1031,42 @@ mod tests {
                 .find(|p| p.manifest.slug == slug)
                 .unwrap_or_else(|| panic!("{slug} should load"));
             assert!(!plugin.manifest.actions.is_empty(), "{slug} needs actions");
-            assert!(!plugin.manifest.commands.current().is_empty(), "{slug} needs a command for this OS");
+            assert!(
+                !plugin.manifest.commands.current().is_empty(),
+                "{slug} needs a command for this OS"
+            );
         }
-        let quota = catalog.plugins.iter().find(|p| p.manifest.slug == "oauth-quota").unwrap();
+        let quota = catalog
+            .plugins
+            .iter()
+            .find(|p| p.manifest.slug == "oauth-quota")
+            .unwrap();
         assert!(quota.manifest.capabilities.iter().any(|c| c == CAP_QUOTA));
-        assert!(quota.manifest.actions.iter().any(|a| a.id == "quota" && a.scope == "provider"));
-        assert!(quota.manifest.actions.iter().any(|a| a.id == "explain" && a.scope == "app"));
-        let themer = catalog.plugins.iter().find(|p| p.manifest.slug == "harness-themer").unwrap();
-        assert!(themer.manifest.actions.iter().any(|a| a.id == "apply" && a.scope == "harness"));
-        assert!(themer.manifest.actions.iter().any(|a| a.id == "preview" && a.scope == "app"));
+        assert!(quota
+            .manifest
+            .actions
+            .iter()
+            .any(|a| a.id == "quota" && a.scope == "provider"));
+        assert!(quota
+            .manifest
+            .actions
+            .iter()
+            .any(|a| a.id == "explain" && a.scope == "app"));
+        let themer = catalog
+            .plugins
+            .iter()
+            .find(|p| p.manifest.slug == "harness-themer")
+            .unwrap();
+        assert!(themer
+            .manifest
+            .actions
+            .iter()
+            .any(|a| a.id == "apply" && a.scope == "harness"));
+        assert!(themer
+            .manifest
+            .actions
+            .iter()
+            .any(|a| a.id == "preview" && a.scope == "app"));
     }
 
     #[tokio::test]
@@ -936,13 +1080,25 @@ mod tests {
         let suites = [
             repo_plugins.join("oauth-quota").join("quota.test.mjs"),
             repo_plugins.join("harness-themer").join("themer.test.mjs"),
-            repo_plugins.join("harness-themer").join("themer.gui.test.mjs"),
+            repo_plugins
+                .join("harness-themer")
+                .join("themer.gui.test.mjs"),
         ];
         for suite in suites {
-            let argv = vec![node.clone(), "--test".into(), suite.to_string_lossy().into_owned()];
-            let result = run_command(&repo_plugins, "demo-node-tests", &argv, json!({}), MAX_TIMEOUT_MS)
-                .await
-                .unwrap_or_else(|error| panic!("{suite:?}: {error}"));
+            let argv = vec![
+                node.clone(),
+                "--test".into(),
+                suite.to_string_lossy().into_owned(),
+            ];
+            let result = run_command(
+                &repo_plugins,
+                "demo-node-tests",
+                &argv,
+                json!({}),
+                MAX_TIMEOUT_MS,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{suite:?}: {error}"));
             assert_eq!(result["ok"], true, "{suite:?}: {result}");
         }
     }

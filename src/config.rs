@@ -32,7 +32,10 @@ fn active_addr() -> std::net::SocketAddr {
 }
 
 pub fn listener_is_loopback() -> bool {
-    ACTIVE_ADDR.get_or_init(crate::endpoint::preferred).ip().is_loopback()
+    ACTIVE_ADDR
+        .get_or_init(crate::endpoint::preferred)
+        .ip()
+        .is_loopback()
 }
 
 pub fn resolved_update_repo(cfg_repo: &str) -> String {
@@ -79,9 +82,11 @@ pub fn trace_log_path() -> PathBuf {
 }
 
 pub fn codex_config_path() -> PathBuf {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from)
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home_dir().join(".codex")).join("config.toml")
+        .unwrap_or_else(|| home_dir().join(".codex"))
+        .join("config.toml")
 }
 
 pub fn codex_backup_path() -> PathBuf {
@@ -628,7 +633,9 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&tmp).map_err(|e| format!("create temp file failed: {e}"))?;
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp file failed: {e}"))?;
     let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = written {
@@ -1045,8 +1052,7 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
             let body = format_xdg_desktop_entry(&exe);
             atomic_write_file(&path, body.as_bytes())?;
         } else if path.exists() {
-            fs::remove_file(&path)
-                .map_err(|e| format!("remove autostart entry failed: {}", e))?;
+            fs::remove_file(&path).map_err(|e| format!("remove autostart entry failed: {}", e))?;
         }
         Ok(())
     }
@@ -1141,7 +1147,8 @@ mod first_launch_tests {
         cfg.onboarding_seen = true;
         assert!(!cfg.mascot_hidden());
         cfg.hide_mascot = true;
-        let after: ProxyConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        let after: ProxyConfig =
+            serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
         assert!(after.mascot_hidden());
     }
 
@@ -1152,8 +1159,14 @@ mod first_launch_tests {
         assert!(!is_valid_env_name("BAD;rm"));
 
         let mut map = BTreeMap::new();
-        map.insert("OPENAI_BASE_URL".to_string(), "http://127.0.0.1:8791/v1".to_string());
-        map.insert("CUSTOM_NOTE".to_string(), "user's $HOME \"test\"".to_string());
+        map.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "http://127.0.0.1:8791/v1".to_string(),
+        );
+        map.insert(
+            "CUSTOM_NOTE".to_string(),
+            "user's $HOME \"test\"".to_string(),
+        );
         let sh = render_env_sh(&map);
         let parsed = parse_env_sh(&sh);
         assert_eq!(parsed, map);

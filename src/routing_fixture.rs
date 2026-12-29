@@ -232,18 +232,23 @@ async fn exercise() {
         cfg.external_cache_enabled = true;
         cfg.privacy_filter_enabled = false;
     });
-    let replay = || request(
-        "r",
-        "responses",
-        "/v1/responses",
-        json!({"model":"cache-me","input":"hello"}),
-    );
+    let replay = || {
+        request(
+            "r",
+            "responses",
+            "/v1/responses",
+            json!({"model":"cache-me","input":"hello"}),
+        )
+    };
     for expected in ["MISS", "HIT"] {
         let res = replay().await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()["x-exo-cache"], expected);
         let data = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["model"], "cache-me");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap()["model"],
+            "cache-me"
+        );
     }
     state.update_config(|cfg| cfg.blocked_models.push("cache-me".into()));
     assert_eq!(replay().await.status(), StatusCode::BAD_REQUEST);
@@ -453,13 +458,21 @@ async fn check_session_filter_e2e() {
     // Case A: Gzip-compressed 120-step autonomous Codex request (single user prompt + 120 custom_tool_calls!)
     // Must decompress at wire::serve, proactively compact below 100 turns, and return HTTP 200!
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(make_autonomous_codex("sess_120_gz", 120).to_string().as_bytes())
-        .unwrap();
+    enc.write_all(
+        make_autonomous_codex("sess_120_gz", 120)
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
     let gz_body = Bytes::from(enc.finish().unwrap());
     let mut gz_hdrs = HeaderMap::new();
     gz_hdrs.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
     let res1 = send_raw(gz_hdrs, gz_body).await;
-    assert_eq!(res1.status(), StatusCode::OK, "gzip 120-step Codex session must silently compact to HTTP 200");
+    assert_eq!(
+        res1.status(),
+        StatusCode::OK,
+        "gzip 120-step Codex session must silently compact to HTTP 200"
+    );
     let body1 = to_bytes(res1.into_body(), 1 << 18).await.unwrap();
     assert!(String::from_utf8_lossy(&body1).contains("response.completed"));
     assert!(state.turns_folded.load(Ordering::Relaxed) >= 1);
@@ -513,7 +526,11 @@ async fn check_session_filter_e2e() {
         ]
     });
     let res_dec = send(enc_req).await;
-    assert_eq!(res_dec.status(), StatusCode::OK, "undecryptable amsg/reasoning encrypted_content must auto-repair");
+    assert_eq!(
+        res_dec.status(),
+        StatusCode::OK,
+        "undecryptable amsg/reasoning encrypted_content must auto-repair"
+    );
     assert!(state.decrypt_repairs.load(Ordering::Relaxed) >= 1);
 
     // Case E: Pirten cumulative session cap -> valid RFC 9562 UUIDv7 rotation across body + headers -> HTTP 200!
@@ -526,13 +543,29 @@ async fn check_session_filter_e2e() {
     let mut cap_hdrs = HeaderMap::new();
     cap_hdrs.insert("x-codex-session-id", "capped_session_orig".parse().unwrap());
     let res_rot = send_raw(cap_hdrs, Bytes::from(cap_req.to_string())).await;
-    assert_eq!(res_rot.status(), StatusCode::OK, "capped session must auto-rotate UUIDv7 alias");
+    assert_eq!(
+        res_rot.status(),
+        StatusCode::OK,
+        "capped session must auto-rotate UUIDv7 alias"
+    );
     assert!(state.session_rotations.load(Ordering::Relaxed) >= 1);
     {
         let hdrs = seen_rotated_hdrs.lock().unwrap();
-        assert_eq!(hdrs.len(), 1, "x-codex-session-id must rotate in sync with prompt_cache_key");
-        assert_eq!(hdrs[0].len(), 36, "rotated alias must be valid 36-char UUIDv7");
-        assert_eq!(hdrs[0].as_bytes()[14], b'7', "rotated alias must be RFC 9562 UUIDv7");
+        assert_eq!(
+            hdrs.len(),
+            1,
+            "x-codex-session-id must rotate in sync with prompt_cache_key"
+        );
+        assert_eq!(
+            hdrs[0].len(),
+            36,
+            "rotated alias must be valid 36-char UUIDv7"
+        );
+        assert_eq!(
+            hdrs[0].as_bytes()[14],
+            b'7',
+            "rotated alias must be RFC 9562 UUIDv7"
+        );
     }
 
     server.abort();

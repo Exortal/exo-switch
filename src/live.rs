@@ -1230,7 +1230,10 @@ mod tests {
         data["provider"]["exoproxy"] = json!({"options": {"baseURL": url("legacy")}});
         assert_eq!(opencode_route(&data.to_string()).as_deref(), Some("legacy"));
         data["providers"] = json!({"exoproxy": {"settings": {"baseURL": url("current")}}});
-        assert_eq!(opencode_route(&data.to_string()).as_deref(), Some("current"));
+        assert_eq!(
+            opencode_route(&data.to_string()).as_deref(),
+            Some("current")
+        );
     }
 
     #[test]

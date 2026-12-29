@@ -141,10 +141,8 @@ pub fn decode_inbound_body(headers: &axum::http::HeaderMap, raw: &Bytes) -> Opti
                 }
             }
             "br" | "brotli" => {
-                let dec = brotli_decompressor::Decompressor::new(
-                    std::io::Cursor::new(&current),
-                    4096,
-                );
+                let dec =
+                    brotli_decompressor::Decompressor::new(std::io::Cursor::new(&current), 4096);
                 read_capped(dec, &mut out, MAX_DECODED_BODY_BYTES)
             }
             _ => return None,
@@ -477,17 +475,20 @@ pub fn preflight(
         if let Some(sk) = session_key {
             if let Ok(mut st) = store().lock() {
                 st.prune_if_needed();
-                let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-                    decrypt_repair_sticky: false,
-                    folded_boundary: 0,
-                    last_total_steps: 0,
-                    observed_dual_limit: None,
-                    sticky_keep: None,
-                    alias_epoch: 0,
-                    epoch_requests: 0,
-                    alias_value: String::new(),
-                    touched: Instant::now(),
-                });
+                let entry = st
+                    .sessions
+                    .entry(sk.to_string())
+                    .or_insert_with(|| SessionState {
+                        decrypt_repair_sticky: false,
+                        folded_boundary: 0,
+                        last_total_steps: 0,
+                        observed_dual_limit: None,
+                        sticky_keep: None,
+                        alias_epoch: 0,
+                        epoch_requests: 0,
+                        alias_value: String::new(),
+                        touched: Instant::now(),
+                    });
                 entry.touched = Instant::now();
                 entry.epoch_requests = entry.epoch_requests.saturating_add(1);
                 let mut rotated = false;
@@ -697,11 +698,7 @@ pub fn apply_session_alias_to_headers(headers: &mut reqwest::header::HeaderMap, 
     }
 }
 
-fn apply_session_alias_to_body(
-    body: Bytes,
-    alias: &str,
-    include_prompt_cache_key: bool,
-) -> Bytes {
+fn apply_session_alias_to_body(body: Bytes, alias: &str, include_prompt_cache_key: bool) -> Bytes {
     let Ok(mut val) = serde_json::from_slice::<Value>(&body) else {
         return body;
     };
@@ -742,17 +739,20 @@ pub fn rotate_session_alias(session_key: Option<&str>, body: &Bytes) -> Option<(
     let sk = session_key.unwrap_or("anon");
     let alias = if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: false,
-            folded_boundary: 0,
-            last_total_steps: 0,
-            observed_dual_limit: None,
-            sticky_keep: None,
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: false,
+                folded_boundary: 0,
+                last_total_steps: 0,
+                observed_dual_limit: None,
+                sticky_keep: None,
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         entry.touched = Instant::now();
         entry.alias_epoch = entry.alias_epoch.saturating_add(1);
         entry.epoch_requests = 1;
@@ -779,17 +779,20 @@ pub fn mark_decrypt_sticky(session_key: Option<&str>) {
     let Some(sk) = session_key else { return };
     if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: true,
-            folded_boundary: 0,
-            last_total_steps: 0,
-            observed_dual_limit: None,
-            sticky_keep: None,
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: true,
+                folded_boundary: 0,
+                last_total_steps: 0,
+                observed_dual_limit: None,
+                sticky_keep: None,
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         entry.decrypt_repair_sticky = true;
         entry.touched = Instant::now();
     }
@@ -799,17 +802,20 @@ fn set_folded_boundary(session_key: Option<&str>, boundary: usize) {
     let Some(sk) = session_key else { return };
     if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: false,
-            folded_boundary: boundary,
-            last_total_steps: 0,
-            observed_dual_limit: None,
-            sticky_keep: None,
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: false,
+                folded_boundary: boundary,
+                last_total_steps: 0,
+                observed_dual_limit: None,
+                sticky_keep: None,
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         if boundary > entry.folded_boundary {
             entry.folded_boundary = boundary;
         }
@@ -828,23 +834,28 @@ pub fn mark_fold_sticky(
 ) {
     let Some(sk) = session_key else { return };
     let learned_limit = if observed_dual_before > 12 {
-        observed_dual_before.saturating_sub(5).clamp(24, DEFAULT_AUTO_PROACTIVE_DUAL)
+        observed_dual_before
+            .saturating_sub(5)
+            .clamp(24, DEFAULT_AUTO_PROACTIVE_DUAL)
     } else {
         DEFAULT_AUTO_PROACTIVE_DUAL
     };
     if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: false,
-            folded_boundary: new_boundary,
-            last_total_steps: 0,
-            observed_dual_limit: Some(learned_limit),
-            sticky_keep: Some(keep_recent),
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: false,
+                folded_boundary: new_boundary,
+                last_total_steps: 0,
+                observed_dual_limit: Some(learned_limit),
+                sticky_keep: Some(keep_recent),
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         entry.sticky_keep = Some(match entry.sticky_keep {
             Some(prev) => prev.min(keep_recent),
             None => keep_recent,
@@ -1370,10 +1381,7 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
     let head_n = (max_chars * 2) / 3;
     let tail_n = max_chars.saturating_sub(head_n);
     let head: String = s.chars().take(head_n).collect();
-    let tail: String = s
-        .chars()
-        .skip(char_count.saturating_sub(tail_n))
-        .collect();
+    let tail: String = s.chars().skip(char_count.saturating_sub(tail_n)).collect();
     let omitted = char_count.saturating_sub(head_n + tail_n);
     format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
 }
@@ -1469,8 +1477,13 @@ fn render_turn_to_transcript(
                     truncate_middle(args, MAX_TOOL_ARGS_SNIPPET)
                 ));
             }
-            "custom_tool_call" | "local_shell_call" | "shell_call" | "apply_patch_call"
-            | "computer_call" | "mcp_call" | "mcp_approval_request" => {
+            "custom_tool_call"
+            | "local_shell_call"
+            | "shell_call"
+            | "apply_patch_call"
+            | "computer_call"
+            | "mcp_call"
+            | "mcp_approval_request" => {
                 let name = item
                     .get("name")
                     .or_else(|| item.get("server_label"))
@@ -1492,10 +1505,9 @@ fn render_turn_to_transcript(
                     truncate_middle(&payload, MAX_TOOL_ARGS_SNIPPET)
                 ));
                 if let Some(out) = item.get("output") {
-                    let out_txt = out
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| extract_text_and_attachments(out, is_responses, attachments));
+                    let out_txt = out.as_str().map(str::to_string).unwrap_or_else(|| {
+                        extract_text_and_attachments(out, is_responses, attachments)
+                    });
                     if !out_txt.trim().is_empty() {
                         lines.push(format!(
                             "  <- Output: {}",
@@ -1525,7 +1537,9 @@ fn render_turn_to_transcript(
                     truncate_middle(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
                 ));
             }
-            "web_search_call" | "file_search_call" | "code_interpreter_call"
+            "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
             | "image_generation_call" => {
                 let detail = item
                     .get("action")
@@ -1538,16 +1552,16 @@ fn render_turn_to_transcript(
                 }
             }
             "agent_message" => {
-                let author = item.get("author").and_then(Value::as_str).unwrap_or("agent");
+                let author = item
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent");
                 let txt = item
                     .get("content")
                     .map(|c| extract_text_and_attachments(c, is_responses, attachments))
                     .unwrap_or_default();
                 if !txt.is_empty() {
-                    lines.push(format!(
-                        "[Agent {author}]: {}",
-                        truncate_middle(&txt, 3000)
-                    ));
+                    lines.push(format!("[Agent {author}]: {}", truncate_middle(&txt, 3000)));
                 }
             }
             "reasoning" => {
@@ -1701,7 +1715,15 @@ pub fn fold_body(
     keep_recent: usize,
     maximal: bool,
 ) -> FoldResult {
-    fold_body_with_watermark(body, session_key, dual_trigger, keep_recent, 0, maximal, false)
+    fold_body_with_watermark(
+        body,
+        session_key,
+        dual_trigger,
+        keep_recent,
+        0,
+        maximal,
+        false,
+    )
 }
 
 pub fn fold_body_reactive(
@@ -1710,7 +1732,14 @@ pub fn fold_body_reactive(
     keep_recent: usize,
 ) -> FoldResult {
     let pinned = session_key
-        .and_then(|sk| store().lock().ok()?.sessions.get(sk).map(|s| s.folded_boundary))
+        .and_then(|sk| {
+            store()
+                .lock()
+                .ok()?
+                .sessions
+                .get(sk)
+                .map(|s| s.folded_boundary)
+        })
         .unwrap_or(0);
     fold_body_with_watermark(
         body,
@@ -1826,10 +1855,8 @@ fn fold_body_with_watermark(
 
     // Cache `(transcript, attachments)` together so cache hits are 100% byte-identical
     // AND preserve screenshots from both `content` and tool `output`!
-    let (transcript, mut attachments) = if let Some((t, a)) = store()
-        .lock()
-        .ok()
-        .and_then(|mut s| {
+    let (transcript, mut attachments) = if let Some((t, a)) =
+        store().lock().ok().and_then(|mut s| {
             s.folds.get_mut(&cache_key).map(|e| {
                 e.touched = Instant::now();
                 (e.transcript.clone(), e.attachments.clone())
@@ -2157,28 +2184,36 @@ mod tests {
 
     #[test]
     fn decode_inbound_gzip_body_round_trips() {
-        let original = br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
+        let original =
+            br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(original).unwrap();
         let gz = Bytes::from(enc.finish().unwrap());
         let mut h = axum::http::HeaderMap::new();
-        h.insert(axum::http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        h.insert(
+            axum::http::header::CONTENT_ENCODING,
+            "gzip".parse().unwrap(),
+        );
         let decoded = decode_inbound_body(&h, &gz).expect("gzip should decode");
         assert_eq!(decoded.as_ref(), original);
     }
 
     #[test]
     fn decode_inbound_zstd_body_round_trips() {
-        let original = br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
+        let original =
+            br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
         let zst_frame: &[u8] = &[
             40, 181, 47, 253, 32, 80, 77, 2, 0, 2, 69, 17, 24, 144, 167, 26, 3, 162, 84, 22, 179,
             221, 214, 168, 228, 131, 223, 255, 129, 65, 228, 111, 205, 198, 238, 44, 1, 47, 240,
             54, 133, 241, 77, 185, 73, 9, 30, 107, 178, 54, 158, 71, 233, 14, 128, 111, 91, 201,
-            60, 178, 233, 226, 168, 164, 46, 123, 92, 116, 89, 33, 196, 80, 144, 93, 132, 241,
-            147, 3, 133, 118, 1, 0,
+            60, 178, 233, 226, 168, 164, 46, 123, 92, 116, 89, 33, 196, 80, 144, 93, 132, 241, 147,
+            3, 133, 118, 1, 0,
         ];
         let mut h = axum::http::HeaderMap::new();
-        h.insert(axum::http::header::CONTENT_ENCODING, "zstd".parse().unwrap());
+        h.insert(
+            axum::http::header::CONTENT_ENCODING,
+            "zstd".parse().unwrap(),
+        );
         let decoded = decode_inbound_body(&h, &Bytes::from_static(zst_frame))
             .expect("zstd Codex frame should decode");
         assert_eq!(decoded.as_ref(), original);
@@ -2208,11 +2243,21 @@ mod tests {
         let sk = "p:proactive_watermark";
         let b50 = Bytes::from(make_responses_turns(50).to_string());
         let p1 = preflight(b50, Some(sk), FilterMode::Auto, 0, 20, 0, false);
-        assert!(p1.folded, "Auto mode must proactively compact when dual >= 86");
-        assert!(p1.dual_after < 60, "Post-fold dual={} must be well below 100", p1.dual_after);
+        assert!(
+            p1.folded,
+            "Auto mode must proactively compact when dual >= 86"
+        );
+        assert!(
+            p1.dual_after < 60,
+            "Post-fold dual={} must be well below 100",
+            p1.dual_after
+        );
 
         let v1: Value = serde_json::from_slice(&p1.body).unwrap();
-        let folded_txt_1 = v1["input"][1]["content"][0]["text"].as_str().unwrap().to_string();
+        let folded_txt_1 = v1["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Next 5 turns MUST reuse the EXACT SAME pinned folded watermark -> 100% cache hit!
         for extra in 1..=5 {
@@ -2266,8 +2311,12 @@ mod tests {
         for res in [r1, r2] {
             let v: Value = serde_json::from_slice(&res.body).unwrap();
             let content = v["input"][1]["content"].as_array().unwrap();
-            assert!(content.iter().any(|p| p["image_url"] == "data:image/png;base64,AAAA"));
-            assert!(content.iter().any(|p| p["image_url"] == "data:image/png;base64,BBBB"));
+            assert!(content
+                .iter()
+                .any(|p| p["image_url"] == "data:image/png;base64,AAAA"));
+            assert!(content
+                .iter()
+                .any(|p| p["image_url"] == "data:image/png;base64,BBBB"));
         }
     }
 
@@ -2356,16 +2405,34 @@ mod tests {
             input.push(json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<current_time_reminder>It is 2026-12-26</current_time_reminder>"}]}));
         }
         let body = Bytes::from(json!({"model": "gpt-6.3-astra", "input": input}).to_string());
-        let res = preflight(body, Some("p:single_auto_120"), FilterMode::Auto, 0, 20, 0, false);
-        assert!(res.folded, "Single-prompt 120-step autonomous Codex session MUST proactively compact!");
-        assert!(res.dual_after < 40, "Post-fold dual={} must be well below 100!", res.dual_after);
+        let res = preflight(
+            body,
+            Some("p:single_auto_120"),
+            FilterMode::Auto,
+            0,
+            20,
+            0,
+            false,
+        );
+        assert!(
+            res.folded,
+            "Single-prompt 120-step autonomous Codex session MUST proactively compact!"
+        );
+        assert!(
+            res.dual_after < 40,
+            "Post-fold dual={} must be well below 100!",
+            res.dual_after
+        );
 
         let v: Value = serde_json::from_slice(&res.body).unwrap();
         let arr = v["input"].as_array().unwrap();
         assert_eq!(arr[0]["role"], "developer");
         let folded_txt = arr[1]["content"][0]["text"].as_str().unwrap();
         assert!(folded_txt.contains("Build the entire project end to end"));
-        assert!(!folded_txt.contains("<current_time_reminder>"), "Time reminder spam must be filtered from folded archive");
+        assert!(
+            !folded_txt.contains("<current_time_reminder>"),
+            "Time reminder spam must be filtered from folded archive"
+        );
         // Verify ZERO orphaned tool outputs in the native recent tail
         let mut seen = HashSet::new();
         for item in &arr[2..] {
@@ -2382,16 +2449,37 @@ mod tests {
 
     #[test]
     fn real_world_relay_errors_are_classified_accurately() {
-        assert!(is_turn_or_history_limit_error(400, "当前会话模型已回复 100 轮，达到上限"));
-        assert!(is_turn_or_history_limit_error(200, "session_turn_limit_exceeded: this conversation has reached 100 model turns"));
-        assert!(is_turn_or_history_limit_error(400, "上下文过长，请开启新对话"));
+        assert!(is_turn_or_history_limit_error(
+            400,
+            "当前会话模型已回复 100 轮，达到上限"
+        ));
+        assert!(is_turn_or_history_limit_error(
+            200,
+            "session_turn_limit_exceeded: this conversation has reached 100 model turns"
+        ));
+        assert!(is_turn_or_history_limit_error(
+            400,
+            "上下文过长，请开启新对话"
+        ));
         assert!(is_decrypt_error(400, "the encrypted content for item amsg_123 could not be verified. reason: encrypted content hydration failed"));
-        assert!(is_decrypt_error(200, "invalid_encrypted_content: organization_id did not match"));
-        assert!(is_session_request_limit_error(429, "本会话累计调用已达 100 次上限"));
+        assert!(is_decrypt_error(
+            200,
+            "invalid_encrypted_content: organization_id did not match"
+        ));
+        assert!(is_session_request_limit_error(
+            429,
+            "本会话累计调用已达 100 次上限"
+        ));
         assert!(!is_turn_or_history_limit_error(400, "invalid api key"));
         // B9 regressions: schema errors and standard RPM 429s must NOT false-trigger!
-        assert!(!is_turn_or_history_limit_error(400, "invalid schema in input array at index 2"));
-        assert!(!is_session_request_limit_error(429, "rate_limit_error: request_limit_exceeded per minute"));
+        assert!(!is_turn_or_history_limit_error(
+            400,
+            "invalid schema in input array at index 2"
+        ));
+        assert!(!is_session_request_limit_error(
+            429,
+            "rate_limit_error: request_limit_exceeded per minute"
+        ));
     }
 
     #[test]
@@ -2405,8 +2493,14 @@ mod tests {
             combined_gz.extend(enc.finish().unwrap());
         }
         let mut h = axum::http::HeaderMap::new();
-        h.append(axum::http::header::CONTENT_ENCODING, "identity".parse().unwrap());
-        h.append(axum::http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        h.append(
+            axum::http::header::CONTENT_ENCODING,
+            "identity".parse().unwrap(),
+        );
+        h.append(
+            axum::http::header::CONTENT_ENCODING,
+            "gzip".parse().unwrap(),
+        );
         let decoded = decode_inbound_body(&h, &Bytes::from(combined_gz))
             .expect("multi-member gzip across multiple headers must decode completely");
         assert_eq!(

@@ -191,10 +191,15 @@ impl Guard {
                     Regex::new(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]{12,}").unwrap(),
                 ]);
                 for (index, re) in patterns.iter().enumerate() {
-                    if !(if index == 6 { self.policy.email } else { self.policy.credentials }) { continue; }
-                    let result = re.replace_all(text, |caps: &regex::Captures| {
-                        self.remember(&caps[0])
-                    });
+                    if !(if index == 6 {
+                        self.policy.email
+                    } else {
+                        self.policy.credentials
+                    }) {
+                        continue;
+                    }
+                    let result =
+                        re.replace_all(text, |caps: &regex::Captures| self.remember(&caps[0]));
                     if let std::borrow::Cow::Owned(changed) = result {
                         *text = changed
                     }
@@ -207,7 +212,12 @@ impl Guard {
                             let raw = &c[0];
                             let candidate = raw.trim_end_matches('.');
                             let candidate = match candidate.split_once(':') {
-                                Some((host, port)) if host.parse::<std::net::Ipv4Addr>().is_ok() && port.parse::<u16>().is_ok() => host,
+                                Some((host, port))
+                                    if host.parse::<std::net::Ipv4Addr>().is_ok()
+                                        && port.parse::<u16>().is_ok() =>
+                                {
+                                    host
+                                }
                                 _ => candidate,
                             };
                             if candidate.parse::<std::net::IpAddr>().is_ok() {

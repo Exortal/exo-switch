@@ -326,11 +326,15 @@ impl Sessions {
             value.set_sensitive(true);
             value
         });
-        self.0.entry(pid.to_owned()).or_default().credentials.push(Credential {
-            slot: slot.to_owned(),
-            token,
-            account,
-        });
+        self.0
+            .entry(pid.to_owned())
+            .or_default()
+            .credentials
+            .push(Credential {
+                slot: slot.to_owned(),
+                token,
+                account,
+            });
     }
 }
 
@@ -347,12 +351,11 @@ mod tests {
         sessions.test_insert(API, "d-slot", "synthetic-api-key", None);
         let accounts = sessions.oauth_accounts();
         assert_eq!(
-            accounts.iter().map(|a| (a.provider.as_str(), a.slot.as_str())).collect::<Vec<_>>(),
-            vec![
-                (ANTHROPIC, "c-slot"),
-                (CODEX, "a-slot"),
-                (CODEX, "b-slot"),
-            ]
+            accounts
+                .iter()
+                .map(|a| (a.provider.as_str(), a.slot.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(ANTHROPIC, "c-slot"), (CODEX, "a-slot"), (CODEX, "b-slot"),]
         );
         assert_eq!(accounts[0].access_token, "synthetic-claude");
         assert_eq!(accounts[1].access_token, "synthetic-codex-one");

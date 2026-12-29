@@ -602,7 +602,11 @@ pub async fn test_single_model_raw(
                             .map(|s| s.to_string())
                             .unwrap_or_else(|| e.to_string());
                     }
-                    if let Some(sm) = v.get("model").or_else(|| v.get("modelVersion")).and_then(|x| x.as_str()) {
+                    if let Some(sm) = v
+                        .get("model")
+                        .or_else(|| v.get("modelVersion"))
+                        .and_then(|x| x.as_str())
+                    {
                         served = sm.to_string();
                     }
                 }
@@ -782,10 +786,12 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
 
     // Fallback probe on /responses
     let mut fallback_note = String::new();
-    if !entry.stealth_mode && matches!(
-        m_res.code,
-        200 | 400 | 403 | 404 | 405 | 500 | 502 | 503 | 504
-    ) {
+    if !entry.stealth_mode
+        && matches!(
+            m_res.code,
+            200 | 400 | 403 | 404 | 405 | 500 | 502 | 503 | 504
+        )
+    {
         let pref = if !entry.default_model.is_empty() {
             entry.default_model.clone()
         } else {
@@ -932,7 +938,9 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
 }
 
 pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
-    if crate::anti_luna::blocked(&model, &state.config_snapshot().blocked_models) { return; }
+    if crate::anti_luna::blocked(&model, &state.config_snapshot().blocked_models) {
+        return;
+    }
     let entry = state.config_snapshot().providers.get(&pid).cloned();
     let Some(entry) = entry else { return };
     let api_key = entry

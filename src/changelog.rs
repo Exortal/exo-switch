@@ -39,7 +39,14 @@ fn bundled() -> Vec<Release> {
             let date = head.next()?.to_string();
             let title = head.next()?.to_string();
             let (summary, sections) = parse_notes(body);
-            Some(Release { version, date, title, summary, sections, url: String::new() })
+            Some(Release {
+                version,
+                date,
+                title,
+                summary,
+                sections,
+                url: String::new(),
+            })
         })
         .collect()
 }
@@ -66,7 +73,10 @@ fn parse_notes(body: &str) -> (String, Vec<Section>) {
         }
         if line.starts_with('#') {
             let title = plain(line.trim_start_matches('#'));
-            sections.push(Section { title, items: Vec::new() });
+            sections.push(Section {
+                title,
+                items: Vec::new(),
+            });
             continue;
         }
         let item = if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
@@ -89,7 +99,10 @@ fn parse_notes(body: &str) -> (String, Vec<Section>) {
             continue;
         }
         if sections.is_empty() {
-            sections.push(Section { title: "Changes".into(), items: Vec::new() });
+            sections.push(Section {
+                title: "Changes".into(),
+                items: Vec::new(),
+            });
         }
         if let Some(s) = sections.last_mut().filter(|s| s.items.len() < MAX_ITEMS) {
             s.items.push(item);
@@ -127,7 +140,13 @@ fn from_github(v: &Value) -> Option<Release> {
     {
         return None;
     }
-    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
     let tag = text("tag_name");
     let version = tag.trim_start_matches(['v', 'V']).to_string();
     if version.is_empty() {
@@ -142,7 +161,11 @@ fn from_github(v: &Value) -> Option<Release> {
         String::new()
     };
     Some(Release {
-        title: if name.is_empty() { format!("Version {version}") } else { plain(&name) },
+        title: if name.is_empty() {
+            format!("Version {version}")
+        } else {
+            plain(&name)
+        },
         version,
         date: text("published_at").chars().take(10).collect(),
         summary,
@@ -153,7 +176,9 @@ fn from_github(v: &Value) -> Option<Release> {
 
 async fn fetch(client: &reqwest::Client, repo: &str) -> Result<Vec<Release>, &'static str> {
     let mut req = client
-        .get(format!("https://api.github.com/repos/{repo}/releases?per_page=20"))
+        .get(format!(
+            "https://api.github.com/repos/{repo}/releases?per_page=20"
+        ))
         .timeout(Duration::from_secs(8))
         .header("User-Agent", format!("ExoSwitch/{APP_VERSION}"))
         .header("Accept", "application/vnd.github+json");
@@ -180,7 +205,10 @@ async fn fetch(client: &reqwest::Client, repo: &str) -> Result<Vec<Release>, &'s
 /// adds the link and any release this build doesn't know about.
 fn merge(mut ours: Vec<Release>, theirs: Vec<Release>) -> Vec<Release> {
     for r in theirs {
-        match ours.iter_mut().find(|o| parse_semver(&o.version) == parse_semver(&r.version)) {
+        match ours
+            .iter_mut()
+            .find(|o| parse_semver(&o.version) == parse_semver(&r.version))
+        {
             Some(o) => o.url = r.url,
             None => ours.push(r),
         }
@@ -194,9 +222,11 @@ pub async fn changelog(client: &reqwest::Client, repo: &str, refresh: bool) -> V
     static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
 
-    let hit = cache.lock().ok().and_then(|c| c.clone()).filter(|(r, at, _)| {
-        r == repo && !refresh && at.elapsed() < FRESH_FOR
-    });
+    let hit = cache
+        .lock()
+        .ok()
+        .and_then(|c| c.clone())
+        .filter(|(r, at, _)| r == repo && !refresh && at.elapsed() < FRESH_FOR);
     let (remote, status) = if let Some((_, _, list)) = hit {
         (list, "ok")
     } else if !is_valid_repo_slug(repo) {
@@ -260,10 +290,23 @@ mod tests {
             { "tag_name": "v10.0.0", "draft": true },
             { "tag_name": "v11.0.0-rc.1", "prerelease": true }
         ]);
-        let list = merge(bundled(), gh.as_array().unwrap().iter().filter_map(from_github).collect());
-        assert_eq!((list[0].version.as_str(), list[0].date.as_str()), ("9.0.0", "2027-01-01"));
+        let list = merge(
+            bundled(),
+            gh.as_array()
+                .unwrap()
+                .iter()
+                .filter_map(from_github)
+                .collect(),
+        );
+        assert_eq!(
+            (list[0].version.as_str(), list[0].date.as_str()),
+            ("9.0.0", "2027-01-01")
+        );
         assert_eq!(list[0].url, "");
-        assert_eq!(list[1].url, "https://github.com/Exortal/exo-switch/releases/tag/v2.0.3");
+        assert_eq!(
+            list[1].url,
+            "https://github.com/Exortal/exo-switch/releases/tag/v2.0.3"
+        );
         assert_ne!(list[1].title, "Other title");
         assert_eq!(list.len(), bundled().len() + 1);
     }
