@@ -77,6 +77,12 @@ jobs:
         shell: pwsh
         run: ./scripts/package-windows.ps1
 
+      - name: Compile the installer and verify its version
+        shell: pwsh
+        env:
+          EXO_RUNNER: ${{ runner.environment }}
+        run: ./scripts/build-installer.ps1 -InstallCompilerOnRunner
+
   check-linux:
     name: Build & Test (Linux x64)
     runs-on: ubuntu-22.04

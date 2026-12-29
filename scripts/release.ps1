@@ -27,20 +27,13 @@ Push-Location -LiteralPath $root
 try {
     & "$PSScriptRoot\check-secrets.ps1"
     & "$PSScriptRoot\check-package.ps1"
-    $iscc = "${env:ProgramFiles(x86)}", "$env:ProgramFiles", "$env:LOCALAPPDATA\Programs" |
-        ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'Inno Setup *' -Directory -ErrorAction SilentlyContinue } |
-        ForEach-Object { Join-Path $_.FullName 'ISCC.exe' } |
-        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if (!$iscc) { throw 'Install Inno Setup to build the Windows installer.' }
-
     . "$PSScriptRoot\release-env.ps1" -Package
     cargo build --release --locked --target-dir target
     if ($LASTEXITCODE) { throw 'Backend release build failed.' }
     cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
     if ($LASTEXITCODE) { throw 'Desktop release build failed.' }
     & "$PSScriptRoot\package-windows.ps1"
-    & $iscc /Q "/DAppVersion=$version" installer\ExoSwitch.iss
-    if ($LASTEXITCODE) { throw 'Installer build failed.' }
+    & "$PSScriptRoot\build-installer.ps1"
 
     $artifacts = @("ExoSwitch-Setup-v$version.exe", 'exo-switch.exe', "exo-switch-v$version-windows-x64.zip")
     $sums = foreach ($name in $artifacts) {

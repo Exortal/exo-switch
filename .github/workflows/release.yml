@@ -89,8 +89,11 @@ jobs:
             .
             src-tauri
 
-      - name: Run Rust test suite
-        run: cargo test --locked --all-targets
+      - name: Run locked tests in both workspaces
+        run: |
+          cargo test --locked --all-targets
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build locked Windows executables with remapped source paths
         shell: pwsh
@@ -104,20 +107,11 @@ jobs:
         shell: pwsh
         run: ./scripts/package-windows.ps1
 
-      - name: Build installer
+      - name: Compile the installer and verify its version
         shell: pwsh
-        run: |
-          function Find-Iscc {
-            Get-ChildItem "${env:ProgramFiles(x86)}", "$env:ProgramFiles" -Filter "Inno Setup *" -Directory |
-              ForEach-Object { Join-Path $_.FullName "ISCC.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not (Find-Iscc)) {
-            choco install innosetup --no-progress -y
-            if ($LASTEXITCODE -ne 0) { throw "Could not install Inno Setup" }
-          }
-          $iscc = Find-Iscc
-          & $iscc /Q "/DAppVersion=${{ steps.meta.outputs.version }}" installer\ExoSwitch.iss
-          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+        env:
+          EXO_RUNNER: ${{ runner.environment }}
+        run: ./scripts/build-installer.ps1 -InstallCompilerOnRunner
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -160,6 +154,11 @@ jobs:
           workspaces: |
             .
             src-tauri
+
+      - name: Run locked tests in both workspaces
+        run: |
+          cargo test --locked --all-targets
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build locked Linux executables with remapped source paths
         run: |
@@ -271,7 +270,7 @@ jobs:
 
           ## How to Install / Upgrade
 
-          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). Quit the window and tray before a manual upgrade. The in-app installer needs a recent, signed-in GitHub CLI (gh) to verify the checksum manifest attestation.
+          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). Requires WebView2 and the Microsoft Visual C++ x64 runtime. Quit the window and tray before a manual upgrade. The in-app installer needs a recent, signed-in GitHub CLI (gh) to verify the checksum manifest attestation.
 
           **Linux x64:** Download **`exo-switch-v{ver}-linux-x64.tar.gz`**, extract it, and run `./install-linux.sh` (add `--autostart` for login startup). Requires `webkit2gtk-4.1` and `gtk3` for the desktop window; the `exo-switch` backend also runs headless or in any browser with zero GTK deps.
 

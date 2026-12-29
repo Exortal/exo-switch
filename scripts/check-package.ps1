@@ -21,6 +21,25 @@ $log = Get-Content -Raw -LiteralPath "$root\CHANGELOG.md"
 if ($log -notmatch '(?m)^## v(\d+\.\d+\.\d+) \| \d{4}-\d\d-\d\d \| [^\r\n]+' -or $Matches[1] -ne $version) {
     throw 'The first changelog entry must match both executables.'
 }
+function Test-ProfilePath([byte[]]$Bytes) {
+    $pattern = '(?i)[a-z]:[\\/]users[\\/][^\\/\x00]+[\\/]'
+    if ([Text.Encoding]::ASCII.GetString($Bytes) -match $pattern) { return $true }
+    # Embedded UTF-16LE strings need not start on an even byte offset.
+    foreach ($offset in 0, 1) {
+        if ($Bytes.Length -gt $offset -and
+            [Text.Encoding]::Unicode.GetString($Bytes, $offset, $Bytes.Length - $offset) -match $pattern) {
+            return $true
+        }
+    }
+    return $false
+}
+$sample = 'X:\Users\fixture\source'
+foreach ($case in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode)) {
+    $encoded = $case.GetBytes($sample)
+    if (!(Test-ProfilePath $encoded) -or !(Test-ProfilePath ([byte[]](@(0) + $encoded)))) {
+        throw 'Build path scan did not find the test fixture.'
+    }
+}
 foreach ($exe in @($Backend, $Shell)) {
     if (!$exe) { continue }
     $file = Get-Item -LiteralPath $exe
@@ -29,10 +48,8 @@ foreach ($exe in @($Backend, $Shell)) {
         throw "Wrong file or product version on $($file.Name). Expected $version."
     }
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
-    foreach ($encoding in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode)) {
-        if ($encoding.GetString($bytes) -match '(?i)[a-z]:[\\/]users[\\/][^\\/\x00]+[\\/]') {
-            throw "$($file.Name) contains a Windows profile path. Check build path remapping."
-        }
+    if (Test-ProfilePath $bytes) {
+        throw "$($file.Name) contains a Windows profile path. Check build path remapping."
     }
     Write-Host "Verified $($file.Name) version $version and profile path check."
 }
