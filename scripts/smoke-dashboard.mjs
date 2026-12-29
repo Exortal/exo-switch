@@ -149,6 +149,8 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
     if (byId('ccUsage').checked) throw Error('CC history must be opt-in');
     await importCcSwitchDb();
   })()`);
+  await evaluate("S.turns_folded=70; S.text_truncations=4; S.omitted_attachments=2; SettingsPage.folded()");
+  assert.match(await evaluate("byId('sfStatsBadge').textContent"), /70 steps summarized, 4 text cuts, 2 attachments omitted/);
   const restores = posts.filter(x => x.p === '/_api/import').map(x => x.data);
   assert.deepEqual(restores.map(x => !!x.preview), [true,true,false]);
   assert.ok(restores.every(x => !x.merge));

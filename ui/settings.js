@@ -96,7 +96,11 @@ const SettingsPage = {
   },
 
   folded() {
-    const some = [[S.turns_folded, 'turns shortened'], [S.decrypt_repairs, 'chats repaired'], [S.session_rotations, 'fresh sessions'], [S.auto_compactions, 'summaries']].filter(([n]) => n);
+    const some = [
+      [S.turns_folded, 'steps summarized'], [S.text_truncations, 'text cuts'],
+      [S.omitted_attachments, 'attachments omitted'], [S.decrypt_repairs, 'repairs'],
+      [S.session_rotations, 'fresh sessions'], [S.auto_compactions, 'provider summaries']
+    ].filter(([n]) => n);
     setText(byId('sfStatsBadge'), some.map(([n, what]) => `${n.toLocaleString()} ${what}`).join(', ') || 'Nothing shortened yet');
   },
 

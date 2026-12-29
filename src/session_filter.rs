@@ -166,6 +166,7 @@ fn read_capped<R: Read>(reader: R, out: &mut Vec<u8>, max_bytes: usize) -> bool 
 
 #[derive(Debug, Clone)]
 struct FoldCacheEntry {
+    stats: FoldStats,
     transcript: String,
     attachments: Vec<Value>,
     touched: Instant,
@@ -439,6 +440,7 @@ pub fn measure_body_dual(body: &Bytes) -> usize {
 pub struct PreFlightOutcome {
     pub body: Bytes,
     pub folded: bool,
+    pub fold_stats: FoldStats,
     pub folded_from_items: usize,
     pub folded_to_items: usize,
     pub dual_before: usize,
@@ -522,6 +524,7 @@ pub fn preflight(
     let mut out = PreFlightOutcome {
         body: Bytes::new(),
         folded: false,
+        fold_stats: FoldStats::default(),
         folded_from_items: 0,
         folded_to_items: 0,
         dual_before: 0,
@@ -591,6 +594,7 @@ pub fn preflight(
     if fold_res.changed {
         cur = fold_res.body;
         out.folded = true;
+        out.fold_stats = fold_res.stats;
         out.folded_from_items = fold_res.orig_items;
         out.folded_to_items = fold_res.new_items;
         out.dual_before = fold_res.dual_before;
@@ -1142,8 +1146,7 @@ pub struct FoldResult {
     pub new_items: usize,
     pub dual_before: usize,
     pub dual_after: usize,
-    #[allow(dead_code)]
-    pub folded_turn_count: usize,
+    pub stats: FoldStats,
     pub new_boundary: usize,
 }
 
@@ -1373,23 +1376,36 @@ fn split_into_turns(items: &[Value]) -> (Vec<Value>, Vec<Vec<Value>>) {
     (preamble, steps)
 }
 
-fn truncate_middle(s: &str, max_chars: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count <= max_chars {
-        return s.to_string();
+/// Count work done per submitted archive, including a reused prefix. Count
+/// clipping operations rather than claiming exact reconstruction or token loss.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FoldStats {
+    pub steps: usize,
+    pub truncations: usize,
+    pub omitted_attachments: usize,
+}
+
+impl FoldStats {
+    fn shorten(&mut self, s: &str, max_chars: usize) -> String {
+        let char_count = s.chars().count();
+        if char_count <= max_chars {
+            return s.to_string();
+        }
+        self.truncations += 1;
+        let head_n = (max_chars * 2) / 3;
+        let tail_n = max_chars.saturating_sub(head_n);
+        let head: String = s.chars().take(head_n).collect();
+        let tail: String = s.chars().skip(char_count.saturating_sub(tail_n)).collect();
+        let omitted = char_count.saturating_sub(head_n + tail_n);
+        format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
     }
-    let head_n = (max_chars * 2) / 3;
-    let tail_n = max_chars.saturating_sub(head_n);
-    let head: String = s.chars().take(head_n).collect();
-    let tail: String = s.chars().skip(char_count.saturating_sub(tail_n)).collect();
-    let omitted = char_count.saturating_sub(head_n + tail_n);
-    format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
 }
 
 fn extract_text_and_attachments(
     content: &Value,
     is_responses: bool,
     attachments: &mut Vec<Value>,
+    stats: &mut FoldStats,
 ) -> String {
     if let Some(s) = content.as_str() {
         return s.trim().to_string();
@@ -1412,14 +1428,14 @@ fn extract_text_and_attachments(
             "input_image" | "input_file" | "image_url" | "image" | "document" => {
                 attachments.push(part.clone());
                 if is_responses {
-                    texts.push(format!("[attached {pt} preserved natively]"));
+                    texts.push(format!("[earlier {pt}]"));
                 }
             }
             "tool_use" => {
                 let name = part.get("name").and_then(Value::as_str).unwrap_or("tool");
                 let input = part
                     .get("input")
-                    .map(|v| truncate_middle(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
+                    .map(|v| stats.shorten(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
                     .unwrap_or_default();
                 texts.push(format!("Tool call {name}({input})"));
             }
@@ -1428,13 +1444,14 @@ fn extract_text_and_attachments(
                     .get("content")
                     .map(|v| {
                         if let Some(s) = v.as_str() {
-                            truncate_middle(s, MAX_TOOL_OUTPUT_SNIPPET)
+                            stats.shorten(s, MAX_TOOL_OUTPUT_SNIPPET)
                         } else {
-                            let inner = extract_text_and_attachments(v, is_responses, attachments);
+                            let inner =
+                                extract_text_and_attachments(v, is_responses, attachments, stats);
                             if inner.is_empty() {
-                                truncate_middle(&v.to_string(), MAX_TOOL_OUTPUT_SNIPPET)
+                                stats.shorten(&v.to_string(), MAX_TOOL_OUTPUT_SNIPPET)
                             } else {
-                                truncate_middle(&inner, MAX_TOOL_OUTPUT_SNIPPET)
+                                stats.shorten(&inner, MAX_TOOL_OUTPUT_SNIPPET)
                             }
                         }
                     })
@@ -1459,6 +1476,7 @@ fn render_turn_to_transcript(
     items: &[Value],
     is_responses: bool,
     attachments: &mut Vec<Value>,
+    stats: &mut FoldStats,
 ) -> String {
     let mut lines = Vec::new();
     for item in items {
@@ -1474,7 +1492,7 @@ fn render_turn_to_transcript(
                 let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
                 lines.push(format!(
                     "  -> Call {name}({})",
-                    truncate_middle(args, MAX_TOOL_ARGS_SNIPPET)
+                    stats.shorten(args, MAX_TOOL_ARGS_SNIPPET)
                 ));
             }
             "custom_tool_call"
@@ -1502,16 +1520,16 @@ fn render_turn_to_transcript(
                     .unwrap_or_default();
                 lines.push(format!(
                     "  -> Tool {name}({})",
-                    truncate_middle(&payload, MAX_TOOL_ARGS_SNIPPET)
+                    stats.shorten(&payload, MAX_TOOL_ARGS_SNIPPET)
                 ));
                 if let Some(out) = item.get("output") {
                     let out_txt = out.as_str().map(str::to_string).unwrap_or_else(|| {
-                        extract_text_and_attachments(out, is_responses, attachments)
+                        extract_text_and_attachments(out, is_responses, attachments, stats)
                     });
                     if !out_txt.trim().is_empty() {
                         lines.push(format!(
                             "  <- Output: {}",
-                            truncate_middle(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
+                            stats.shorten(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
                         ));
                     }
                 }
@@ -1523,7 +1541,7 @@ fn render_turn_to_transcript(
                         if let Some(s) = v.as_str() {
                             s.to_string()
                         } else {
-                            extract_text_and_attachments(v, is_responses, attachments)
+                            extract_text_and_attachments(v, is_responses, attachments, stats)
                         }
                     })
                     .or_else(|| {
@@ -1534,7 +1552,7 @@ fn render_turn_to_transcript(
                     .unwrap_or_default();
                 lines.push(format!(
                     "  <- Output: {}",
-                    truncate_middle(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
+                    stats.shorten(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
                 ));
             }
             "web_search_call"
@@ -1545,7 +1563,7 @@ fn render_turn_to_transcript(
                     .get("action")
                     .or_else(|| item.get("queries"))
                     .or_else(|| item.get("code"))
-                    .map(|v| truncate_middle(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
+                    .map(|v| stats.shorten(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
                     .unwrap_or_default();
                 if !detail.is_empty() {
                     lines.push(format!("  -> {item_type}({detail})"));
@@ -1558,10 +1576,10 @@ fn render_turn_to_transcript(
                     .unwrap_or("agent");
                 let txt = item
                     .get("content")
-                    .map(|c| extract_text_and_attachments(c, is_responses, attachments))
+                    .map(|c| extract_text_and_attachments(c, is_responses, attachments, stats))
                     .unwrap_or_default();
                 if !txt.is_empty() {
-                    lines.push(format!("[Agent {author}]: {}", truncate_middle(&txt, 3000)));
+                    lines.push(format!("[Agent {author}]: {}", stats.shorten(&txt, 3000)));
                 }
             }
             "reasoning" => {
@@ -1573,17 +1591,14 @@ fn render_turn_to_transcript(
                         .filter(|t| !t.is_empty())
                         .collect();
                     if !s.is_empty() {
-                        lines.push(format!(
-                            "  Reasoning: {}",
-                            truncate_middle(&s.join(" "), 500)
-                        ));
+                        lines.push(format!("  Reasoning: {}", stats.shorten(&s.join(" "), 500)));
                     }
                 }
             }
             _ => {
                 let content_txt = item
                     .get("content")
-                    .map(|c| extract_text_and_attachments(c, is_responses, attachments))
+                    .map(|c| extract_text_and_attachments(c, is_responses, attachments, stats))
                     .unwrap_or_default();
                 if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {
@@ -1597,7 +1612,7 @@ fn render_turn_to_transcript(
                             .unwrap_or("");
                         lines.push(format!(
                             "  -> Call {name}({})",
-                            truncate_middle(args, MAX_TOOL_ARGS_SNIPPET)
+                            stats.shorten(args, MAX_TOOL_ARGS_SNIPPET)
                         ));
                     }
                 }
@@ -1619,7 +1634,7 @@ fn render_turn_to_transcript(
                         } else {
                             4000
                         };
-                        lines.push(format!("{label}: {}", truncate_middle(&content_txt, cap)));
+                        lines.push(format!("{label}: {}", stats.shorten(&content_txt, cap)));
                     }
                 }
             }
@@ -1768,7 +1783,7 @@ fn fold_body_with_watermark(
         new_items: 0,
         dual_before: 0,
         dual_after: 0,
-        folded_turn_count: 0,
+        stats: FoldStats::default(),
         new_boundary: pinned_boundary,
     };
     let Ok(mut val) = serde_json::from_slice::<Value>(body) else {
@@ -1855,46 +1870,52 @@ fn fold_body_with_watermark(
 
     // Cache `(transcript, attachments)` together so cache hits are 100% byte-identical
     // AND preserve screenshots from both `content` and tool `output`!
-    let (transcript, mut attachments) = if let Some((t, a)) =
+    let (transcript, mut attachments, stats) = if let Some(cached) =
         store().lock().ok().and_then(|mut s| {
             s.folds.get_mut(&cache_key).map(|e| {
                 e.touched = Instant::now();
-                (e.transcript.clone(), e.attachments.clone())
+                (e.transcript.clone(), e.attachments.clone(), e.stats)
             })
         }) {
-        (t, a)
+        cached
     } else {
+        let mut stats = FoldStats {
+            steps: fold_n,
+            ..Default::default()
+        };
         let mut att = Vec::new();
         let mut sections = Vec::with_capacity(folded_steps.len());
         for (i, s) in folded_steps.iter().enumerate() {
-            let rendered = render_turn_to_transcript(i, s, is_responses, &mut att);
+            let rendered = render_turn_to_transcript(i, s, is_responses, &mut att, &mut stats);
             if !rendered.is_empty() {
                 sections.push(rendered);
             }
         }
         if att.len() > MAX_PRESERVED_ATTACHMENTS {
-            let drop_n = att.len() - MAX_PRESERVED_ATTACHMENTS;
-            att.drain(..drop_n);
+            stats.omitted_attachments = att.len() - MAX_PRESERVED_ATTACHMENTS;
+            att.drain(..stats.omitted_attachments);
         }
         let mut combined = sections.join("\n\n");
         if combined.chars().count() > MAX_FOLDED_ARCHIVE_CHARS {
-            combined = truncate_middle(&combined, MAX_FOLDED_ARCHIVE_CHARS);
+            combined = stats.shorten(&combined, MAX_FOLDED_ARCHIVE_CHARS);
         }
         let wrapped = format!(
-            "<compacted_conversation_history steps=\"1-{fold_n}\" note=\"Earlier steps summarized. Long arguments, results and messages may be truncated. Re-read original files or ask for missing details before relying on omitted content.\">\n{combined}\n</compacted_conversation_history>"
+            "<compacted_conversation_history steps=\"1-{fold_n}\" truncations=\"{}\" omitted_attachments=\"{}\" note=\"Earlier steps summarized. Long arguments, results and messages may be truncated. Re-read original files or ask for missing details before relying on omitted content.\">\n{combined}\n</compacted_conversation_history>",
+            stats.truncations, stats.omitted_attachments
         );
         if let Ok(mut s) = store().lock() {
             s.prune_if_needed();
             s.folds.insert(
                 cache_key,
                 FoldCacheEntry {
+                    stats,
                     transcript: wrapped.clone(),
                     attachments: att.clone(),
                     touched: Instant::now(),
                 },
             );
         }
-        (wrapped, att)
+        (wrapped, att, stats)
     };
 
     let folded_item = if is_responses {
@@ -1941,7 +1962,7 @@ fn fold_body_with_watermark(
     if !is_responses && tail_starts_with_user {
         new_arr.push(json!({
             "role": "assistant",
-            "content": "Understood, continuing with full prior context."
+            "content": "Continuing from the summary and recent messages."
         }));
     }
 
@@ -2028,7 +2049,7 @@ fn fold_body_with_watermark(
         new_items,
         dual_before: metrics_before.dual,
         dual_after: metrics_after.dual,
-        folded_turn_count: fold_n,
+        stats,
         new_boundary: fold_n,
     }
 }
@@ -2375,6 +2396,45 @@ mod tests {
         apply_session_alias_to_headers(&mut hdrs, &alias);
         assert_eq!(hdrs["x-codex-window-id"], format!("{alias}:2"));
         assert_eq!(hdrs["thread-id"], alias);
+    }
+
+    #[test]
+    fn clipping_and_omitted_attachments_are_counted_on_cached_prefixes_too() {
+        let mut request = make_responses_turns(120);
+        let images = request["input"][1]["content"].as_array_mut().unwrap();
+        for n in 0..MAX_PRESERVED_ATTACHMENTS + 3 {
+            images.push(json!({"type":"input_image", "image_url":format!("data:image/png;base64,fixture{n}")}));
+        }
+        request["input"][3]["output"] = json!(format!(
+            "{}middle-only{}",
+            "x".repeat(1400),
+            "z".repeat(1400)
+        ));
+        let body = Bytes::from(request.to_string());
+        let run = || fold_body(&body, Some("accounted-loss"), 86, 20, false);
+        let first = run();
+        assert!(first.changed && first.stats.steps > 0);
+        assert_eq!(
+            (first.stats.truncations, first.stats.omitted_attachments),
+            (1, 3)
+        );
+        let answer = String::from_utf8_lossy(&first.body);
+        assert!(answer.contains("omitted_attachments") && answer.contains("chars omitted"));
+        assert!(!answer.contains("middle-only"));
+        let cached = run();
+        assert_eq!(cached.stats, first.stats);
+        assert_eq!(cached.body, first.body);
+        let off = preflight(
+            body.clone(),
+            Some("accounted-loss"),
+            FilterMode::Off,
+            86,
+            20,
+            0,
+            false,
+        );
+        assert_eq!(off.body, body);
+        assert_eq!(off.fold_stats, FoldStats::default());
     }
 
     #[test]

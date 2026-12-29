@@ -1420,7 +1420,7 @@
               <div class="st-do"><button type="button" class="st-switch" role="switch" aria-checked="false" aria-label="Ask the provider to summarize" onclick="toggleBoolSetting('session_compact_fallback')"><span class="switch" id="swSfCompact"></span></button></div>
             </div>
             <div class="st-row">
-              <div class="st-say"><b>Since Exo started</b><p id="sfStatsBadge">Nothing shortened yet</p></div>
+              <div class="st-say"><b>Since Exo started</b><p>Counts each shortened request, including reused summaries.</p><p id="sfStatsBadge">Nothing shortened yet</p></div>
             </div>
           </section>
           <section class="panel st" data-part="proxy" aria-label="Requests">
@@ -4187,7 +4187,9 @@ function connectSSE() {
         S.failed_requests = msg.data.failed_requests;
         S.luna_blocks = msg.data.luna_blocks;
       if (typeof msg.data.model_upgrades === 'number') { S.model_upgrades = msg.data.model_upgrades; renderUpgrader(); }
-        if (typeof msg.data.turns_folded === 'number') S.turns_folded = msg.data.turns_folded;
+        for (const key of ['turns_folded', 'text_truncations', 'omitted_attachments']) {
+          if (typeof msg.data[key] === 'number') S[key] = msg.data[key];
+        }
         if (typeof msg.data.decrypt_repairs === 'number') S.decrypt_repairs = msg.data.decrypt_repairs;
         if (typeof msg.data.session_rotations === 'number') S.session_rotations = msg.data.session_rotations;
         if (typeof msg.data.auto_compactions === 'number') S.auto_compactions = msg.data.auto_compactions;

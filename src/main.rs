@@ -786,6 +786,8 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
         "luna_blocks": state.luna_blocks.load(Ordering::Relaxed),
         "model_upgrades": state.model_upgrades.load(Ordering::Relaxed),
         "turns_folded": state.turns_folded.load(Ordering::Relaxed),
+        "text_truncations": state.text_truncations.load(Ordering::Relaxed),
+        "omitted_attachments": state.omitted_attachments.load(Ordering::Relaxed),
         "decrypt_repairs": state.decrypt_repairs.load(Ordering::Relaxed),
         "session_rotations": state.session_rotations.load(Ordering::Relaxed),
         "auto_compactions": state.auto_compactions.load(Ordering::Relaxed),

@@ -471,6 +471,8 @@ pub struct AppState {
     pub luna_blocks: AtomicU64,
     pub model_upgrades: AtomicU64,
     pub turns_folded: AtomicU64,
+    pub text_truncations: AtomicU64,
+    pub omitted_attachments: AtomicU64,
     pub decrypt_repairs: AtomicU64,
     pub session_rotations: AtomicU64,
     pub auto_compactions: AtomicU64,
@@ -572,6 +574,8 @@ impl AppState {
             luna_blocks: AtomicU64::new(persisted.luna_blocks),
             model_upgrades: AtomicU64::new(0),
             turns_folded: AtomicU64::new(0),
+            text_truncations: AtomicU64::new(0),
+            omitted_attachments: AtomicU64::new(0),
             decrypt_repairs: AtomicU64::new(0),
             session_rotations: AtomicU64::new(0),
             auto_compactions: AtomicU64::new(0),
@@ -917,6 +921,8 @@ impl AppState {
         self.luna_blocks.store(0, Ordering::Relaxed);
         self.model_upgrades.store(0, Ordering::Relaxed);
         self.turns_folded.store(0, Ordering::Relaxed);
+        self.text_truncations.store(0, Ordering::Relaxed);
+        self.omitted_attachments.store(0, Ordering::Relaxed);
         self.decrypt_repairs.store(0, Ordering::Relaxed);
         self.session_rotations.store(0, Ordering::Relaxed);
         self.auto_compactions.store(0, Ordering::Relaxed);
@@ -947,6 +953,8 @@ impl AppState {
                 "luna_blocks": 0,
                 "model_upgrades": 0,
                 "turns_folded": 0,
+                "text_truncations": 0,
+                "omitted_attachments": 0,
                 "decrypt_repairs": 0,
                 "session_rotations": 0,
                 "auto_compactions": 0,
@@ -960,6 +968,16 @@ impl AppState {
         );
     }
 
+    fn record_fold(&self, stats: crate::session_filter::FoldStats) {
+        self.turns_folded
+            .fetch_add(stats.steps as u64, Ordering::Relaxed);
+        self.text_truncations
+            .fetch_add(stats.truncations as u64, Ordering::Relaxed);
+        self.omitted_attachments
+            .fetch_add(stats.omitted_attachments as u64, Ordering::Relaxed);
+        self.emit_usage_snapshot();
+    }
+
     pub fn emit_usage_snapshot(&self) {
         self.emit_event(
             "usage",
@@ -971,6 +989,8 @@ impl AppState {
                 "luna_blocks": self.luna_blocks.load(Ordering::Relaxed),
                 "model_upgrades": self.model_upgrades.load(Ordering::Relaxed),
                 "turns_folded": self.turns_folded.load(Ordering::Relaxed),
+                "text_truncations": self.text_truncations.load(Ordering::Relaxed),
+                "omitted_attachments": self.omitted_attachments.load(Ordering::Relaxed),
                 "decrypt_repairs": self.decrypt_repairs.load(Ordering::Relaxed),
                 "session_rotations": self.session_rotations.load(Ordering::Relaxed),
                 "auto_compactions": self.auto_compactions.load(Ordering::Relaxed),
@@ -1793,8 +1813,7 @@ async fn try_reactive_session_rescue(
                 );
                 *base_body = fold.body;
                 *req_body = rebridge_body(bridge_mode, base_body, sent_model);
-                state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                state.emit_usage_snapshot();
+                state.record_fold(fold.stats);
                 trace_line(&format!(
                     "SILENT_COMPACT  | pid={:<11} | reactive fold {} -> {} items (dual {} -> {}, keep={})",
                     cand_pid,
@@ -1843,8 +1862,7 @@ async fn try_reactive_session_rescue(
                 mark_fold_sticky(sf_session_key, 6, tight.dual_before, tight.new_boundary);
                 *base_body = tight.body;
                 *req_body = rebridge_body(bridge_mode, base_body, sent_model);
-                state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                state.emit_usage_snapshot();
+                state.record_fold(tight.stats);
                 trace_line(&format!(
                     "SILENT_COMPACT  | pid={:<11} | tight fold {} -> {} items (dual {} -> {}, keep=6)",
                     cand_pid, tight.orig_items, tight.new_items, tight.dual_before, tight.dual_after
@@ -2908,8 +2926,7 @@ async fn forward_routed(
             }
             if pf.folded {
                 rescue_guards.preflight_folded = true;
-                state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                state.emit_usage_snapshot();
+                state.record_fold(pf.fold_stats);
                 trace_line(&format!(
                     "SILENT_COMPACT  | pid={:<11} | folded {} -> {} items (dual {} -> {}, mode={})",
                     cand_pid,
@@ -3386,8 +3403,7 @@ async fn forward_routed(
                                     );
                                     base_body = fold.body;
                                     req_body = rebridge_body(bridge_mode, &base_body, &sent_model);
-                                    state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                                    state.emit_usage_snapshot();
+                                    state.record_fold(fold.stats);
                                     trace_line(&format!(
                                         "SILENT_COMPACT  | pid={:<11} | reasoning-loop rescue {} -> {} items (dual {} -> {})",
                                         cand_pid,
@@ -3485,8 +3501,7 @@ async fn forward_routed(
                                     );
                                     base_body = fold.body;
                                     req_body = rebridge_body(bridge_mode, &base_body, &sent_model);
-                                    state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                                    state.emit_usage_snapshot();
+                                    state.record_fold(fold.stats);
                                     trace_line(&format!(
                                         "SILENT_COMPACT  | pid={:<11} | premature-EOF rescue {} -> {} items (dual {} -> {}, bytes={})",
                                         cand_pid,
