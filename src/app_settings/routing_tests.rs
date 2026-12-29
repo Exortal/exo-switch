@@ -70,6 +70,11 @@ async fn provider(
     if headers.keys().any(|k| k.as_str().starts_with("x-exo-")) {
         return (StatusCode::BAD_REQUEST, "internal header forwarded").into_response();
     }
+    if path.starts_with("/v1beta/openai/") {
+        assert_eq!(bearer, Some("key-main"));
+        assert!(header("x-goog-api-key").is_none());
+        assert!(header("x-api-key").is_none());
+    }
     if key == "key-responses-only" && !path.ends_with("/responses") {
         return (StatusCode::NOT_FOUND, "unsupported endpoint").into_response();
     }
@@ -121,7 +126,9 @@ async fn provider(
             .into_response();
     }
     let text = format!("answer from {key}");
-    Json(if path.ends_with(":generateContent") {
+    Json(if path.ends_with(":countTokens") {
+        json!({"totalTokens":3})
+    } else if path.ends_with(":generateContent") {
         json!({"modelVersion":"m","candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP"}]})
     } else if path.ends_with("/chat/completions") {
         json!({"id":"c","object":"chat.completion","model":model,"choices":[{"index":0,
@@ -187,12 +194,19 @@ impl Exo {
         let messages = json!([{"role": "user", "content": "hi"}]);
         let body = match path {
             "responses" => json!({"model": model, "input": "hi"}),
+            "generateContent" => json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}),
             _ => json!({"model": model, "messages": messages, "max_tokens": 50}),
         };
-        let url = format!("{}/p/main/v1/{path}", self.base);
+        let url = if path == "generateContent" {
+            format!("{}/p/main/v1beta/models/{model}:generateContent", self.base)
+        } else {
+            format!("{}/p/main/v1/{path}", self.base)
+        };
         let mut request = self.http.post(url).json(&body);
         if path == "messages" {
             request = request.header("anthropic-version", "2023-06-01");
+        } else if path == "generateContent" {
+            request = request.header("x-goog-api-key", "local-client");
         }
         let answer = request.send().await.unwrap();
         let status = answer.status().as_u16();
@@ -395,7 +409,12 @@ fn the_page_gives_an_app_models_with_levels() {
     });
 }
 
-const FORMATS: [&str; 3] = ["responses", "chat/completions", "messages"];
+const FORMATS: [&str; 4] = [
+    "responses",
+    "chat/completions",
+    "messages",
+    "generateContent",
+];
 
 #[test]
 fn each_model_goes_to_its_own_provider_in_every_format() {
@@ -439,6 +458,86 @@ fn each_model_goes_to_its_own_provider_in_every_format() {
                         (calls[0].key.as_str(), calls[0].model.as_str()),
                         ("key-main", "plain")
                     );
+                }
+            })
+        },
+    );
+}
+
+#[test]
+fn gemini_resource_names_keep_nested_slugs_aliases_and_price_suffixes() {
+    run(
+        "gemini_resource_names_keep_nested_slugs_aliases_and_price_suffixes",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.state.update_config(|cfg| {
+                    let mut google = cfg.providers["main"].clone();
+                    google.base_url = google.base_url.replace("/main/v1", "/google/v1beta");
+                    google.protocol = "gemini".into();
+                    google.keys = vec!["key-google".into()];
+                    cfg.providers.insert("google".into(), google);
+                });
+                exo.set(
+                    "opencode",
+                    &["exo/google/org/m:free", "exo/chat/org/m:free"],
+                );
+                let (status, body, calls) = exo.ask("generateContent", "exo/chat/org/m:free").await;
+                assert_eq!((status, calls.len()), (200, 1), "{body}");
+                assert_eq!(calls[0].model, "org/m:free");
+                assert_eq!(calls[0].key, "key-chat");
+                assert!(body.contains("answer from key-chat"));
+
+                let project = exo
+                    .http
+                    .post(format!(
+                        "{}/p/google/v1/projects/p/locations/us/publishers/google/models/m:generateContent",
+                        exo.base
+                    ))
+                    .header("x-goog-api-key", "local-client")
+                    .json(&json!({"contents":[{"parts":[{"text":"hi"}]}]}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(project.status().as_u16(), 200);
+                assert!(project
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("answer from key-google"));
+                let project_call = exo.calls.lock().unwrap().last().cloned().unwrap();
+                assert_eq!(
+                    project_call.path,
+                    "/google/v1beta/projects/p/locations/us/publishers/google/models/m:generateContent"
+                );
+                assert_eq!(project_call.key, "key-google");
+
+                for (provider, expected) in [("google", 200), ("chat", 501)] {
+                    exo.calls.lock().unwrap().clear();
+                    let reply = exo
+                        .http
+                        .post(format!(
+                        "{}/p/main/v1beta/models/exo-claude/{provider}/org/m:free[1m]:countTokens",
+                        exo.base
+                    ))
+                        .json(&json!({"contents":[{"parts":[{"text":"hi"}]}]}))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(reply.status().as_u16(), expected);
+                    let text = reply.text().await.unwrap();
+                    let calls = exo.calls.lock().unwrap();
+                    if expected == 200 {
+                        assert_eq!(calls.len(), 1);
+                        assert_eq!(calls[0].key, "key-google");
+                        assert_eq!(
+                            calls[0].path,
+                            "/google/v1beta/models/org%2Fm%3Afree:countTokens"
+                        );
+                        assert!(text.contains("totalTokens"));
+                    } else {
+                        assert!(calls.is_empty());
+                    }
                 }
             })
         },
@@ -653,12 +752,17 @@ fn every_preset_is_asked_at_its_own_address_and_format() {
                 let presets = crate::presets::tests::all();
                 let path = |url: &str| url.splitn(4, '/').nth(3).unwrap().to_string();
                 exo.state.update_config(|cfg| {
-            for p in &presets {
-                let entry = json!({"name": p.name, "base_url": format!("{upstream}/{}", path(&p.base_url)),
-                    "protocol": p.protocol, "keys": [format!("key-{}", p.id)]});
-                cfg.providers.insert(p.id.clone(), serde_json::from_value(entry).unwrap());
-            }
-        });
+                    for p in &presets {
+                        let entry = json!({
+                            "name": p.name,
+                            "base_url": format!("{upstream}/{}", path(&p.base_url)),
+                            "protocol": p.protocol,
+                            "keys": [format!("key-{}", p.id)]
+                        });
+                        cfg.providers
+                            .insert(p.id.clone(), serde_json::from_value(entry).unwrap());
+                    }
+                });
                 let ids: Vec<String> = presets.iter().map(|p| format!("exo/{}/m", p.id)).collect();
                 exo.set(
                     "opencode",
@@ -680,6 +784,20 @@ fn every_preset_is_asked_at_its_own_address_and_format() {
                             "{format} {id}"
                         );
                         assert_eq!(calls[0].key, format!("key-{}", p.id));
+                        let reply: Value = serde_json::from_str(&text).unwrap();
+                        let answer = match format {
+                            "responses" => &reply["output"][0]["content"][0]["text"],
+                            "messages" => &reply["content"][0]["text"],
+                            "generateContent" => {
+                                &reply["candidates"][0]["content"]["parts"][0]["text"]
+                            }
+                            _ => &reply["choices"][0]["message"]["content"],
+                        };
+                        assert_eq!(
+                            answer,
+                            &format!("answer from key-{}", p.id),
+                            "{format} {id}: {text}"
+                        );
                     }
                 }
             })
@@ -1302,6 +1420,39 @@ fn catalog_consent_never_sends_prompts_or_accepts_results_for_a_replaced_provide
             })
         },
     );
+}
+
+#[test]
+fn google_openai_compatibility_is_not_native_gemini() {
+    run("google_openai_compatibility_is_not_native_gemini", || {
+        block_on(async {
+            let exo = Exo::start().await;
+            exo.state.update_config(|cfg| {
+                let entry = cfg.providers.get_mut("main").unwrap();
+                entry.protocol = "auto".into();
+                entry.base_url = entry.base_url.replace("/main/v1", "/v1beta/openai");
+            });
+            for format in ["responses", "chat/completions"] {
+                let (status, text, calls) = exo.ask(format, "m").await;
+                assert_eq!((status, calls.len()), (200, 1), "{text}");
+                assert_eq!(calls[0].path, "/v1beta/openai/chat/completions");
+                assert!(text.contains("answer from key-main"));
+            }
+            exo.calls.lock().unwrap().clear();
+            let snapshot = exo.state.config_snapshot();
+            let entry = &snapshot.providers["main"];
+            let probe =
+                crate::probe::test_single_model_raw(&exo.http, entry, "key-main", "m").await;
+            assert_eq!(probe.state, "ok", "{}", probe.detail);
+            let identity = crate::features::verify_model_identity(&exo.http, entry, "m").await;
+            assert_eq!(identity.verdict, "verified", "{}", identity.detail);
+            let calls = exo.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls
+                .iter()
+                .all(|c| c.path == "/v1beta/openai/chat/completions"));
+        })
+    });
 }
 
 #[test]

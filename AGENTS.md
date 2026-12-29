@@ -20,9 +20,21 @@
   and `cargo build --release --locked --manifest-path src-tauri/Cargo.toml`.
 - For dashboard or API changes, run `node scripts/smoke-dashboard.mjs`
   with Chromium installed. Set `CHROME_BIN` if needed.
+- For management pairing, run `node scripts/smoke-pairing.mjs` with a disposable
+  profile. Never point smoke tests at a real user profile or terminate a real
+  harness process.
+- Keep Rust builds locked and use `.\scripts\release-env.ps1 -Package` for
+  package/release checks so native build paths do not expose Windows user
+  directories. Use `.\scripts\check-package.ps1` to verify version, path
+  scans, shortcuts and rollback behavior.
 - For dependency changes, run `cargo audit` and `cargo audit --file src-tauri/Cargo.lock`.
 - When updating JavaScript actions, check the selected tag's `action.yml`
   for Node.js 24 support. Keep write permissions scoped to the publishing job.
+- Before a PR, run both Rust format checks, `git diff --check`, the offline
+  plugin tests, the dashboard and pairing smoke tests, and `.\scripts\check-secrets.ps1`.
+- Do not commit `target/`, generated ZIPs, PDFs, downloaded provider data,
+  credentials, OAuth tokens or smoke-test profiles. Hosted CI is responsible
+  for compiling the Inno Setup installer when one is required.
 
 ## Protocol and configuration changes
 

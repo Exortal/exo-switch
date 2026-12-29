@@ -417,9 +417,7 @@ pub async fn test_single_model_raw(
     let base_clean = base.trim_end_matches('/');
     let m_l = m.to_ascii_lowercase();
     let prefer_anthropic = crate::wire::native_path("messages", entry);
-    let prefer_chat = entry.protocol == "chat_completions"
-        || (entry.protocol == "auto"
-            && crate::config::extract_host(&entry.base_url) == "api.deepseek.com");
+    let prefer_chat = crate::wire::native_path("chat/completions", entry);
     let anth_url = format!("{}/messages", base_clean);
     let anth_payload = json!({
         "model": m,

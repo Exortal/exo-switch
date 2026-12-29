@@ -462,7 +462,6 @@ fn known_key(pid: &str, entry: &ProviderEntry, model: &str) -> String {
 /// The API styles to try, the one that worked last time for this (provider, model) first.
 fn styles(pid: &str, entry: &ProviderEntry, model: &str) -> Vec<Api> {
     let p = entry.protocol.to_ascii_lowercase();
-    let host = crate::config::extract_host(&entry.base_url);
     let m = model.trim().to_ascii_lowercase();
     let is_claude =
         m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku");
@@ -481,7 +480,7 @@ fn styles(pid: &str, entry: &ProviderEntry, model: &str) -> Vec<Api> {
         _ if crate::wire::native_path("messages", entry) => {
             vec![Api::Messages, Api::Chat, Api::Responses]
         }
-        _ if host == "api.deepseek.com" => vec![Api::Chat, Api::Responses],
+        _ if crate::wire::native_path("chat/completions", entry) => vec![Api::Chat, Api::Responses],
         _ if is_claude => vec![Api::Messages, Api::Chat, Api::Responses],
         // Never fall back to /v1/messages for OpenAI models on Auto: relays often
         // reject /v1/messages with HTTP 403, hiding the real /v1/responses error.

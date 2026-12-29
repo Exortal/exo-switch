@@ -38,7 +38,7 @@ impl Format {
                     Self::Gemini
                 } else if wire::native_path("messages", entry) {
                     Self::Anthropic
-                } else if crate::config::extract_host(&entry.base_url) == "api.deepseek.com" {
+                } else if wire::native_path("chat/completions", entry) {
                     Self::Chat
                 } else {
                     client

@@ -485,10 +485,10 @@ pub fn native_path(path: &str, e: &crate::config::ProviderEntry) -> bool {
         .unwrap_or(path.trim_matches('/'));
     match normalized {
         "messages" | "messages/count_tokens" => anth,
-        // Chat Completions is a client-facing compatibility route unless the
-        // provider is explicitly configured as a native Chat endpoint. This
-        // keeps a normal Responses provider's tool/thinking semantics intact.
-        "chat/completions" => e.protocol == "chat_completions",
+        "chat/completions" => {
+            e.protocol == "chat_completions"
+                || (auto && (host == "api.deepseek.com" || gemini::is_openai_compat(&e.base_url)))
+        }
         _ => gem,
     }
 }
@@ -518,7 +518,7 @@ pub fn unknown_provider() -> Response {
 pub async fn serve(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
-    subpath: String,
+    mut subpath: String,
     method: Method,
     uri: Uri,
     mut headers: HeaderMap,
@@ -572,14 +572,25 @@ pub async fn serve(
     let incoming = inbound(&path, &method, Some(&query));
     let count =
         method == Method::POST && (is_messages_count(&path) || gemini::is_count_tokens(&path));
-    // Claude's apps can't show Exo's own model IDs, so they send a stand-in.
+    // A stand-in or qualified ID can arrive in JSON or in a Gemini URL.
+    // Never rewrite the body of a path-addressed call to select its route.
+    let mut count_model = None;
     if method == Method::POST {
-        let sent = serde_json::from_slice::<ModelOnly>(&body)
-            .ok()
-            .and_then(|v| v.model);
+        let resource = gemini::model_action(&path);
+        let mut sent = match resource {
+            Some((model, _)) => Some(model.to_owned()),
+            None => serde_json::from_slice::<ModelOnly>(&body)
+                .ok()
+                .and_then(|v| v.model),
+        };
         match sent.as_deref().map(crate::proxy::combined_model_id) {
             Some(Ok(Some(id))) if sent.as_deref() != Some(id.as_str()) => {
-                body = crate::proxy::rewrite_request_model(&body, &id);
+                if let Some((_, action)) = resource {
+                    subpath = format!("models/{id}:{action}");
+                } else {
+                    body = crate::proxy::rewrite_request_model(&body, &id);
+                }
+                sent = Some(id);
             }
             Some(Err(())) => {
                 let message = crate::aggregation::unavailable(sent.as_deref().unwrap_or_default());
@@ -591,6 +602,9 @@ pub async fn serve(
             }
             _ => {}
         }
+        if count {
+            count_model = sent;
+        }
     }
     if method == Method::GET && is_claude_model_request(&path, &query, &headers) {
         let ids = crate::app_settings::models("claude");
@@ -599,16 +613,7 @@ pub async fn serve(
         }
     }
     if is_google_list || count {
-        let model = if gemini::is_count_tokens(&path) {
-            path.split_once("models/")
-                .and_then(|(_, tail)| tail.rsplit_once(':'))
-                .map(|(id, _)| id.to_owned())
-        } else {
-            serde_json::from_slice::<ModelOnly>(&body)
-                .ok()
-                .and_then(|v| v.model)
-        };
-        let selected = model
+        let selected = count_model
             .as_deref()
             .and_then(crate::aggregation::parse)
             .map(|(pid, _)| pid.to_owned())

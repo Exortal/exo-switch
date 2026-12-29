@@ -1424,24 +1424,7 @@ impl AppState {
 }
 
 pub fn is_gemini_path(clean_sub: &str) -> bool {
-    let path = clean_sub.trim_matches('/').to_ascii_lowercase();
-    path.contains("models/")
-        && [":generatecontent", ":streamgeneratecontent", ":counttokens"]
-            .iter()
-            .any(|suffix| path.ends_with(suffix))
-}
-
-fn gemini_model_from_path(clean_sub: &str) -> String {
-    let path = clean_sub.trim_matches('/');
-    let Some(models) = path.find("models/") else {
-        return String::new();
-    };
-    path[models + 7..]
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    gemini::model_action(clean_sub).is_some()
 }
 
 pub fn is_inference_path(clean_sub: &str) -> bool {
@@ -1461,6 +1444,13 @@ struct RequestMeta {
 
 /// Zero-DOM-allocation extraction of (model, is_stream) from large JSON payloads.
 fn extract_request_meta(body: &[u8], query: Option<&str>, path: &str) -> (String, bool) {
+    if let Some((model, action)) = gemini::model_action(path) {
+        // Gemini takes its model from the URL, not the body or query. Without
+        // alt=sse a streaming call returns an array, not an event stream.
+        let sse = action.eq_ignore_ascii_case("streamGenerateContent")
+            && query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")));
+        return (model.to_string(), sse);
+    }
     let mut model = String::new();
     let mut stream = false;
     if !body.is_empty() {
@@ -1486,16 +1476,6 @@ fn extract_request_meta(body: &[u8], query: Option<&str>, path: &str) -> (String
                 }
             }
         }
-    }
-    if is_gemini_path(path) {
-        model = gemini_model_from_path(path);
-        // :streamGenerateContent defaults to a JSON array unless alt=sse.
-        // A tool argument named "stream" never controls the transport.
-        stream = path
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-            .ends_with(":streamgeneratecontent")
-            && query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")));
     }
     (model, stream)
 }
@@ -2455,12 +2435,11 @@ async fn forward_routed(
     let incoming = crate::wire::inbound(clean_sub, &method, uri.query());
     let is_post = method == Method::POST;
     let track_inference = is_post && is_inference_path(clean_sub);
-    let (mut req_model_any, is_stream) =
-        if is_post && (!body_bytes.is_empty() || uri.query().is_some()) {
-            extract_request_meta(&body_bytes, uri.query(), clean_sub)
-        } else {
-            (String::new(), false)
-        };
+    let (mut req_model_any, is_stream) = if is_post {
+        extract_request_meta(&body_bytes, uri.query(), clean_sub)
+    } else {
+        (String::new(), false)
+    };
     if method == Method::GET
         && explicit_pid.is_none()
         && clean_sub.trim_end_matches('/') == "models"
@@ -3066,6 +3045,15 @@ async fn forward_routed(
             };
             let mut target_url = if bridge_mode == BridgeMode::Gemini {
                 gemini::generate_url(&base_url, &sent_model, is_stream)
+            } else if plan.gemini() && gemini::is_project_resource_path(eff_sub) {
+                // Preserve native Gemini resource paths, including Vertex
+                // project-scoped models. Reconstructing from just the model
+                // would silently drop the project/location/publisher route.
+                format!(
+                    "{}/{}",
+                    base_url.trim_end_matches('/'),
+                    eff_sub.trim_start_matches('/')
+                )
             } else if gemini::is_count_tokens(eff_sub) {
                 gemini::count_url(&base_url, &sent_model)
             } else if let Some(call) = gemini::parse_call(eff_sub) {

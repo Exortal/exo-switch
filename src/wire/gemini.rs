@@ -12,11 +12,9 @@
 use super::{arr, data_of, now, num, s, signatures, split_data_url, sse, text_of, uid};
 use crate::features::{numbered_event, responses_usage};
 use bytes::Bytes;
-use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -30,20 +28,39 @@ pub struct GeminiCall {
     pub stream: bool,
 }
 
-/// Reads the call off a path, with or without the `/v1beta` clients put in
-/// front of it.
+/// The last colon separates the action. Qualified model IDs can themselves
+/// contain slashes and colons (e.g. `exo/relay/org/model:free`).
+pub(crate) fn model_action(subpath: &str) -> Option<(&str, &str)> {
+    // Also recognize project-scoped paths for metering and Privacy Guard.
+    // Only the standard resource form is rewritten by the generation adapter.
+    let mut tail = subpath.trim_matches('/');
+    loop {
+        let (segment, rest) = tail.split_once('/')?;
+        tail = rest;
+        if segment.eq_ignore_ascii_case("models") {
+            break;
+        }
+    }
+    let (model, action) = tail.rsplit_once(':')?;
+    let model = model.strip_prefix("models/").unwrap_or(model).trim();
+    if model.is_empty()
+        || !["generateContent", "streamGenerateContent", "countTokens"]
+            .iter()
+            .any(|known| action.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    Some((model, action))
+}
+
 pub fn parse_call(subpath: &str) -> Option<GeminiCall> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r"^(?i)(?:v1(?:beta|alpha)?/)?models/([^:]+):(streamGenerateContent|generateContent)$",
-        )
-        .expect("gemini call regex")
-    });
-    let caps = re.captures(subpath.trim_matches('/'))?;
+    let (model, action) = model_action(subpath)?;
+    if action.eq_ignore_ascii_case("countTokens") {
+        return None;
+    }
     Some(GeminiCall {
-        model: bare_model(&caps[1]),
-        stream: caps[2].eq_ignore_ascii_case("streamGenerateContent"),
+        model: model.to_owned(),
+        stream: action.eq_ignore_ascii_case("streamGenerateContent"),
     })
 }
 
@@ -57,9 +74,19 @@ pub fn is_model_list(subpath: &str) -> bool {
 
 /// Whether a path is Gemini's `:countTokens`.
 pub fn is_count_tokens(subpath: &str) -> bool {
-    let path = subpath.trim_matches('/');
-    path.to_ascii_lowercase().ends_with(":counttokens")
-        && (path.starts_with("models/") || path.contains("/models/"))
+    model_action(subpath).is_some_and(|(_, action)| action.eq_ignore_ascii_case("countTokens"))
+}
+
+/// Vertex-style resource paths carry project/location/publisher segments before
+/// `models/`; standard Gemini requests start directly at `models/`.
+pub fn is_project_resource_path(subpath: &str) -> bool {
+    model_action(subpath).is_some_and(|_| {
+        !subpath
+            .trim_matches('/')
+            .split('/')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("models"))
+    })
 }
 
 /// `models/gemini-2.5-pro` -> `gemini-2.5-pro`: the resource name clients
@@ -114,15 +141,24 @@ fn encode_segment(s: &str) -> String {
     out
 }
 
-/// Whether a base URL is Gemini's API by shape, which is what lets `auto`
-/// pick the Gemini bridge.
+/// Google's OpenAI compatibility path expects Chat Completions and bearer
+/// auth, even though it is on the same host as native Gemini.
+pub(crate) fn is_openai_compat(url: &str) -> bool {
+    url.trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with("/v1beta/openai")
+}
+
 pub fn is_gemini_endpoint(url: &str) -> bool {
+    if is_openai_compat(url) {
+        return false;
+    }
     let host = crate::config::extract_host(url);
-    let lower = url.to_ascii_lowercase();
+    let lower = url.trim_end_matches('/').to_ascii_lowercase();
     host == "generativelanguage.googleapis.com"
         || host == "ai.google.dev"
-        || lower.contains("/v1beta")
-        || lower.contains("/v1alpha")
+        || lower.ends_with("/v1beta")
+        || lower.ends_with("/v1alpha")
 }
 
 // ---------------------------------------------------------------------------
@@ -1871,6 +1907,31 @@ mod tests {
             "gemini-2.5-pro"
         );
         assert_eq!(parse_call("models/gemini-2.5-pro:countTokens"), None);
+        let alias = "v1beta/models/exo/relay/org/name:free:streamGenerateContent";
+        assert_eq!(
+            parse_call(alias),
+            Some(GeminiCall {
+                model: "exo/relay/org/name:free".into(),
+                stream: true,
+            })
+        );
+        assert_eq!(model_action("models/:generateContent"), None);
+        assert_eq!(model_action("models/m:unknown"), None);
+        let project = "projects/p/locations/us/publishers/google/models/m:generateContent";
+        assert_eq!(model_action(project), Some(("m", "generateContent")));
+        assert_eq!(
+            parse_call(project),
+            Some(GeminiCall {
+                model: "m".into(),
+                stream: false,
+            })
+        );
+        assert_eq!(
+            model_action("models/org/model:free:countTokens"),
+            Some(("org/model:free", "countTokens"))
+        );
+        assert!(!is_project_resource_path("models/m:generateContent"));
+        assert!(is_project_resource_path(project));
         assert_eq!(parse_call("v1beta/models"), None);
         assert_eq!(parse_call("v1/responses"), None);
 
@@ -1901,6 +1962,10 @@ mod tests {
             "https://generativelanguage.googleapis.com"
         ));
         assert!(is_gemini_endpoint("https://relay.example.com/V1BETA"));
+        assert!(!is_gemini_endpoint(
+            "https://generativelanguage.googleapis.com/v1beta/openai/"
+        ));
+        assert!(!is_gemini_endpoint("https://relay.example.com/v1beta-test"));
         assert!(!is_gemini_endpoint("https://relay.example.com/v1"));
         assert!(!is_gemini_endpoint(
             "https://us-central1-aiplatform.googleapis.com/v1/projects/p"
