@@ -1173,3 +1173,52 @@ fn identity_checks_respect_each_wire_and_do_not_invent_a_matching_model() {
         },
     );
 }
+
+#[test]
+fn a_forced_event_stream_keeps_its_seat_and_uses_the_selected_translator() {
+    run(
+        "a_forced_event_stream_keeps_its_seat_and_uses_the_selected_translator",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let release = Arc::new(tokio::sync::Notify::new());
+                let wait = release.clone();
+                let upstream = serve(Router::new().fallback(move || {
+                let wait = wait.clone();
+                async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<&'static str, std::io::Error>>(4);
+                    tokio::spawn(async move {
+                        tx.send(Ok("data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")).await.unwrap();
+                        wait.notified().await;
+                        tx.send(Ok("data: [DONE]\n\n")).await.unwrap();
+                    });
+                    ([("content-type","text/event-stream")],
+                        axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+                }
+            })).await;
+                exo.state.update_config(|cfg| {
+                    cfg.providers.get_mut("chat").unwrap().base_url = format!("{upstream}/v1")
+                });
+                let answer = exo
+                    .http
+                    .post(format!("{}/p/chat/v1/responses", exo.base))
+                    .json(&json!({"model":"m","input":"hello","stream":false}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status(), 200);
+                assert_eq!(answer.headers()["content-type"], "text/event-stream");
+                let slot = exo.state.slots.lock().unwrap()["chat"][0].clone();
+                assert_eq!(slot.active_streams(), 1);
+                release.notify_one();
+                let body = answer.text().await.unwrap();
+                assert!(
+                    body.contains("response.output_text.delta")
+                        && body.contains("response.completed"),
+                    "{body}"
+                );
+                assert_eq!(slot.active_streams(), 0);
+            })
+        },
+    );
+}
