@@ -1429,6 +1429,55 @@ fn rewrite_request_model(body: &Bytes, new_model: &str) -> Bytes {
     body.clone()
 }
 
+// Only remove the parameter introduced by the bridge. A tool schema may
+// independently define a property with exactly the same name.
+fn chat_without_unsupported_effort(
+    mode: BridgeMode,
+    status: u16,
+    error: &str,
+    body: &Bytes,
+) -> Option<Bytes> {
+    if mode != BridgeMode::Chat || status != 400 || !error.contains("reasoning_effort") {
+        return None;
+    }
+    let error = error.replace(['"', '\'', '_'], " ");
+    let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if ![
+        "unsupported parameter",
+        "unknown parameter",
+        "unknown field",
+        "unrecognized request argument",
+        "unrecognized parameter",
+        "unexpected keyword argument",
+        "reasoning effort is not supported",
+        "does not support reasoning effort",
+    ]
+    .iter()
+    .any(|message| error.contains(message))
+    {
+        return None;
+    }
+    let mut chat: Value = serde_json::from_slice(body).ok()?;
+    chat.as_object_mut()?.remove("reasoning_effort")?;
+    serde_json::to_vec(&chat).ok().map(Bytes::from)
+}
+
+#[test]
+fn effort_retry_requires_a_bridged_chat_parameter_error() {
+    let body = Bytes::from_static(br#"{"reasoning_effort":"high"}"#);
+    let unsupported = "unsupported parameter: 'reasoning_effort'";
+    assert!(chat_without_unsupported_effort(BridgeMode::None, 400, unsupported, &body).is_none());
+    assert!(chat_without_unsupported_effort(BridgeMode::Chat, 429, unsupported, &body).is_none());
+    for message in [
+        "unknown parameter: temperature",
+        "unsupported value for reasoning_effort: high",
+    ] {
+        assert!(chat_without_unsupported_effort(BridgeMode::Chat, 400, message, &body).is_none());
+    }
+    let retry = chat_without_unsupported_effort(BridgeMode::Chat, 400, unsupported, &body).unwrap();
+    assert!(chat_without_unsupported_effort(BridgeMode::Chat, 400, unsupported, &retry).is_none());
+}
+
 /// Strips fields rejected by stateless /v1/responses relays (e.g. input.additional_tools,
 /// top-level additional_tools, and optionally previous_response_id).
 fn strip_stateless_responses_fields(body: &Bytes, strip_prev_id: bool) -> (Bytes, bool) {
@@ -3008,6 +3057,7 @@ async fn forward_routed(
 
         let mut used_fallback = false;
         let mut stripped_compat = false;
+        let mut retried_without_effort = false;
         let mut bad_keys: HashSet<String> = HashSet::new();
         let mut provider_failed = false;
         let max_429_hits: u32 = if is_failover {
@@ -3206,6 +3256,18 @@ async fn forward_routed(
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
 
                             let err_lower = String::from_utf8_lossy(&err_bytes).to_lowercase();
+                            if !retried_without_effort {
+                                if let Some(chat) = chat_without_unsupported_effort(
+                                    bridge_mode,
+                                    status_u16,
+                                    &err_lower,
+                                    &req_body,
+                                ) {
+                                    retried_without_effort = true;
+                                    req_body = chat;
+                                    continue;
+                                }
+                            }
 
                             // Auto-bridge /responses -> /chat/completions or /messages (Claude/DeepSeek)
                             if !entry.stealth_mode
@@ -4572,6 +4634,18 @@ async fn forward_routed(
                     state.total_errors.fetch_add(1, Ordering::Relaxed);
 
                     let err_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
+                    if !retried_without_effort {
+                        if let Some(chat) = chat_without_unsupported_effort(
+                            bridge_mode,
+                            status_u16,
+                            &err_lower,
+                            &req_body,
+                        ) {
+                            retried_without_effort = true;
+                            req_body = chat;
+                            continue;
+                        }
+                    }
 
                     if !entry.stealth_mode
                         && track_inference

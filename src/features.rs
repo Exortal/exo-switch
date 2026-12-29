@@ -347,7 +347,6 @@ fn flatten_content_to_text(v: &Value) -> String {
     String::new()
 }
 
-/// Translates an OpenAI Responses API request payload into a standard Chat Completions payload.
 fn is_deepseek_reasoner(model: &str) -> bool {
     let ml = model.to_ascii_lowercase();
     ml.contains("deepseek") && (ml.contains("reasoner") || ml.contains("-r1"))
@@ -390,6 +389,7 @@ fn push_assistant_tool_call(
     messages.push(Value::Object(msg));
 }
 
+/// Translates an OpenAI Responses API request payload into a standard Chat Completions payload.
 pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
     let parsed: Value = serde_json::from_slice(body).ok()?;
     let obj = parsed.as_object()?;
@@ -539,6 +539,14 @@ pub fn responses_to_chat_completions(body: &[u8]) -> Option<Bytes> {
     }
     if let Some(user) = obj.get("user") {
         out.insert("user".into(), user.clone());
+    }
+    if let Some(effort) = parsed
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("reasoning_effort".into(), json!(effort));
     }
     if let Some(format) = parsed.pointer("/text/format") {
         match format["type"].as_str() {
@@ -2403,6 +2411,27 @@ pub fn clear_env_conflicts(names: &[String]) -> usize {
         }
     }
     cleared
+}
+
+#[cfg(test)]
+#[test]
+fn chat_bridge_forwards_only_explicit_reasoning_effort() {
+    let convert = |request: Value| -> Value {
+        let body = responses_to_chat_completions(request.to_string().as_bytes()).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    let mut request = json!({"model":"gpt-6.3-astra","input":"hello"});
+    assert!(convert(request.clone()).get("reasoning_effort").is_none());
+    for level in ["none", "low", "medium", "high", "xhigh", "max"] {
+        request["reasoning"] = json!({"effort":level});
+        let chat = convert(request.clone());
+        assert_eq!(chat["reasoning_effort"], level);
+        assert!(chat.get("reasoning").is_none());
+    }
+    for invalid in [Value::Null, json!("   "), json!(false), json!(42)] {
+        request["reasoning"] = json!({"effort":invalid});
+        assert!(convert(request.clone()).get("reasoning_effort").is_none());
+    }
 }
 
 #[cfg(test)]

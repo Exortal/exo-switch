@@ -651,6 +651,56 @@ fn opencode_object<'a>(parent: &'a mut Value, key: &str) -> Result<&'a mut Value
     Ok(value)
 }
 
+// The listener can move to a new port without changing provider identity.
+fn same_opencode_route(previous: &str, current: &str) -> bool {
+    let (Ok(old), Ok(new)) = (reqwest::Url::parse(previous), reqwest::Url::parse(current)) else {
+        return false;
+    };
+    let local =
+        |url: &reqwest::Url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    old.scheme() == new.scheme()
+        && (old.origin() == new.origin() || (local(&old) && local(&new)))
+        && old.path().trim_end_matches('/') == new.path().trim_end_matches('/')
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct OpenCodeOverrides {
+    package: Option<String>,
+    npm: Option<String>,
+    models: std::collections::HashMap<String, serde_json::Map<String, Value>>,
+    legacy_models: std::collections::HashMap<String, serde_json::Map<String, Value>>,
+}
+
+fn opencode_overrides(pid: &str) -> Result<OpenCodeOverrides, String> {
+    let path = crate::config::data_dir().join("opencode-overrides.json");
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(format!("Cannot read opencode-overrides.json: {e}")),
+    };
+    let mut overrides: std::collections::HashMap<String, OpenCodeOverrides> =
+        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("Cannot parse opencode-overrides.json: {e}"))?;
+    Ok(overrides.remove(pid).unwrap_or_default())
+}
+
+fn merge_model_fields(
+    model: &mut serde_json::Map<String, Value>,
+    fields: &serde_json::Map<String, Value>,
+) {
+    for (key, value) in fields {
+        match (model.get_mut(key), value) {
+            (Some(Value::Object(existing)), Value::Object(patch)) => {
+                merge_model_fields(existing, patch)
+            }
+            _ => {
+                model.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 pub fn wire_opencode(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
@@ -680,30 +730,75 @@ pub fn wire_opencode(
     // Desktop resolves V2 first. Keep the V1 CLI route in sync where it already
     // exists or the file has no V2 providers, without adding it to V2-only files.
     let legacy = data.get("providers").is_none() || data["provider"].get("exoproxy").is_some();
-    let models: serde_json::Map<String, Value> = harness_models
-        .iter()
-        .map(|m| (m.clone(), json!({ "name": m })))
-        .collect();
-    for (section, settings, package_key, package) in [
+    let overrides = opencode_overrides(&pid)?;
+    for (section, settings, package_key, default_package, adapter, fields) in [
         (
             "providers",
             "settings",
             "package",
-            "@opencode/ai/providers/openai-compatible",
+            if entry.protocol == "responses" {
+                "@opencode/ai/providers/openai/responses"
+            } else {
+                "@opencode/ai/providers/openai-compatible"
+            },
+            overrides.package.as_deref(),
+            &overrides.models,
         ),
-        ("provider", "options", "npm", "@ai-sdk/openai-compatible"),
+        (
+            "provider",
+            "options",
+            "npm",
+            "@ai-sdk/openai-compatible",
+            overrides.npm.as_deref(),
+            &overrides.legacy_models,
+        ),
     ] {
         if section == "provider" && !legacy {
             continue;
         }
         let providers = opencode_object(&mut data, section)?;
         let exo = opencode_object(providers, "exoproxy")?;
-        exo[package_key] = json!(package);
-        exo["name"] = json!(format!("Exo Switch ({display_name})"));
         let options = opencode_object(exo, settings)?;
+        let same = options["baseURL"]
+            .as_str()
+            .is_some_and(|url| same_opencode_route(url, &local_url));
         options["baseURL"] = json!(local_url);
         options["apiKey"] = json!("exo-local-key");
-        exo["models"] = Value::Object(models.clone());
+        exo["name"] = json!(format!("Exo Switch ({display_name})"));
+        let previous = exo[package_key].as_str().filter(|_| same);
+        let package = [adapter, previous]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or(default_package);
+        exo[package_key] = json!(package);
+
+        let catalog = opencode_object(exo, "models")?.as_object_mut().unwrap();
+        let mut selected = serde_json::Map::new();
+        for id in &harness_models {
+            let mut model = match catalog.remove(id).filter(|_| same) {
+                Some(Value::Object(model)) => model,
+                Some(_) => {
+                    return Err(format!(
+                        "Expected an object for model '{id}' in opencode.json"
+                    ))
+                }
+                None => serde_json::Map::new(),
+            };
+            if let Some(patch) = fields.get(id) {
+                merge_model_fields(&mut model, patch);
+            }
+            if !model
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                model.insert("name".into(), json!(id));
+            }
+            selected.insert(id.clone(), Value::Object(model));
+        }
+        *catalog = selected;
     }
     if let Some(m) = &target_model {
         data["model"] = json!(format!("exoproxy/{m}"));
@@ -2316,4 +2411,29 @@ pub fn wire_deepseek_harness(
         "Wired DeepSeek Harness to {}{}{}.",
         display_name, model_note, restart_note
     ))
+}
+
+#[cfg(test)]
+mod opencode_route_tests {
+    use super::same_opencode_route;
+
+    #[test]
+    fn route_identity_ignores_local_listener_port_and_alias() {
+        assert!(same_opencode_route(
+            "http://127.0.0.1:8791/p/provider/v1",
+            "http://localhost:18891/p/provider/v1/"
+        ));
+        assert!(same_opencode_route(
+            "http://[::1]:8791/p/provider/v1",
+            "http://127.0.0.1:18891/p/provider/v1"
+        ));
+        assert!(!same_opencode_route(
+            "http://127.0.0.1:8791/p/provider-a/v1",
+            "http://localhost:18891/p/provider-b/v1"
+        ));
+        assert!(!same_opencode_route(
+            "https://api.example.test/p/provider/v1",
+            "https://api.example.test:8443/p/provider/v1"
+        ));
+    }
 }

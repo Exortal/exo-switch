@@ -50,7 +50,9 @@ fn check_opencode_wiring() {
         "plugins": ["example"],
         "provider": {"other": {}, "exoproxy": {"options": {"baseURL": old}}},
         "providers": {"other": {}, "exoproxy": {
-            "settings": {"baseURL": old, "timeout": 10000}, "models": {"stale": {}}
+            "package": "@opencode/ai/providers/openai/responses",
+            "settings": {"baseURL": old, "timeout": 10000},
+            "models": {"stale": {}, (model): {"name":"old", "limit":{"context":512}}}
         }}
     });
     std::fs::write(&path, original.to_string()).unwrap();
@@ -73,6 +75,66 @@ fn check_opencode_wiring() {
     wire().unwrap();
     assert_eq!(read(), saved);
 
+    let adapter = "@opencode/ai/providers/openai/responses";
+    let custom = json!({
+        "name": "GPT-6.3 Astra",
+        "capabilities": {
+            "reasoning": {"supported":true,"effort":["low","medium","high","xhigh","max"]},
+            "input":["text","image"], "output":["text"], "tools":true
+        },
+        "limit": {"context":1050000,"output":128000},
+        "variants": {"max":{"reasoningEffort":"max"}}
+    });
+    let mut existing = saved.clone();
+    existing["providers"]["exoproxy"]["package"] = json!(adapter);
+    existing["providers"]["exoproxy"]["models"] = json!({(model):custom, "stale":{}});
+    existing["provider"]["exoproxy"]["npm"] = json!("@ai-sdk/openai");
+    existing["provider"]["exoproxy"]["models"] = json!({(model):{"reasoning":true}});
+    std::fs::write(&path, existing.to_string()).unwrap();
+    wire().unwrap();
+    let rewired = read();
+    let v2 = &rewired["providers"]["exoproxy"];
+    assert_eq!(v2["package"], adapter);
+    assert_eq!(v2["models"], json!({(model):custom}));
+    let legacy = &rewired["provider"]["exoproxy"];
+    assert_eq!(legacy["npm"], "@ai-sdk/openai");
+    assert_eq!(
+        legacy["models"],
+        json!({(model):{"reasoning":true,"name":model}})
+    );
+    wire().unwrap();
+    assert_eq!(read(), rewired);
+
+    let overrides = config::data_dir().join("opencode-overrides.json");
+    std::fs::create_dir_all(overrides.parent().unwrap()).unwrap();
+    let patch = json!({"xingchi": {
+        "package": "custom-adapter",
+        "models": {(model): {"limit":{"context":4096}}, "unselected":{}},
+        "legacy_models": {(model): {"name":"Legacy"}}
+    }});
+    std::fs::write(&overrides, patch.to_string()).unwrap();
+    wire().unwrap();
+    let saved = read();
+    let v2 = &saved["providers"]["exoproxy"];
+    assert_eq!(v2["package"], "custom-adapter");
+    let mut expected = custom.clone();
+    expected["limit"]["context"] = json!(4096);
+    assert_eq!(v2["models"], json!({(model):expected}));
+    assert_eq!(
+        saved["provider"]["exoproxy"]["models"][model],
+        json!({"name":"Legacy","reasoning":true})
+    );
+    std::fs::write(&overrides, r#"{"xingchi":{"models":[]}}"#).unwrap();
+    assert!(wire().is_err());
+    assert_eq!(read(), saved);
+    std::fs::remove_file(overrides).unwrap();
+
+    let mut responses = cfg.clone();
+    responses.providers.get_mut("xingchi").unwrap().protocol = "responses".into();
+    std::fs::write(&path, "{}").unwrap();
+    wire_opencode(&responses, Some("xingchi"), Some(model), false, &[]).unwrap();
+    assert_eq!(read()["providers"]["exoproxy"]["package"], adapter);
+
     for input in [
         json!({}),
         json!({"provider": original["provider"]}),
@@ -93,12 +155,39 @@ fn check_opencode_wiring() {
         "[]",
         r#"{"providers":[]}"#,
         r#"{"providers":{"exoproxy":{"settings":false}}}"#,
+        r#"{"providers":{"exoproxy":{"models":[]}}}"#,
     ] {
         std::fs::write(&path, invalid).unwrap();
         assert!(wire().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     }
     std::fs::remove_file(path).unwrap();
+}
+
+fn chat_relay(body: &[u8]) -> Response {
+    let chat: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(chat["messages"][0]["content"], "hello");
+    let schema = &chat["tools"][0]["function"]["parameters"]["properties"];
+    assert_eq!(schema["reasoning_effort"]["type"], "string");
+    if let Some(effort) = chat.get("reasoning_effort") {
+        assert_eq!(effort, "high");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {"message":"Unknown parameter: reasoning_effort"}
+            })),
+        )
+            .into_response();
+    }
+    if chat["stream"] == true {
+        let chunk = json!({"choices":[{"delta":{"content":"accepted"},"finish_reason":"stop"}]});
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+        )
+            .into_response();
+    }
+    Json(json!({"choices":[{"message":{"role":"assistant","content":"accepted"},"finish_reason":"stop"}]})).into_response()
 }
 
 async fn exercise() {
@@ -112,6 +201,7 @@ async fn exercise() {
             async move {
                 calls.fetch_add(1, Ordering::Relaxed);
                 match uri.path() {
+                    "/v1/chat/completions" => chat_relay(&body),
                     "/v1beta/models/native:generateContent" => {
                         assert_eq!(uri.query(), None);
                         assert_eq!(h["x-goog-api-key"], "synthetic-chosen");
@@ -149,6 +239,7 @@ async fn exercise() {
     let cfg = serde_json::from_value(json!({"default_provider":"g","privacy_filter_enabled":true,
         "blocked_models":["small-fallback"], "notify_luna":false,
         "aggregated_models":["exo/g/native"],"providers":{
+        "c":{"name":"Chat","base_url":format!("http://{addr}/v1"),"protocol":"chat_completions","keys":["fixture-c"]},
         "g":{"name":"Gemini","base_url":format!("http://{addr}/v1beta"),"protocol":"gemini","keys":["synthetic-chosen"],"user_agent":"fixture-harness/2"},
         "r":{"name":"Responses","base_url":format!("http://{addr}/v1"),"protocol":"responses","keys":["fixture-r"]}
     }})).unwrap();
@@ -253,6 +344,20 @@ async fn exercise() {
     state.update_config(|cfg| cfg.blocked_models.push("cache-me".into()));
     assert_eq!(replay().await.status(), StatusCode::BAD_REQUEST);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
+    state.update_config(|cfg| cfg.external_cache_enabled = false);
+    for stream in [false, true] {
+        let before = calls.load(Ordering::Relaxed);
+        let res = request("c", "responses", "/v1/responses", json!({
+            "model":"effort-test", "input":"hello", "stream":stream, "reasoning":{"effort":"high"},
+            "tools":[{"type":"function","name":"example","parameters":{
+                "type":"object","properties":{"reasoning_effort":{"type":"string"}}
+            }}]
+        })).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let data = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&data).contains("accepted"));
+        assert_eq!(calls.load(Ordering::Relaxed), before + 2);
+    }
     server.abort();
     check_session_filter_e2e().await;
 }
