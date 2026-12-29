@@ -15,29 +15,35 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Security & secret hygiene check
+      - name: Check tracked files for secrets
         shell: pwsh
-        run: |
-          $patterns = @('\bsk-proj-[A-Za-z0-9_-]{20,}\b', '\bsk-ant-[A-Za-z0-9_-]{20,}\b', '\bsk-or-v1-[A-Za-z0-9_-]{20,}\b', '\bAIzaSy[A-Za-z0-9_-]{25,}\b', '\bghp_[A-Za-z0-9]{20,}\b', '\bAKIA[0-9A-Z]{16}\b')
-          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1,*.sh |
-            Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
-          $found = @()
-          foreach ($f in $files) {
-            $txt = Get-Content -Raw -LiteralPath $f.FullName -ErrorAction SilentlyContinue
-            foreach ($p in $patterns) {
-              if ($txt -match $p) { $found += "$($f.FullName) matched $p" }
-            }
-          }
-          if ($found.Count -gt 0) {
-            Write-Error ("Secret hygiene check failed:`n" + ($found -join "`n"))
-            exit 1
-          }
-          Write-Host "Secret hygiene check passed."
+        run: ./scripts/check-secrets.ps1
+
+      - name: Set up Node.js for plugin tests
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Run offline plugin tests
+        run: >-
+          node --test plugins/harness-themer/themer.test.mjs
+          plugins/harness-themer/themer.gui.test.mjs plugins/oauth-quota/quota.test.mjs
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting in both workspaces
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -47,7 +53,7 @@ jobs:
             src-tauri
 
       - name: Cargo tests
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
 
       - name: Cargo release build
         run: cargo build --release --locked
@@ -60,7 +66,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux GTK3 & WebKitGTK 4.1 dependencies
         run: |
@@ -89,7 +97,7 @@ jobs:
             src-tauri
 
       - name: Cargo tests (Linux)
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
 
       - name: Cargo release build (Linux)
         run: cargo build --release --locked

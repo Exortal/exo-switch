@@ -17,7 +17,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -28,12 +28,14 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve version & tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         shell: pwsh
         run: |
           $cargoToml = Get-Content -Raw Cargo.toml
@@ -42,17 +44,17 @@ jobs:
           } else {
             throw "Could not parse version from Cargo.toml"
           }
-          $tag = if ("${{ github.event_name }}" -eq "push") {
-            "${{ github.ref_name }}"
-          } elseif ("${{ inputs.tag }}" -ne "") {
-            "${{ inputs.tag }}"
+          $tag = if ($env:GITHUB_EVENT_NAME -eq "push") {
+            $env:GITHUB_REF_NAME
+          } elseif ($env:INPUT_TAG) {
+            $env:INPUT_TAG
           } else {
             "v$cargoVer"
           }
-          $ver = $tag.TrimStart('v', 'V')
-          if ($ver -ne $cargoVer) {
-            throw "Tag version ($ver) differs from Cargo.toml ($cargoVer)."
+          if ($tag -cne "v$cargoVer") {
+            throw "Expected release tag v$cargoVer."
           }
+          $ver = $cargoVer
           $tauriToml = Get-Content -Raw -LiteralPath "src-tauri\Cargo.toml"
           if ($tauriToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             $tauriVer = $Matches[1]
@@ -64,21 +66,9 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Resolved release: tag=$tag version=$ver"
 
-      - name: Security & secret hygiene audit
+      - name: Check tracked files for secrets
         shell: pwsh
-        run: |
-          $patterns = @('\bsk-proj-[A-Za-z0-9_-]{20,}\b', '\bsk-ant-[A-Za-z0-9_-]{20,}\b', '\bsk-or-v1-[A-Za-z0-9_-]{20,}\b', '\bAIzaSy[A-Za-z0-9_-]{25,}\b', '\bghp_[A-Za-z0-9]{20,}\b', '\bAKIA[0-9A-Z]{16}\b')
-          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1,*.sh |
-            Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
-          foreach ($f in $files) {
-            $txt = Get-Content -Raw -LiteralPath $f.FullName -ErrorAction SilentlyContinue
-            foreach ($p in $patterns) {
-              if ($txt -match $p) {
-                throw "Secret hygiene check failed: $($f.FullName) matched $p"
-              }
-            }
-          }
-          Write-Host "Hygiene audit passed: zero leaked keys."
+        run: ./scripts/check-secrets.ps1
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -91,7 +81,7 @@ jobs:
             src-tauri
 
       - name: Run Rust test suite
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
 
       - name: Build LTO-optimized Windows release binary
         run: cargo build --release --locked
@@ -143,7 +133,7 @@ jobs:
           Remove-Item -Recurse -Force "dist\stage"
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-windows-x64
           path: |
@@ -157,7 +147,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux GTK3 & WebKitGTK 4.1 dependencies
         run: |
@@ -206,7 +198,7 @@ jobs:
           rm -rf dist/stage
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-x64
           path: |
@@ -214,21 +206,25 @@ jobs:
             dist/exo-switch-v${{ needs.build-windows.outputs.version }}-linux-x64.tar.gz
 
   publish:
+    permissions:
+      contents: write
     name: Checksums & Publish GitHub Release
     needs: [build-windows, build-linux]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist-windows-x64
           path: dist
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist-linux-x64
           path: dist
@@ -309,7 +305,7 @@ jobs:
           PY
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
           path: |
@@ -323,7 +319,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: ${{ inputs.dry_run != true }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-windows.outputs.tag }}
           name: Exo Switch ${{ needs.build-windows.outputs.tag }}
