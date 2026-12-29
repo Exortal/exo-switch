@@ -1,4 +1,4 @@
-//! Silent Compaction: lossless prefix-cached history folding, mid-thread
+//! Silent Compaction: bounded prefix-cached history folding, mid-thread
 //! encrypted-content decrypt repair, RFC 9562 UUIDv7 session alias rotation,
 //! inbound `zstd`/`gzip`/`deflate`/`br` request decoding, and on-demand
 //! `/v1/responses/compact` escalation.
@@ -93,7 +93,7 @@ pub fn decode_inbound_body(headers: &axum::http::HeaderMap, raw: &Bytes) -> Opti
             }
         }
     }
-    if encodings.is_empty() {
+    if encodings.is_empty() || encodings.len() > 4 {
         return None;
     }
 
@@ -1132,7 +1132,7 @@ pub fn strip_undecryptable_content(body: &Bytes) -> (Bytes, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Lossless Prefix-Cached Silent Compaction (Responses `input` & Chat/Anthropic `messages`)
+// 2. Bounded Prefix-Cached Silent Compaction (Responses `input` & Chat/Anthropic `messages`)
 // ---------------------------------------------------------------------------
 
 pub struct FoldResult {
@@ -1881,7 +1881,7 @@ fn fold_body_with_watermark(
             combined = truncate_middle(&combined, MAX_FOLDED_ARCHIVE_CHARS);
         }
         let wrapped = format!(
-            "<compacted_conversation_history steps=\"1-{fold_n}\" note=\"Earlier completed conversation steps compacted losslessly; preserve all facts, file paths, decisions, and tool outcomes.\">\n{combined}\n</compacted_conversation_history>"
+            "<compacted_conversation_history steps=\"1-{fold_n}\" note=\"Earlier steps summarized. Long arguments, results and messages may be truncated. Re-read original files or ask for missing details before relying on omitted content.\">\n{combined}\n</compacted_conversation_history>"
         );
         if let Ok(mut s) = store().lock() {
             s.prune_if_needed();
@@ -2037,7 +2037,7 @@ fn fold_body_with_watermark(
 // 3. On-Demand `/v1/responses/compact` Escalation (cached per prefix)
 // ---------------------------------------------------------------------------
 
-/// Calls `{base_url}/responses/compact` when lossless folding alone cannot clear
+/// Calls `{base_url}/responses/compact` when bounded folding alone cannot clear
 /// a hard context/turn ceiling, caching the compacted output per conversation prefix.
 pub async fn try_compact_escalation(
     client: &reqwest::Client,
@@ -2378,7 +2378,7 @@ mod tests {
     }
 
     #[test]
-    fn single_prompt_120_autonomous_codex_tool_steps_with_reminders_fold_losslessly() {
+    fn single_prompt_120_autonomous_codex_tool_steps_with_reminders_keep_recent_tail() {
         let mut input = vec![
             json!({"role": "developer", "content": "You are Codex."}),
             json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Build the entire project end to end"}]}),
@@ -2428,6 +2428,7 @@ mod tests {
         let arr = v["input"].as_array().unwrap();
         assert_eq!(arr[0]["role"], "developer");
         let folded_txt = arr[1]["content"][0]["text"].as_str().unwrap();
+        assert!(folded_txt.contains("may be truncated"));
         assert!(folded_txt.contains("Build the entire project end to end"));
         assert!(
             !folded_txt.contains("<current_time_reminder>"),

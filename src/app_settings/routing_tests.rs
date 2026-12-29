@@ -132,20 +132,7 @@ impl Exo {
         }))
         .unwrap();
         let state = AppState::new(cfg);
-        let router = Router::new()
-            .route(
-                "/p/:provider_id/v1/*subpath",
-                axum::routing::any(crate::route_named_provider),
-            )
-            .route(
-                "/p/:provider_id/b3code/v1/*subpath",
-                axum::routing::any(crate::b3code::route),
-            )
-            .route(
-                "/v1/*subpath",
-                axum::routing::any(crate::route_default_provider),
-            )
-            .with_state(state.clone());
+        let router = crate::app_router(state.clone());
         let base = serve(router).await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         Exo {
@@ -262,11 +249,8 @@ fn the_thinking_level_reaches_chat_providers() {
             );
             assert_eq!(ask("up-to-high", json!("xhigh"), false).await, is("high"));
             assert_eq!(ask("up-to-high", json!("low"), true).await, is("low"));
-            assert_eq!(
-                ask("no-thinking", json!("max"), false).await,
-                is("max,xhigh,high,")
-            );
-            assert_eq!(ask("no-thinking", json!("max"), true).await, is(""));
+            assert_eq!(ask("no-thinking", json!("max"), false).await, is("max,"));
+            assert_eq!(ask("no-thinking", json!("max"), true).await, is("max,"));
             assert_eq!(ask("no-thinking", json!("low"), true).await, is("low,"));
         })
     });
@@ -746,4 +730,43 @@ fn a_rate_limited_provider_hands_over_instead_of_waiting() {
             })
         },
     );
+}
+
+#[test]
+fn stale_paths_and_compaction_never_reach_a_default() {
+    run("stale_paths_and_compaction_never_reach_a_default", || {
+        block_on(async {
+            let exo = Exo::start().await;
+            for failover in [true, false] {
+                exo.state.update_config(|cfg| cfg.auto_failover = failover);
+                for (route, model, status) in [
+                    ("p/gone/v1/responses", "plain", 404),
+                    ("p/MAIN/v1/chat/completions", "plain", 404),
+                    ("p/gone/v1beta/models/m:generateContent", "plain", 404),
+                    ("p/gone/b3code/v1/responses", "plain", 404),
+                    ("p/main/v1/responses/compact", "exo/gone/secret", 400),
+                    ("v1/responses/compact", "exo/chat/unlisted", 400),
+                ] {
+                    let response = exo
+                        .http
+                        .post(format!("{}/{route}", exo.base))
+                        .json(&json!({"model":model,"input":"fixture only"}))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status().as_u16(), status, "{route}: {model}");
+                }
+            }
+            let rejected = exo
+                .http
+                .post(format!("{}/v1/responses", exo.base))
+                .header("content-encoding", "gzip")
+                .body("not compressed")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), 415);
+            assert!(exo.calls.lock().unwrap().is_empty());
+        })
+    });
 }

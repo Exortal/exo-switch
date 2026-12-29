@@ -286,7 +286,7 @@ pub struct ProxyConfig {
     /// Proactive session alias rotation every N requests (0 = reactive only on session-limit errors).
     #[serde(default)]
     pub session_rotate_after: u64,
-    /// Escalate to `/v1/responses/compact` if lossless folding still hits a context/turn limit.
+    /// Escalate to `/v1/responses/compact` if bounded folding still hits a context/turn limit.
     #[serde(default = "default_true")]
     pub session_compact_fallback: bool,
     #[serde(default = "default_max_retries")]
@@ -1248,18 +1248,12 @@ pub fn resolve_active_provider<'a>(
         return None;
     }
     if let Some(ep) = explicit_pid {
-        if let Some(e) = cfg.providers.get(ep) {
-            return Some((
-                ep.to_string(),
-                e,
-                resolve_provider_display_name(ep, Some(e)),
-            ));
-        }
-        for (k, e) in &cfg.providers {
-            if k.eq_ignore_ascii_case(ep) {
-                return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
-            }
-        }
+        let entry = cfg.providers.get(ep)?;
+        return Some((
+            ep.to_string(),
+            entry,
+            resolve_provider_display_name(ep, Some(entry)),
+        ));
     }
     let def_pid = cfg.default_provider.trim();
     if !def_pid.is_empty() {

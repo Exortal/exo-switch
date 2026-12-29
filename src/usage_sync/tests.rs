@@ -672,3 +672,25 @@ fn cached_tokens_are_part_of_the_input_in_every_format() {
         (130, 100, 5)
     );
 }
+
+#[test]
+fn unrelated_models_with_identical_token_counts_are_distinct() {
+    run(
+        "unrelated_models_with_identical_token_counts_are_distinct",
+        || {
+            let home = home();
+            let t = now();
+            put(
+                &home,
+                EXO_LOG,
+                &[through_exo(t, "different-model", [30, 100, 50])],
+            );
+            put(
+                &home,
+                ".claude/projects/a/one.jsonl",
+                &[claude("same-time", t, [10, 100, 20, 50])],
+            );
+            assert_eq!(totals(&all()["summary"]), [2, 60, 200, 100]);
+        },
+    );
+}

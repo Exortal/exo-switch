@@ -378,13 +378,8 @@ impl Catalog {
                 let Some(provider) = provider else {
                     continue;
                 };
-                if !cfg.providers.contains_key(&provider) {
-                    trace_line(format!(
-                        "PLUGIN_ROUTE_SKIP | slug={:<18} | unknown provider {}",
-                        plugin.manifest.slug, provider
-                    ));
-                    continue;
-                }
+                // Return even a stale match so the caller can reject it instead of
+                // silently routing the prompt to a different rule or the default.
                 let model = route
                     .model_capture
                     .and_then(|i| captures.get(i).map(|m| m.as_str().trim().to_owned()))

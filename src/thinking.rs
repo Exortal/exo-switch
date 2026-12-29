@@ -195,8 +195,7 @@ fn lower(body: &Bytes) -> Option<(&'static str, String, Bytes)> {
         level(value.as_str()?)?.to_string()
     };
     let next = match had.as_str() {
-        "max" => Some("xhigh"),
-        "xhigh" => Some("high"),
+        "max" | "xhigh" => Some("high"),
         _ => None,
     };
     match next {
@@ -242,6 +241,11 @@ pub fn fit(pid: &str, model: &str, body: Bytes) -> Bytes {
 /// After a provider refused the level: the same request with less, to try once more.
 pub fn retry(pid: &str, model: &str, status: u16, error: &str, body: &Bytes) -> Option<Bytes> {
     let (place, had, less) = lower(body)?;
+    if place == "/reasoning_effort" && !matches!(had.as_str(), "max" | "xhigh") {
+        // Unsupported Chat parameters are handled separately by the bridge.
+        // Never drop an ordinary effort for an unrelated invalid value.
+        return None;
+    }
     if !is_refusal(status, error, place) {
         return None;
     }
@@ -392,9 +396,9 @@ mod tests {
         assert_eq!(effort(&fit("p", "m", body("max"))), "max");
         assert_eq!(
             effort(&retry("p", "m", 400, why, &body("max")).unwrap()),
-            "xhigh"
+            "high"
         );
-        assert_eq!(effort(&fit("p", "m", body("max"))), "xhigh");
+        assert_eq!(effort(&fit("p", "m", body("max"))), "high");
         assert_eq!(effort(&fit("p", "other", body("max"))), "max");
         let none = retry("p", "m", 422, why, &body("high")).unwrap();
         assert_eq!(

@@ -133,6 +133,29 @@ fn check_opencode_wiring() {
         saved["provider"]["exoproxy"]["models"][model],
         json!({"name":"Legacy","reasoning":true})
     );
+    let mut combined = cfg.clone();
+    combined
+        .providers
+        .insert("other".into(), combined.providers["xingchi"].clone());
+    let ids = vec![
+        format!("exo/other/{model}"),
+        format!("exo/xingchi@high/{model}"),
+    ];
+    let board = |pid| wire_opencode(&combined, Some(pid), None, false, &ids);
+    board("other").unwrap();
+    let mut multi = read();
+    let models = &mut multi["providers"]["exoproxy"]["models"];
+    assert!(models[&ids[0]].get("limit").is_none());
+    assert_eq!(models[&ids[1]]["limit"]["context"], 4096);
+    assert!(models[&ids[1]].get("capabilities").is_none());
+    models[&ids[0]]["limit"] = json!({"context":123});
+    std::fs::write(&path, multi.to_string()).unwrap();
+    board("xingchi").unwrap();
+    assert_eq!(
+        read()["providers"]["exoproxy"]["models"][&ids[0]]["limit"]["context"],
+        123
+    );
+    std::fs::write(&path, saved.to_string()).unwrap();
     std::fs::write(&overrides, r#"{"xingchi":{"models":[]}}"#).unwrap();
     assert!(wire().is_err());
     assert_eq!(read(), saved);

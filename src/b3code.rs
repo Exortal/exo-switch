@@ -125,6 +125,9 @@ pub async fn route(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !state.config_snapshot().providers.contains_key(&pid) {
+        return wire::unknown_provider();
+    }
     let picked = app_settings::models(APP);
     if method == Method::GET && subpath.trim_matches('/') == "models" && !picked.is_empty() {
         return Json(aggregation::app_model_list(

@@ -14,11 +14,16 @@ variants. Changing the local listener port or switching between `localhost`,
 `127.0.0.1` and `[::1]` keeps the same provider identity. IDs outside the
 new model list are removed.
 
-When the provider changes, even matching model IDs start fresh. V2 uses
+When the provider changes, matching **unqualified** model IDs start fresh.
+An app list can also contain IDs like `exo/relay@high/model`. Those carry their
+own provider, so changing the list's primary route keeps their settings.
+Overrides are read from that model's provider, first by the full ID, then
+by its plain slug. The adapter belongs to the connection, not each model. V2 uses
 `@opencode/ai/providers/openai/responses` for an explicit `responses` provider
 and `@opencode/ai/providers/openai-compatible` otherwise. The legacy default
-is `@ai-sdk/openai-compatible`. An ID alone tells Exo Switch nothing about
-the available reasoning levels or token limits.
+is `@ai-sdk/openai-compatible`. For new thinking-capable models, Exo
+offers low, medium and high as suggestions, not verified provider capabilities.
+A pinned thinking level has no picker. Exo never invents a token limit.
 
 ## Set capabilities for a provider
 

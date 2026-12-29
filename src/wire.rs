@@ -426,6 +426,10 @@ fn is_claude_model_request(path: &str, query: &str, headers: &HeaderMap) -> bool
             || (query.contains("limit=") && !query.contains("client_version=")))
 }
 
+pub fn unknown_provider() -> Response {
+    (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"message":"The requested Exo Switch provider no longer exists. Rewire the app to select a destination.","type":"unknown_provider"}}))).into_response()
+}
+
 pub async fn serve(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
@@ -435,6 +439,14 @@ pub async fn serve(
     mut headers: HeaderMap,
     mut body: Bytes,
 ) -> Response {
+    // Reject a stale path before the model list, protocol selection, watcher or plugins
+    // can supply a different provider. Qualified picks still require a listed destination.
+    if explicit_pid
+        .as_deref()
+        .is_some_and(|pid| !state.config_snapshot().providers.contains_key(pid))
+    {
+        return unknown_provider();
+    }
     // Codex CLI/Desktop sends `Content-Encoding: zstd` (and other SDKs send gzip/deflate/br).
     // Decode inbound compressed JSON once at the entry boundary so Privacy Guard, live metering,
     // streaming detection, Anti-Luna, Model Upgrader, Silent Compaction, and bridges all inspect
@@ -447,6 +459,23 @@ pub async fn serve(
             body = decoded;
             headers.remove(axum::http::header::CONTENT_ENCODING);
             headers.remove(axum::http::header::CONTENT_LENGTH);
+        } else if headers
+            .get_all(axum::http::header::CONTENT_ENCODING)
+            .iter()
+            .any(|v| {
+                !v.to_str().is_ok_and(|s| {
+                    s.split(',')
+                        .all(|part| part.trim().eq_ignore_ascii_case("identity"))
+                })
+            })
+        {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                axum::Json(
+                    json!({"error":{"message":"Cannot safely decode the compressed request."}}),
+                ),
+            )
+                .into_response();
         }
     }
     let path = subpath.trim_matches('/').to_string();
@@ -504,6 +533,9 @@ pub async fn serve(
         .map(|(pid, _)| pid.to_owned())
         .or_else(|| explicit_pid.clone())
         .or_else(|| {
+            if !crate::wiring::is_codex_request(&headers) {
+                return None;
+            }
             state
                 .codex_watcher
                 .lock()

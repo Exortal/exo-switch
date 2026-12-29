@@ -1620,9 +1620,6 @@ pub struct CodexSyncWatcher {
     mp: String,
     mp_url: String,
     rev: u64,
-    last_wire_pid: Option<String>,
-    last_cfg_rev: Option<u64>,
-    sticky_pid: Option<String>,
 }
 
 impl CodexSyncWatcher {
@@ -1677,69 +1674,6 @@ impl CodexSyncWatcher {
             match_provider_id(cfg, Some(&self.mp), &self.mp_url),
             self.rev,
         )
-    }
-
-    pub fn sync_codex_provider(
-        &mut self,
-        headers: &HeaderMap,
-        cfg: &ProxyConfig,
-        explicit_pid: Option<&str>,
-    ) -> (Option<String>, Option<String>) {
-        let (codex_pid, cfg_rev) = self.read_codex_provider(cfg);
-        let norm_explicit = explicit_pid.and_then(|p| match_provider_id(cfg, Some(p), ""));
-        let is_codex = is_codex_request(headers);
-
-        let mut chosen = norm_explicit.clone();
-        if explicit_pid.is_none() {
-            if codex_pid.is_some() {
-                chosen = codex_pid.clone();
-            }
-        } else if is_codex {
-            let cfg_changed = self.last_cfg_rev != Some(cfg_rev);
-            let wire_changed = self.last_wire_pid.is_some()
-                && norm_explicit.is_some()
-                && self.last_wire_pid != norm_explicit;
-
-            if let Some(ref cpid) = codex_pid {
-                if norm_explicit.as_deref() == Some(cpid.as_str()) {
-                    chosen = Some(cpid.clone());
-                } else if cfg_changed {
-                    trace_line(&format!(
-                        "CODEX_SYNC      | route=/p/{}/v1 -> {} (config.toml changed)",
-                        explicit_pid.unwrap_or(""),
-                        cpid
-                    ));
-                    chosen = Some(cpid.clone());
-                } else if wire_changed {
-                    trace_line(&format!(
-                        "CODEX_WIRE      | route=/p/{}/v1 (active wire switch)",
-                        explicit_pid.unwrap_or("")
-                    ));
-                    chosen = norm_explicit.clone();
-                } else if self.sticky_pid.as_deref() == Some(cpid.as_str()) {
-                    chosen = Some(cpid.clone());
-                } else {
-                    chosen = norm_explicit.clone().or_else(|| Some(cpid.clone()));
-                }
-            } else if norm_explicit.is_none() {
-                chosen = explicit_pid.map(|s| s.to_string());
-            }
-
-            self.last_wire_pid = norm_explicit;
-            self.last_cfg_rev = Some(cfg_rev);
-            self.sticky_pid = chosen.clone();
-        } else if norm_explicit.is_none() && codex_pid.is_some() {
-            chosen = codex_pid.clone();
-        }
-
-        let sync_target = if is_codex && chosen.is_some() {
-            chosen.clone()
-        } else {
-            codex_pid
-        };
-
-        let resolved = chosen.or_else(|| explicit_pid.map(|s| s.to_string()));
-        (resolved, sync_target)
     }
 }
 

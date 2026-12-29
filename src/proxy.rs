@@ -1777,7 +1777,7 @@ async fn try_reactive_session_rescue(
                     return true;
                 }
             }
-            // Fallback when provider lacks /responses/compact or escalation is off: tighter lossless fold (keep=6)
+            // Fallback when provider lacks /responses/compact or escalation is off: tighter bounded fold (keep=6)
             let tight = fold_body_reactive(raw_unfolded_body, sf_session_key, 6);
             if tight.changed {
                 mark_fold_sticky(sf_session_key, 6, tight.dual_before, tight.new_boundary);
@@ -2554,18 +2554,13 @@ async fn forward_routed(
     {
         return Json(crate::aggregation::model_list(&cfg_snap)).into_response();
     }
-    // Never let a stale aggregate selection silently use a different provider on normal inference.
-    // Exception: Codex `/v1/responses/compact` can still carry a stale `exo/<pid>/<model>` ID
-    // after aggregation is cleared; resolve it to the named provider if still usable, or fall
-    // back to the active provider so session compaction never gets permanently wedged.
-    let is_compact_path = clean_sub
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case("responses/compact");
-    let mut qualified = is_post && req_model_any.starts_with("exo/");
+    // The same destination rules apply to compaction: it contains the conversation too.
+    let qualified =
+        is_post && (req_model_any.starts_with("exo/") || req_model_any.starts_with("exo-claude/"));
     // Picked in Exo with the model, so it counts more than what the app asks for.
     let thinking =
         crate::aggregation::thinking(&req_model_any).filter(|_| qualified && track_inference);
-    let (synced_pid, sync_target) = if qualified {
+    let synced_pid = if qualified {
         if let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) {
             let pid = pid.to_owned();
             if !is_gemini_path(clean_sub) {
@@ -2575,44 +2570,7 @@ async fn forward_routed(
                 body_bytes = crate::thinking::set(&body_bytes, clean_sub, model, level);
             }
             req_model_any = model.to_owned();
-            (Some(pid), None)
-        } else if is_compact_path {
-            qualified = false;
-            let usable_parsed =
-                crate::aggregation::parse(&req_model_any).and_then(|(pid, model)| {
-                    let m = model.trim();
-                    let ok = !m.is_empty()
-                        && !blocked(m, &cfg_snap.blocked_models)
-                        && cfg_snap.providers.get(pid).is_some_and(|e| {
-                            !e.base_url.trim().is_empty()
-                                && (e.keys.iter().any(|k| !k.trim().is_empty())
-                                    || cfg_snap.sessions.slots(pid, e).is_some())
-                        });
-                    ok.then(|| (pid.to_owned(), m.to_owned()))
-                });
-            if let Some((pid_owned, model_owned)) = usable_parsed {
-                body_bytes = rewrite_request_model(&body_bytes, &model_owned);
-                req_model_any = model_owned;
-                (Some(pid_owned), None)
-            } else {
-                let mut watcher = state.codex_watcher.lock().unwrap();
-                let res = watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref());
-                let valid_fallback = |m: &str| {
-                    let t = m.trim();
-                    !t.is_empty() && !t.starts_with("exo/") && !blocked(t, &cfg_snap.blocked_models)
-                };
-                let fallback_m = resolve_active_provider(&cfg_snap, res.0.as_deref())
-                    .map(|(_, e, _)| e.default_model.trim().to_string())
-                    .filter(|m| valid_fallback(m))
-                    .or_else(|| {
-                        let c = crate::wiring::read_codex_root_value("model", "");
-                        valid_fallback(&c).then_some(c)
-                    })
-                    .unwrap_or_else(|| "gpt-6.3-astra".to_string());
-                body_bytes = rewrite_request_model(&body_bytes, &fallback_m);
-                req_model_any = fallback_m;
-                res
-            }
+            Some(pid)
         } else {
             return (
                 StatusCode::BAD_REQUEST,
@@ -2620,15 +2578,26 @@ async fn forward_routed(
             )
                 .into_response();
         }
-    } else {
-        let mut watcher = state.codex_watcher.lock().unwrap();
-        watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref())
-    };
-    if let Some(target) = sync_target {
-        if cfg_snap.default_provider != target {
-            state.update_config(|c| c.default_provider = target);
+    } else if explicit_pid.is_some() {
+        // A caller cannot change the saved default, or override a named URL by
+        // sending a Codex user agent while a different client is being rewired.
+        if !cfg_snap
+            .providers
+            .contains_key(explicit_pid.as_deref().unwrap_or_default())
+        {
+            return crate::wire::unknown_provider();
         }
-    }
+        explicit_pid
+    } else if crate::wiring::is_codex_request(&headers) {
+        state
+            .codex_watcher
+            .lock()
+            .unwrap()
+            .read_codex_provider(&cfg_snap)
+            .0
+    } else {
+        None
+    };
 
     let plugin_route = if track_inference && !qualified {
         crate::plugins::route(&state, &cfg_snap, &req_model_any, clean_sub)
@@ -2636,6 +2605,9 @@ async fn forward_routed(
         None
     };
     if let Some(decision) = plugin_route.as_ref() {
+        if !cfg_snap.providers.contains_key(&decision.provider) {
+            return crate::wire::unknown_provider();
+        }
         if let Some(model) = decision.model.as_ref() {
             if !is_gemini_path(clean_sub) {
                 body_bytes = rewrite_request_model(&body_bytes, model);
@@ -2647,6 +2619,8 @@ async fn forward_routed(
         .as_ref()
         .map(|decision| decision.provider.as_str())
         .or(synced_pid.as_deref());
+    // An installed routing rule is a pin, not a hint for model substitution or failover.
+    let pinned = qualified || plugin_route.is_some();
     let Some((primary_pid, primary_entry, primary_name)) =
         resolve_active_provider(&cfg_snap, routed_pid)
     else {
@@ -2746,7 +2720,7 @@ async fn forward_routed(
             "LUNA_UPGRADED   | pid={:<11} | dir=outbound       | {} -> {}",
             primary_pid, req_model_any, upgrade_target
         ));
-    } else if !qualified
+    } else if !pinned
         && cfg_snap.model_upgrader_enabled
         && !req_model_any.is_empty()
         && (track_inference || clean_sub.ends_with("count_tokens"))
@@ -2819,7 +2793,7 @@ async fn forward_routed(
     };
 
     // Build strict model-aware failover candidates
-    let candidates: Vec<String> = if track_inference && !qualified && session.is_none() {
+    let candidates: Vec<String> = if track_inference && !pinned && session.is_none() {
         let probes_snap = state
             .probe_states
             .lock()
@@ -2877,11 +2851,11 @@ async fn forward_routed(
         }
 
         let mut fallback_model = entry.fallback_model.trim().to_string();
-        if qualified || blocked(&fallback_model, &cfg_snap.blocked_models) {
+        if pinned || blocked(&fallback_model, &cfg_snap.blocked_models) {
             fallback_model.clear();
         }
 
-        let (mut sent_model, mut req_body) = if qualified {
+        let (mut sent_model, mut req_body) = if pinned {
             (req_model_any.clone(), shaped_raw.clone())
         } else if track_inference && is_gemini_path(clean_sub) {
             (selected_model.clone(), shaped_raw.clone())
@@ -3069,7 +3043,7 @@ async fn forward_routed(
             }
             BridgeMode::None => {}
         }
-        if thinking.is_some() {
+        if thinking.is_some() || bridge_mode == BridgeMode::Chat {
             req_body = crate::thinking::fit(cand_pid, &sent_model, req_body);
             base_body = crate::thinking::fit(cand_pid, &sent_model, base_body);
         }
@@ -3308,7 +3282,7 @@ async fn forward_routed(
                                     &req_body,
                                 )
                                 .or_else(|| {
-                                    if thinking.is_some() {
+                                    if thinking.is_some() || bridge_mode == BridgeMode::Chat {
                                         crate::thinking::retry(
                                             cand_pid,
                                             &sent_model,
@@ -4728,7 +4702,7 @@ async fn forward_routed(
                             &req_body,
                         )
                         .or_else(|| {
-                            if thinking.is_some() {
+                            if thinking.is_some() || bridge_mode == BridgeMode::Chat {
                                 crate::thinking::retry(
                                     cand_pid,
                                     &sent_model,

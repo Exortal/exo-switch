@@ -5,9 +5,9 @@ use chrono::{Local, NaiveDate, TimeZone};
 use std::collections::{HashMap, HashSet};
 
 /// An app may write its log long after the answer, for example once its tools ran.
-const SAME_REQUEST_SECONDS: i64 = 600;
+const SAME_REQUEST_SECONDS: u64 = 600;
 /// Exo's older log lines lack the cached part, so only the output can be compared.
-const OLD_LINE_SECONDS: i64 = 4;
+const OLD_LINE_SECONDS: u64 = 4;
 
 pub fn without_repeats(events: Vec<CompactEvent>, models: &StringInterner) -> Vec<CompactEvent> {
     let (daily, rest): (Vec<_>, Vec<_>) = events.into_iter().partition(|e| e.daily);
@@ -19,24 +19,24 @@ pub fn without_repeats(events: Vec<CompactEvent>, models: &StringInterner) -> Ve
 
     let mut seen = Requests::default();
     for (i, e) in proxy.iter().enumerate() {
-        seen.add(i, e);
+        seen.add(i, e, models);
     }
     let turns = Turns::new(&proxy, models);
     let mut out = proxy;
     let mut unmatched: Vec<_> = own
         .iter()
         .copied()
-        .filter(|e| !seen.take(e) && !turns.covers(e, models))
+        .filter(|e| !seen.take(e, models) && !turns.covers(e, models))
         .collect();
 
     // CC Switch reads the same logs, so its copies are compared with all of them.
     let mut seen = Requests::default();
     for (i, e) in own.iter().chain(&out).enumerate() {
-        seen.add(i, e);
+        seen.add(i, e, models);
     }
     let kept: Vec<_> = one_per_id(imported)
         .into_iter()
-        .filter(|e| !seen.take(e))
+        .filter(|e| !seen.take(e, models))
         .collect();
     left.add(&kept);
     unmatched.extend(kept);
@@ -85,40 +85,43 @@ fn size(e: &CompactEvent) -> (u64, u64) {
 }
 
 fn input(e: &CompactEvent) -> u64 {
-    e.fresh_input + e.cached_input
+    e.fresh_input.saturating_add(e.cached_input)
 }
 
 /// Requests that can each stand for one line in another log.
 #[derive(Default)]
 struct Requests {
-    by_output: HashMap<u64, Vec<(usize, i64, u64)>>,
+    by_output: HashMap<(String, u64), Vec<(usize, i64, u64)>>,
     used: HashSet<usize>,
 }
 
 impl Requests {
-    fn add(&mut self, i: usize, e: &CompactEvent) {
-        if e.output_tokens + input(e) > 0 {
+    fn add(&mut self, i: usize, e: &CompactEvent, models: &StringInterner) {
+        if e.output_tokens > 0 || input(e) > 0 {
             self.by_output
-                .entry(e.output_tokens)
+                .entry((bare(models.resolve(e.model_id)), e.output_tokens))
                 .or_default()
                 .push((i, e.ts, input(e)));
         }
     }
 
     /// Finds the closest unused request with the same numbers, and uses it up.
-    fn take(&mut self, e: &CompactEvent) -> bool {
-        let Some(same_output) = self.by_output.get(&e.output_tokens) else {
+    fn take(&mut self, e: &CompactEvent, models: &StringInterner) -> bool {
+        let Some(same_output) = self
+            .by_output
+            .get(&(bare(models.resolve(e.model_id)), e.output_tokens))
+        else {
             return false;
         };
         let best = same_output
             .iter()
             .filter(|(i, ts, read)| {
-                let apart = (ts - e.ts).abs();
+                let apart = ts.abs_diff(e.ts);
                 let old_line = e.output_tokens > 0 && *read < input(e) && apart <= OLD_LINE_SECONDS;
                 !self.used.contains(i)
                     && (*read == input(e) && apart <= SAME_REQUEST_SECONDS || old_line)
             })
-            .min_by_key(|(_, ts, read)| (*read != input(e), (ts - e.ts).abs()));
+            .min_by_key(|(_, ts, read)| (*read != input(e), ts.abs_diff(e.ts)));
         let Some(&(i, ..)) = best else { return false };
         self.used.insert(i)
     }
@@ -146,9 +149,10 @@ impl Turns {
                 .0
                 .get(&bare(models.resolve(e.model_id)))
                 .is_some_and(|times| {
-                    times
-                        .iter()
-                        .any(|ts| (e.ts - SAME_REQUEST_SECONDS..=e.ts + 5).contains(ts))
+                    times.iter().any(|ts| {
+                        (e.ts.saturating_sub(SAME_REQUEST_SECONDS as i64)..=e.ts.saturating_add(5))
+                            .contains(ts)
+                    })
                 })
     }
 }

@@ -669,12 +669,6 @@ pub fn extract_usage_tokens_full(val: &Value) -> TokenUsage {
     }
 }
 
-/// Extracts (input_tokens, output_tokens) from either Responses or Chat Completions JSON.
-pub fn extract_usage_tokens(val: &Value) -> (u64, u64) {
-    let t = extract_usage_tokens_full(val);
-    (t.input, t.output)
-}
-
 /// Rock-solid token extractor for a complete reassembled SSE line (handles both JSON and fallback regex).
 pub fn extract_tokens_from_sse_line(line: &str, acc: &mut TokenUsage) {
     if !line.contains("tokens") {
