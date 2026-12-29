@@ -24,14 +24,13 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    time::timeout,
+    time::timeout_at,
 };
 
 pub const CAP_ROUTE: &str = "provider.route";
 pub const CAP_OBSERVE: &str = "provider.observe";
 pub const CAP_ACTIONS: &str = "actions";
-/// Lets a provider-scoped action receive the current session's imported OAuth
-/// accounts (`context.oauth_accounts`) on stdin. Tokens never go to env/logs.
+/// A provider-scoped action may receive one host-normalized usage report.
 pub const CAP_QUOTA: &str = "provider.quota";
 
 const MANIFEST: &str = "exo-plugin.json";
@@ -571,7 +570,11 @@ pub async fn run_action(state: Arc<AppState>, req: ActionReq) -> Result<Value, S
     if argv.is_empty() {
         return Err("This plugin has no command for the current platform.".into());
     }
-    let payload = action_payload(&cfg, &plugin, &action, req.input);
+    let mut payload = action_payload(&cfg, &plugin, &action, req.input);
+    if action.scope == "provider" && plugin.manifest.capabilities.iter().any(|c| c == CAP_QUOTA) {
+        let report = crate::balance::plugin_quota(&state, &cfg, &payload["input"]).await?;
+        payload["context"]["oauth_quota"] = report;
+    }
     let value = run_command(
         &plugin.dir,
         &plugin.manifest.slug,
@@ -587,11 +590,7 @@ pub async fn run_action(state: Arc<AppState>, req: ActionReq) -> Result<Value, S
     Ok(value)
 }
 
-/// Build the stdin payload for one explicit action.
-///
-/// `context.oauth_accounts` is added only when the plugin declares
-/// `provider.quota` and the selected action is scoped to a provider. That keeps
-/// imported session tokens away from ordinary app/harness actions.
+/// Credentials are not part of this serialization boundary.
 fn action_payload(
     cfg: &ProxyConfig,
     plugin: &LoadedPlugin,
@@ -600,14 +599,11 @@ fn action_payload(
 ) -> Value {
     let mut provider_ids: Vec<String> = cfg.providers.keys().cloned().collect();
     provider_ids.sort();
-    let mut context = json!({
+    let context = json!({
         "app_version": env!("CARGO_PKG_VERSION"),
         "platform": std::env::consts::OS,
         "provider_ids": provider_ids,
     });
-    if plugin.manifest.capabilities.iter().any(|c| c == CAP_QUOTA) && action.scope == "provider" {
-        context["oauth_accounts"] = json!(cfg.sessions.oauth_accounts());
-    }
     json!({
         "hook": "action",
         "slug": plugin.manifest.slug,
@@ -702,7 +698,7 @@ fn safe_env(cmd: &mut Command) {
     }
 }
 
-async fn read_limited<R: AsyncRead + Unpin>(mut reader: R) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_limited<R: AsyncRead + Unpin>(mut reader: R) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -728,6 +724,11 @@ async fn run_command(
     payload: Value,
     timeout_ms: u64,
 ) -> Result<Value, String> {
+    let payload = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    if payload.len() > MAX_COMMAND_OUTPUT {
+        return Err("Plugin input exceeds 1 MiB.".into());
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(dir)
@@ -741,19 +742,19 @@ async fn run_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start plugin command: {e}"))?;
-    let payload = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&payload)
-            .await
-            .map_err(|e| format!("Could not write plugin input: {e}"))?;
-        drop(stdin);
-    }
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let work = async move {
-        let (status, out, err) = tokio::try_join!(
+        let (status, (), out, err) = tokio::try_join!(
             child.wait(),
+            async move {
+                if let Some(mut stdin) = stdin {
+                    stdin.write_all(&payload).await?;
+                    stdin.shutdown().await?;
+                }
+                Ok::<_, io::Error>(())
+            },
             async {
                 match stdout {
                     Some(reader) => read_limited(reader).await,
@@ -769,7 +770,7 @@ async fn run_command(
         )?;
         Ok::<_, io::Error>((status, out, err))
     };
-    let (status, out, err) = timeout(Duration::from_millis(timeout_ms), work)
+    let (status, out, err) = timeout_at(deadline, work)
         .await
         .map_err(|_| format!("Plugin command timed out after {timeout_ms} ms."))?
         .map_err(|e| format!("Plugin command failed: {e}"))?;
@@ -969,49 +970,60 @@ mod tests {
     }
 
     #[test]
-    fn oauth_accounts_only_attach_to_provider_quota_actions() {
+    fn action_payloads_never_serialize_session_credentials() {
         let mut cfg = ProxyConfig::default();
-        cfg.providers.clear();
         cfg.sessions.test_insert(
             crate::auth_import::CODEX,
-            "slot-codex",
+            "private-slot",
             "synthetic-codex-token",
-            Some("acct-1"),
+            Some("private-account"),
         );
-        cfg.sessions.test_insert(
-            crate::auth_import::ANTHROPIC,
-            "slot-claude",
-            "synthetic-claude-token",
-            None,
-        );
-        cfg.sessions
-            .test_insert("openai-session", "slot-api", "synthetic-api-key", None);
+        for scope in ["app", "provider", "harness"] {
+            let (plugin, action) =
+                test_plugin_with_action("quota-demo", &[CAP_ACTIONS, CAP_QUOTA], scope);
+            let payload = action_payload(&cfg, &plugin, &action, json!({"dryRun":true}));
+            assert!(payload["context"].get("oauth_accounts").is_none());
+            for secret in ["private-slot", "synthetic-codex-token", "private-account"] {
+                assert!(!payload.to_string().contains(secret));
+            }
+        }
+    }
 
-        let (plugin, provider_action) =
-            test_plugin_with_action("quota-demo", &[CAP_ACTIONS, CAP_QUOTA], "provider");
-        let payload = action_payload(&cfg, &plugin, &provider_action, json!({"dryRun": true}));
-        let accounts = payload["context"]["oauth_accounts"].as_array().unwrap();
-        assert_eq!(accounts.len(), 2);
-        assert!(accounts.iter().any(|a| {
-            a["provider"] == "codex-session"
-                && a["slot"] == "slot-codex"
-                && a["account_id"] == "acct-1"
-                && a["access_token"] == "synthetic-codex-token"
-        }));
-        assert!(accounts.iter().any(|a| {
-            a["provider"] == "anthropic-session" && a["access_token"] == "synthetic-claude-token"
-        }));
-        assert!(accounts.iter().all(|a| a["provider"] != "openai-session"));
-
-        let (_, app_action) =
-            test_plugin_with_action("quota-demo", &[CAP_ACTIONS, CAP_QUOTA], "app");
-        let app_payload = action_payload(&cfg, &plugin, &app_action, json!({}));
-        assert!(app_payload["context"].get("oauth_accounts").is_none());
-
-        let (plain_plugin, plain_action) =
-            test_plugin_with_action("plain-demo", &[CAP_ACTIONS], "provider");
-        let plain_payload = action_payload(&cfg, &plain_plugin, &plain_action, json!({}));
-        assert!(plain_payload["context"].get("oauth_accounts").is_none());
+    #[tokio::test]
+    async fn action_deadline_includes_blocked_stdin() {
+        const NAME: &str = "nonreading-test-child";
+        if std::env::var("EXO_PLUGIN_SLUG").as_deref() == Ok(NAME) {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let argv = vec![
+            exe.to_string_lossy().to_string(),
+            "--exact".into(),
+            "plugins::tests::action_deadline_includes_blocked_stdin".into(),
+        ];
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_command(
+                exe.parent().unwrap(),
+                NAME,
+                &argv,
+                json!("a".repeat(900_000)),
+                300,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().contains("timed out"));
+        let oversized = run_command(
+            exe.parent().unwrap(),
+            NAME,
+            &argv,
+            json!("x".repeat(MAX_COMMAND_OUTPUT)),
+            300,
+        )
+        .await;
+        assert!(oversized.unwrap_err().contains("input exceeds"));
     }
 
     #[test]

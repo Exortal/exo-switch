@@ -1,13 +1,9 @@
 #!/usr/bin/env node
 // Exo Switch demo provider plugin: fetch per-OAuth subscription usage windows.
 //
-// The Exo Switch host includes `context.oauth_accounts` for provider-scoped
-// actions when the manifest declares the "provider.quota" capability. Each
-// token is used only for the official usage endpoint of its provider, is sent
-// with redirects disabled, and is never printed or written to disk.
-//
-// Standalone use is also supported: pass `accounts`, `authFiles` or allow the
-// default read of ~/.codex/auth.json and ~/.claude/.credentials.json.
+// A managed action formats the single normalized report supplied by Exo.
+// Standalone invocation can still use explicit inputs. Never auto-discover
+// credentials or combine managed actions with filesystem/network access.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -101,9 +97,6 @@ export function collectAccounts(payload, deps = {}) {
   const warnings = [];
   const filesChecked = [];
   const seen = new Set();
-  let addedSession = 0;
-  let addedExplicit = 0;
-  let addedFiles = 0;
 
   const push = (account) => {
     if (!account.accessToken || !account.provider) return false;
@@ -120,7 +113,7 @@ export function collectAccounts(payload, deps = {}) {
     const kind = providerKind(item.provider);
     const token = typeof item.access_token === 'string' ? item.access_token.trim() : '';
     if (!kind || !token) continue;
-    const added = push({
+    push({
       provider: kind,
       providerLabel: String(item.provider),
       slot: typeof item.slot === 'string' ? item.slot : undefined,
@@ -128,7 +121,7 @@ export function collectAccounts(payload, deps = {}) {
       accessToken: token,
       source: 'session'
     });
-    if (added) addedSession += 1;
+
   }
 
   const explicit = Array.isArray(input.accounts) ? input.accounts : [];
@@ -144,13 +137,13 @@ export function collectAccounts(payload, deps = {}) {
     for (const entry of entries) {
       const kind = providerKind(entry.provider || item.provider);
       if (!kind) continue;
-      const added = push({
+      push({
         provider: kind,
         accountId: typeof entry.accountId === 'string' && entry.accountId.trim() ? entry.accountId.trim() : undefined,
         accessToken: entry.accessToken,
         source: 'input'
       });
-      if (added) addedExplicit += 1;
+
     }
   }
 
@@ -159,20 +152,18 @@ export function collectAccounts(payload, deps = {}) {
     if (typeof file !== 'string' || !file.trim()) continue;
     filesChecked.push(file);
     for (const entry of parseAuthJson(safeReadJson(file, fsImpl))) {
-      const added = push({
+      push({
         provider: entry.provider,
         accountId: entry.accountId,
         accessToken: entry.accessToken,
         source: 'file',
         sourceFile: file
       });
-      if (added) addedFiles += 1;
+
     }
   }
 
-  const hasExplicit = addedSession > 0 || addedExplicit > 0 || addedFiles > 0;
-  const readLocal = input.readLocalAuth === true || (input.readLocalAuth !== false && !hasExplicit);
-  if (readLocal) {
+  if (input.readLocalAuth === true) {
     for (const { provider, file } of localAuthPaths(env, homedir)) {
       filesChecked.push(file);
       if (!fsImpl.existsSync(file)) continue;
@@ -399,6 +390,13 @@ function publicAccount(account) {
 
 /** Entry point for the `quota` action. */
 export async function runQuota(payload, deps = {}) {
+  if (payload?.hook === 'action') {
+    const quota = payload.context?.oauth_quota;
+    if (!quota) return { ok: false, message: 'Choose one imported account in the current Exo Switch dashboard.' };
+    const { provider, account, dryRun, status, checked_at, windows, amounts, plan, low } = quota;
+    if (dryRun) return { ok: true, provider, account, dryRun: true };
+    return { ok: status === 'ok', provider, account, status, checked_at, windows, amounts, plan, low };
+  }
   const input = payload && typeof payload.input === 'object' && payload.input !== null ? payload.input : {};
   const { accounts, filesChecked, warnings } = collectAccounts(payload, deps);
   const notes = [...warnings];
@@ -427,7 +425,7 @@ export async function runQuota(payload, deps = {}) {
       errors: [],
       notes: [
         ...notes,
-        'No OAuth accounts were available. Import Codex/Claude session accounts first, pass input.accounts/authFiles, or add ~/.codex/auth.json or ~/.claude/.credentials.json.'
+        'No OAuth accounts were available. Import Codex/Claude session accounts first, pass input.accounts/authFiles, or explicitly enable readLocalAuth for standalone use.'
       ]
     };
   }
@@ -465,6 +463,9 @@ export async function runQuota(payload, deps = {}) {
 
 /** Entry point for the `explain` action: no network, no token reads. */
 export function explain(payload, deps = {}) {
+  if (payload?.hook === 'action') {
+    return { ok: true, action: 'explain', message: 'Select one imported Codex or Anthropic account. Exo checks its official usage endpoint and supplies only the normalized result. Set dryRun to true to skip the request.' };
+  }
   const fsImpl = deps.fsImpl || fs;
   const homedir = deps.homedir || os.homedir();
   const env = deps.env || process.env;
@@ -484,7 +485,7 @@ export function explain(payload, deps = {}) {
     localAuthFiles: local,
     inputs: {
       dryRun: 'Plan accounts and requests without making network calls.',
-      readLocalAuth: 'true/false; defaults to true only when no session, explicit or authFiles accounts are present.',
+      readLocalAuth: 'Standalone only; false unless explicitly enabled.',
       accounts: '[{ "provider": "codex|anthropic", "accessToken": "...", "accountId": "..." }] or [{ "authFile": "path" }]',
       authFiles: 'Paths to Codex auth.json or Claude credentials JSON files.',
       timeoutMs: `Per-request timeout in milliseconds (${MIN_TIMEOUT_MS}-${MAX_TIMEOUT_MS}, default ${DEFAULT_TIMEOUT_MS}).`,
@@ -493,9 +494,9 @@ export function explain(payload, deps = {}) {
     security: [
       'Access tokens are sent only to the two official HTTPS endpoints above with redirects disabled.',
       'Tokens are never printed, cached or written to disk; dryRun omits them from output.',
-      'Provider-scoped actions of plugins declaring provider.quota receive imported OAuth accounts on stdin from Exo Switch.'
+      'Managed actions receive only a normalized report for one selected account.'
     ],
-    readLocalAuthDefault: input.readLocalAuth !== false
+    readLocalAuthDefault: false
   };
 }
 

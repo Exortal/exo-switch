@@ -596,3 +596,36 @@ fn makers_that_share_nothing_are_not_tried_like_relays() {
             && !shares_nothing("http://localhost:3000/v1")
     );
 }
+
+#[test]
+fn quota_dry_run_selects_only_one_import_position() {
+    isolated_at(
+        "balance::tests::quota_dry_run_selects_only_one_import_position",
+        || {
+            fresh_profile();
+            let mut cfg: ProxyConfig =
+                serde_json::from_value(json!({"providers":{"codex-session":{
+            "name":"Codex","base_url":crate::auth_import::CODEX_BASE,"protocol":"responses"}}}))
+                .unwrap();
+            for n in 1..=2 {
+                cfg.sessions.test_insert(
+                    CODEX,
+                    &format!("slot-{n}"),
+                    "fixture-token",
+                    Some("private-account"),
+                );
+            }
+            let state = AppState::new(cfg.clone());
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let select = |account| json!({"provider":CODEX,"account":account,"dryRun":true});
+                for n in [0, 3] {
+                    assert!(plugin_quota(&state, &cfg, &select(n)).await.is_err());
+                }
+                assert_eq!(
+                    plugin_quota(&state, &cfg, &select(2)).await.unwrap(),
+                    select(2)
+                );
+            });
+        },
+    );
+}

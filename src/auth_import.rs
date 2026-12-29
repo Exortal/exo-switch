@@ -32,20 +32,6 @@ struct Pool {
     rotate: bool,
 }
 
-/// One imported OAuth account for an explicit, provider-scoped plugin action.
-///
-/// This is the only type that exposes the session-only access token. It is
-/// serialized directly to a reviewed plugin's stdin and is never written to
-/// config, logs or the dashboard state. Refresh tokens are never retained.
-#[derive(Clone, serde::Serialize)]
-pub struct OAuthAccount {
-    pub provider: String,
-    pub slot: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
-    pub access_token: String,
-}
-
 #[derive(Clone, Default)]
 pub struct Sessions(HashMap<String, Pool>);
 
@@ -75,38 +61,6 @@ impl Sessions {
 
     pub fn rotates(&self, pid: &str) -> bool {
         self.0.get(pid).is_some_and(|pool| pool.rotate)
-    }
-
-    /// Imported Codex and Anthropic OAuth accounts, sorted for a stable plugin
-    /// payload. API-key imports and unknown providers are never included.
-    pub fn oauth_accounts(&self) -> Vec<OAuthAccount> {
-        let mut out = Vec::new();
-        for (pid, pool) in &self.0 {
-            if pid != CODEX && pid != ANTHROPIC {
-                continue;
-            }
-            for credential in &pool.credentials {
-                let Ok(raw) = credential.token.to_str() else {
-                    continue;
-                };
-                let access_token = raw.strip_prefix("Bearer ").unwrap_or(raw).to_owned();
-                let account_id = credential
-                    .account
-                    .as_ref()
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                out.push(OAuthAccount {
-                    provider: pid.clone(),
-                    slot: credential.slot.clone(),
-                    account_id,
-                    access_token,
-                });
-            }
-        }
-        out.sort_by(|a, b| {
-            (a.provider.as_str(), a.slot.as_str()).cmp(&(b.provider.as_str(), b.slot.as_str()))
-        });
-        out
     }
 
     pub fn authorize(&self, pid: &str, slot: &str, headers: &mut HeaderMap) -> bool {
@@ -342,27 +296,6 @@ impl Sessions {
 mod tests {
     use super::*;
 
-    #[test]
-    fn oauth_accounts_export_only_session_oauth_in_stable_order() {
-        let mut sessions = Sessions::default();
-        sessions.test_insert(CODEX, "b-slot", "synthetic-codex-two", Some("account-b"));
-        sessions.test_insert(CODEX, "a-slot", "synthetic-codex-one", None);
-        sessions.test_insert(ANTHROPIC, "c-slot", "synthetic-claude", None);
-        sessions.test_insert(API, "d-slot", "synthetic-api-key", None);
-        let accounts = sessions.oauth_accounts();
-        assert_eq!(
-            accounts
-                .iter()
-                .map(|a| (a.provider.as_str(), a.slot.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(ANTHROPIC, "c-slot"), (CODEX, "a-slot"), (CODEX, "b-slot"),]
-        );
-        assert_eq!(accounts[0].access_token, "synthetic-claude");
-        assert_eq!(accounts[1].access_token, "synthetic-codex-one");
-        assert!(accounts[1].account_id.is_none());
-        assert_eq!(accounts[2].account_id.as_deref(), Some("account-b"));
-        assert_eq!(accounts[2].access_token, "synthetic-codex-two");
-    }
     fn fixture() -> Import {
         Import {
             model: "demo".into(),

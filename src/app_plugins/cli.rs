@@ -68,15 +68,24 @@ pub async fn run(app: &App, args: &[&str], limit: Duration) -> Result<Output, St
     }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|e| format!("Exo couldn't start {}: {e}.", app.command))?;
     let id = child.id();
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(done)) => Ok(Output {
-            ok: done.status.success(),
-            out: String::from_utf8_lossy(&done.stdout).into_owned(),
-            err: String::from_utf8_lossy(&done.stderr).into_owned(),
+    let stdout = child.stdout.take().ok_or("No plugin stdout")?;
+    let stderr = child.stderr.take().ok_or("No plugin stderr")?;
+    let work = async {
+        tokio::try_join!(
+            child.wait(),
+            crate::plugins::read_limited(stdout),
+            crate::plugins::read_limited(stderr)
+        )
+    };
+    match tokio::time::timeout(limit, work).await {
+        Ok(Ok((status, out, err))) => Ok(Output {
+            ok: status.success(),
+            out: String::from_utf8_lossy(&out).into_owned(),
+            err: String::from_utf8_lossy(&err).into_owned(),
         }),
         Ok(Err(e)) => Err(format!(
             "Exo couldn't read the answer of {}: {e}.",

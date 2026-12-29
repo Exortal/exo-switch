@@ -312,6 +312,51 @@ fn key_headers(entry: &ProviderEntry, key: &str, ask: &Ask) -> HeaderMap {
     headers
 }
 
+/// A quota action may request one account by its one-based import position.
+/// Do not export the slot, account ID, response body or authorization headers.
+pub async fn plugin_quota(
+    state: &AppState,
+    cfg: &ProxyConfig,
+    input: &Value,
+) -> Result<Value, String> {
+    let pid = input
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let asks = match pid {
+        CODEX => read::chatgpt(),
+        ANTHROPIC => read::claude(),
+        _ => return Err("Choose a Codex or Anthropic session provider.".into()),
+    };
+    let account = input
+        .get("account")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&n| n > 0)
+        .ok_or("Select an imported account number, starting at 1.")?;
+    let slots = cfg
+        .providers
+        .get(pid)
+        .and_then(|e| cfg.sessions.slots(pid, e))
+        .unwrap_or_default();
+    let slot = slots
+        .get(account - 1)
+        .ok_or("Import the selected OAuth account first.")?;
+    if input["dryRun"] == true {
+        return Ok(json!({"provider":pid,"account":account,"dryRun":true}));
+    }
+    let report = ask_all(&state.session_client, &asks, true, |_| {
+        let mut headers = HeaderMap::new();
+        cfg.sessions.authorize(pid, slot, &mut headers);
+        headers
+    })
+    .await;
+    Ok(
+        json!({"provider":pid,"account":account,"status":report.status,"checked_at":report.checked_at,
+        "windows":report.found.windows,"amounts":report.found.amounts,"plan":report.found.plan,"low":report.low}),
+    )
+}
+
 /// `by_hand`: the user pressed the button, now or before, so Exo tries every provider.
 async fn check(state: &AppState, pid: &str, entry: &ProviderEntry, by_hand: bool) -> Report {
     let cfg = state.config_snapshot();

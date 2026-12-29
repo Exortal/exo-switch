@@ -2648,7 +2648,18 @@ async function loadPlugins() {
       button.style.margin = '8px 6px 0 0';
       button.disabled = !d.enabled || p.disabled || !p.has_command;
       button.textContent = action.name + (action.scope ? ' (' + action.scope + ')' : '');
-      button.onclick = () => runPluginAction(p.slug, action.id);
+      const quota = action.scope === 'provider' && p.capabilities?.includes('provider.quota');
+      let account;
+      if (quota) {
+        account = document.createElement('select');
+        account.setAttribute('aria-label', 'OAuth account for ' + action.name);
+        account.add(new Option('Choose an imported OAuth account', ''));
+        for (const provider of S.providers.filter(row => row.session_only && ['codex-session','anthropic-session'].includes(row.id))) {
+          for (let i = 1; i <= provider.key_count; i++) account.add(new Option(provider.name + ' · Account ' + i, provider.id + ':' + i));
+        }
+        card.append(account);
+      }
+      button.onclick = () => runPluginAction(p.slug, action.id, account?.value);
       card.append(button);
     }
     list.append(card);
@@ -2663,7 +2674,7 @@ async function loadPlugins() {
   if (!list.children.length) list.textContent = 'No plugins found. Copy a plugin folder into the directory above, then reload.';
   toolStatus(`${(d.plugins || []).length} plugin(s) loaded${d.enabled ? '' : ' · enable local plugins to run them'}`);
 }
-async function runPluginAction(slug, action) {
+async function runPluginAction(slug, action, selection) {
   let input = {};
   const raw = byId('pluginActionInput')?.value.trim() || '';
   if (raw) {
@@ -2671,6 +2682,11 @@ async function runPluginAction(slug, action) {
     catch { toast('Action input must be valid JSON'); return; }
   }
   try {
+    if (selection !== undefined) {
+      if (!selection) { toast('Select an imported OAuth account first.'); return; }
+      const [provider, number] = selection.split(':');
+      input = {provider, account: Number(number), dryRun: input?.dryRun === true};
+    }
     const result = await toolRequest('plugins/action', {slug, action, input});
     byId('pluginResult').textContent = JSON.stringify(result, null, 2);
   } catch (e) { byId('pluginResult').textContent = e.message || 'Plugin action failed.'; }
