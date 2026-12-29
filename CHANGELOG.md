@@ -2,13 +2,13 @@
 
 ## v2.1.0 | 2026-12-29 | Many Providers, Balances & Safer Tool Calls
 
-This integration of BrokenDecoder’s A1 and PR #15 is the proposed next release. Every app can use models from several providers at once, and tools work across Claude, Gemini and Chat Completions providers.
+This proposed release combines BrokenDecoder’s Alpha (A1), PR #15 and the changes on main since v2.0.4. Choose models from several providers for one app; apps with a single model slot keep a separate list in Exo. Cross-provider tool calls use the selected wire format.
 
 ### New
 - Connect an app to models from several providers at once, undo changes to its settings step by step, or remove Exo from it.
 - Connect **b3 code**, T3 Code's server written in Blood, like any other app: pick its models from any provider, and see its requests on the Routing page. It needs a b3 code build that has the Exo Switch provider.
 - See what is left at each provider in the list and on its page: money, or the 5 hour, weekly and monthly quota of a plan and when it starts again. Exo warns when little is left, and says why when a provider doesn't share it. Works with DeepSeek, OpenRouter, Kimi, GLM, MiniMax, SiliconFlow, StepFun, Novita, MiMo, OpenCode Go, Ollama Cloud, common relays, and signed-in ChatGPT and Claude accounts.
-- Pick how hard each model thinks when giving it to an app. Exo writes the level into every request, and tries a lower one if a provider refuses it.
+- Set a reasoning level per app and model. Exo translates it for compatible providers and can try a lower level after an explicit effort rejection.
 - Offer low, medium and high thinking in OpenCode, and keep your own model settings and adapter there when the same provider is connected again (#14).
 - Stop showing Exo's own address and "Proxy On" in the window. Pause and copy the address under Apps.
 - The Routing page shows which app uses which model from which provider, with requests moving along the lines. Click an app, model or provider to follow it.
@@ -45,9 +45,12 @@ This integration of BrokenDecoder’s A1 and PR #15 is the proposed next release
 ### Safety and compatibility
 - Open the management dashboard from the tray, desktop window or private local launcher. A bare loopback address no longer grants access to keys, settings, history or event streams.
 - Keep saved keys and custom header values out of provider reads and key-free backups. Confirm exports, mirror promotion and desktop restarts. Restore profile-specific Codex backups and roll back incomplete wiring.
-- Choose which local histories can be read. Automatic network checks, catalog scans and on-wire model tests require a local opt-in. Restrict disk cache files to named buckets and rotate usage logs.
+- Choose which local histories can be read. Automatic network checks, catalog scans and on-wire model tests require a local opt-in. A catalog refresh never sends inference prompts. Restrict disk cache files to named buckets and rotate usage logs.
+- Review provider counts, address changes and affected settings before importing a backup. Protect against concurrent edits; importing a file cannot grant local permissions. Ask separately before bringing in CC Switch usage history.
 - Choose a new protocol per upstream candidate before the first response byte. In strict Auto mode, trying other protocols on the same provider is opt-in. Support keyless loopback endpoints, service-specific OAuth wiring, Gemini schemas and honest HTTP stream errors.
-- In-app installation requires an official stable release and GitHub CLI verification of the release workflow's attested checksum manifest. Manual installation remains available.
+- In-app installation requires a newer official stable release and GitHub CLI verification of the release workflow's attested checksum manifest. Quit the tray and window before a manual upgrade. The updater no longer force-closes processes by name.
+- Silent Compaction is lossy. Older messages, tool arguments and results can be shortened or omitted. Turn compaction off if exact history is required.
+- Treat failed, cancelled and interrupted streams as such even after HTTP 200. Release idle streams when clients disconnect, reject empty model probes and include Gemini cached and thinking tokens in usage.
 
 ### Fixed
 - Fix ZCode not showing the models Exo gave it, also when its data folder was moved. Save the models for ZCode again under Apps to repair its settings.
