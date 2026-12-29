@@ -7,7 +7,7 @@
   "turn_limit_keep_recent": 30,
   "max_retries": 10,
   "wire_via_proxy": true,
-  "restart_codex_on_switch": true,
+  "restart_desktop_after_wiring": false,
   "auto_failover": true,
   "strict_model_failover": true,
   "failover_queue": [],

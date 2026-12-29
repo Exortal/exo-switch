@@ -1870,9 +1870,6 @@ fn merge_import(
     if has("wire_via_proxy") {
         cfg.wire_via_proxy = file.wire_via_proxy;
     }
-    if has("restart_codex_on_switch") {
-        cfg.restart_codex_on_switch = file.restart_codex_on_switch;
-    }
     if has("session_compact_fallback") {
         cfg.session_compact_fallback = file.session_compact_fallback;
     }

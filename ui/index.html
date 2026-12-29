@@ -1999,7 +1999,7 @@ const ACCENTS = ['#E86A33','#22C55E','#38BDF8','#60A5FA','#818CF8','#A855F7','#F
 let S = {
   enabled: true, onboarding_seen: true, auto_start: false, has_codex_backup: false,
   default_provider: '', codex_active_provider: '',
-  wire_via_proxy: true, restart_codex_on_switch: true,
+  wire_via_proxy: true, restart_codex_on_switch: false,
   settings: {
     cooldown_seconds: 60, turn_limit_max: 0, turn_limit_keep_recent: 20, max_retries: 10,
     session_filter_mode: 'auto', session_rotate_after: 0, session_compact_fallback: true,
@@ -2794,9 +2794,10 @@ async function toggleProxy() {
 }
 
 async function toggleRestartMode() {
-  S.restart_codex_on_switch = !S.restart_codex_on_switch;
+  const enabled = !S.restart_codex_on_switch;
+  if (enabled && !confirm('After wiring, ask a single matching desktop window to close and reopen? Save work first. Exo will not force an app to quit.')) return;
+  if (await saveSetting({restart_codex_on_switch: enabled})) S.restart_codex_on_switch = enabled;
   renderAll();
-  await fetch('/_api/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ restart_codex_on_switch: S.restart_codex_on_switch }) });
 }
 
 /* The model the user picked, if this provider lists it. */
@@ -2897,6 +2898,8 @@ async function wireClient(kind, viaProxy = true) {
   if (targetProv?.session_only && (kind !== 'codex' || !viaProxy)) {
     return toast(`${targetProv.name} is a Codex session account and can only be wired to Codex via Exo Proxy.`);
   }
+  if (!viaProxy && !confirm('Direct mode uses a matching key already in your environment. Custom headers are written to Codex settings. Continue?')) return;
+  if (kind === 'cli' && !confirm('Replace OPENAI_BASE_URL, OPENAI_API_KEY and OPENAI_MODEL for your user account? Undo history will keep their previous values locally.')) return;
   await Setup.run(kind, targetPid, '/_api/wire/' + kind, {
     provider_id: selectedPid || undefined,
     via_proxy: viaProxy,

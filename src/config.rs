@@ -302,7 +302,8 @@ pub struct ProxyConfig {
     pub max_retries: usize,
     #[serde(default = "default_wire_via_proxy")]
     pub wire_via_proxy: bool,
-    #[serde(default = "default_restart_app")]
+    // The old restart_codex_on_switch default was true, not consent.
+    #[serde(default, rename = "restart_desktop_after_wiring")]
     pub restart_codex_on_switch: bool,
     #[serde(default = "default_true")]
     pub auto_failover: bool,
@@ -407,9 +408,6 @@ fn default_max_retries() -> usize {
 fn default_wire_via_proxy() -> bool {
     true
 }
-fn default_restart_app() -> bool {
-    true
-}
 fn default_circuit_threshold() -> u32 {
     3
 }
@@ -440,7 +438,7 @@ impl Default for ProxyConfig {
             session_compact_fallback: true,
             max_retries: default_max_retries(),
             wire_via_proxy: true,
-            restart_codex_on_switch: true,
+            restart_codex_on_switch: false,
             auto_failover: true,
             strict_model_failover: true,
             failover_queue: Vec::new(),
@@ -1528,4 +1526,17 @@ mod damaged_settings_tests {
             },
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_restart_requires_explicit_consent() {
+    assert!(!ProxyConfig::default().restart_codex_on_switch);
+    let load = |s: &str| {
+        serde_json::from_str::<ProxyConfig>(s)
+            .unwrap()
+            .restart_codex_on_switch
+    };
+    assert!(!load(r#"{"restart_codex_on_switch":true}"#));
+    assert!(load(r#"{"restart_desktop_after_wiring":true}"#));
 }

@@ -969,310 +969,29 @@ pub(crate) fn after_wiring(
     Ok(message)
 }
 
-pub fn restart_codex_desktop_app() {
-    if crate::config::sandboxed() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps_cmd = r#"
-$exePath = $null
-$pidsToKill = New-Object System.Collections.Generic.HashSet[int]
+#[cfg(windows)]
+const WINDOWS_RESTART: &str = include_str!("../scripts/restart-desktop.ps1");
 
-# Find EVERY process belonging to OpenAI.Codex (UI, renderer, app-server, computer-use, regardless of .exe name)
-$cimProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-  ($_.ExecutablePath -and ($_.ExecutablePath -match '(?i)OpenAI\.Codex')) -or
-  ($_.Name -and ($_.Name -match '^(?i)codex'))
-})
-foreach ($cp in $cimProcs) {
-  [void]$pidsToKill.Add([int]$cp.ProcessId)
-  if (-not $exePath -and $cp.ExecutablePath) { $exePath = $cp.ExecutablePath }
-}
-$gpProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(?i)codex' })
-foreach ($proc in $gpProcs) {
-  [void]$pidsToKill.Add([int]$proc.Id)
-  if (-not $exePath) {
-    try {
-      if ($proc.Path) { $exePath = $proc.Path }
-      elseif ($proc.MainModule.FileName) { $exePath = $proc.MainModule.FileName }
-    } catch {}
-  }
-}
-
-if ($pidsToKill.Count -gt 0) {
-  foreach ($pidNum in $pidsToKill) {
-    try { & taskkill.exe /F /T /PID $pidNum 2>$null | Out-Null } catch {}
-    try { Stop-Process -Id $pidNum -Force -ErrorAction SilentlyContinue } catch {}
-  }
-  # Wait until every Codex UI & background process has completely exited
-  for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Milliseconds 200
-    $still = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-      ($_.ExecutablePath -and ($_.ExecutablePath -match '(?i)OpenAI\.Codex')) -or
-      ($_.Name -and ($_.Name -match '^(?i)codex'))
-    })
-    if ($still.Count -eq 0) { break }
-    foreach ($sp in $still) {
-      try { Stop-Process -Id ([int]$sp.ProcessId) -Force -ErrorAction SilentlyContinue } catch {}
-    }
-  }
-  Start-Sleep -Milliseconds 800
-}
-
-$launched = $false
-$isWindowsApps = ($exePath -and ($exePath -match '(?i)\\WindowsApps\\'))
-
-# 1. MSIX / Store App: resolve exact registered AppUserModelId via Get-AppxPackage + Get-StartApps / Get-AppxPackageManifest
-if ($isWindowsApps -or -not $exePath) {
-  $pkg = Get-AppxPackage -Name '*Codex*' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($pkg -and $pkg.PackageFamilyName) {
-    $aumid = $null
-    $sa = Get-StartApps -ErrorAction SilentlyContinue | Where-Object {
-      $_.AppID -like ($pkg.PackageFamilyName + '!*')
-    } | Select-Object -First 1
-    if ($sa -and $sa.AppID) {
-      $aumid = $sa.AppID
-    }
-    if (-not $aumid) {
-      try {
-        $man = Get-AppxPackageManifest -Package $pkg -ErrorAction SilentlyContinue
-        $appNode = $man.Package.Applications.Application | Select-Object -First 1
-        if ($appNode -and $appNode.Id) {
-          $aumid = $pkg.PackageFamilyName + '!' + $appNode.Id
-        }
-      } catch {}
-    }
-    if ($aumid) {
-      Start-Process -FilePath ('shell:AppsFolder\' + $aumid) -ErrorAction SilentlyContinue
-      $launched = $true
-    }
-  }
-  if (-not $launched) {
-    $sa2 = Get-StartApps -ErrorAction SilentlyContinue | Where-Object {
-      $_.AppID -match '(?i)OpenAI\.Codex' -and $_.AppID -like '*!*'
-    } | Select-Object -First 1
-    if ($sa2 -and $sa2.AppID) {
-      Start-Process -FilePath ('shell:AppsFolder\' + $sa2.AppID) -ErrorAction SilentlyContinue
-      $launched = $true
-    }
-  }
-}
-
-# 2. Standalone non-WindowsApps desktop .exe
-if (-not $launched -and $exePath -and -not $isWindowsApps -and (Test-Path -LiteralPath $exePath)) {
-  Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath) -ErrorAction SilentlyContinue
-  $launched = $true
-}
-
-# 3. Last-resort Start Menu / Desktop shortcut fallback (only if TargetPath actually exists)
-if (-not $launched) {
-  try {
-    $wsh = New-Object -ComObject WScript.Shell
-    $dirs = @(
-      "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
-      "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
-      "$env:USERPROFILE\Desktop",
-      "$env:PUBLIC\Desktop"
-    ) | Where-Object { Test-Path -LiteralPath $_ }
-    $lnks = Get-ChildItem -Path $dirs -Recurse -Filter '*Codex*.lnk' -ErrorAction SilentlyContinue
-    foreach ($lnk in $lnks) {
-      $target = $wsh.CreateShortcut($lnk.FullName).TargetPath
-      if ($target -and (Test-Path -LiteralPath $target)) {
-        Start-Process -FilePath $lnk.FullName -ErrorAction SilentlyContinue
-        $launched = $true
-        break
-      }
-    }
-  } catch {}
-}
-"#;
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = linux_restart_desktop_app("codex");
-    }
-}
-
-/// Safely restarts (or launches) a desktop GUI harness (Claude Desktop, OpenCode Desktop,
-/// or DeepSeek Harness Desktop) without ever touching terminal/CLI processes.
-/// Returns true if a desktop launch/restart was dispatched for this harness kind.
-pub fn restart_harness_desktop_app(kind: &str) -> bool {
-    if crate::config::sandboxed() {
+fn restart_harness_desktop_app(kind: &str) -> bool {
+    if crate::config::sandboxed() || !matches!(kind, "codex" | "claude" | "opencode" | "deepseek") {
         return false;
     }
-    if kind.eq_ignore_ascii_case("codex") {
-        restart_codex_desktop_app();
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let kind_low = kind.to_lowercase();
-        let (proc_rx, path_rx, pkg_glob, lnk_glob, fallback_exe) = match kind_low.as_str() {
-            "claude" => (
-                r"^(?i)claude$",
-                r"(?i)(\\WindowsApps\\|AnthropicClaude|\\Programs\\Claude\\|\\Claude\\app-)",
-                "*Claude*",
-                "*Claude*.lnk",
-                r"$env:LOCALAPPDATA\AnthropicClaude\claude.exe",
-            ),
-            "opencode" => (
-                r"^(?i)opencode(\s*desktop)?$",
-                r"(?i)(\\WindowsApps\\|\\Programs\\OpenCode\\|\\OpenCode\\)",
-                "*OpenCode*",
-                "*OpenCode*.lnk",
-                r"$env:LOCALAPPDATA\Programs\OpenCode\OpenCode.exe",
-            ),
-            "deepseek" => (
-                r"^(?i)(deepseek([\s_-]*(harness|desktop)){0,2}|dsh[\s_-]*desktop)$",
-                r"(?i)(\\WindowsApps\\|DeepSeek|dsh[\s_-]*desktop)",
-                "*DeepSeek*",
-                "*DeepSeek*.lnk",
-                r"$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe",
-            ),
-            _ => return false,
-        };
-        let ps_cmd = format!(
-            r#"
-$cacheDir = Join-Path $env:USERPROFILE 'ExoProxy'
-$cacheFile = Join-Path $cacheDir 'harness_exe_{kind_low}.txt'
-$all = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessName -match '{proc_rx}' }})
-$exePath = $null
-$guiProcs = @()
-foreach ($proc in $all) {{
-  $fn = $null
-  try {{
-    if ($proc.Path) {{ $fn = $proc.Path }}
-    elseif ($proc.MainModule.FileName) {{ $fn = $proc.MainModule.FileName }}
-  }} catch {{}}
-  $isGui = ($proc.MainWindowHandle -ne 0) -or ($fn -and ($fn -match '{path_rx}'))
-  if ($isGui) {{
-    $guiProcs += $proc
-    if (-not $exePath -and $fn) {{ $exePath = $fn }}
-  }}
-}}
-if ($guiProcs.Count -gt 0 -and -not $exePath) {{
-  foreach ($proc in $all) {{
-    try {{
-      if ($proc.Path) {{ $exePath = $proc.Path; break }}
-      elseif ($proc.MainModule.FileName) {{ $exePath = $proc.MainModule.FileName; break }}
-    }} catch {{}}
-  }}
-}}
-if ($exePath -and ($exePath -notmatch '(?i)\\WindowsApps\\') -and (Test-Path -LiteralPath $exePath)) {{
-  try {{
-    if (-not (Test-Path -LiteralPath $cacheDir)) {{ New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }}
-    Set-Content -LiteralPath $cacheFile -Value $exePath -Encoding UTF8 -Force
-  }} catch {{}}
-}}
-if ($guiProcs.Count -gt 0) {{
-  foreach ($proc in $all) {{
-    try {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }} catch {{}}
-  }}
-  for ($i = 0; $i -lt 20; $i++) {{
-    Start-Sleep -Milliseconds 200
-    if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessName -match '{proc_rx}' }})) {{ break }}
-  }}
-  Start-Sleep -Milliseconds 400
-}}
-
-$launched = $false
-$isWindowsApps = ($exePath -and ($exePath -match '(?i)\\WindowsApps\\'))
-
-# 1. Standalone non-WindowsApps .exe from running process
-if ($exePath -and -not $isWindowsApps -and (Test-Path -LiteralPath $exePath)) {{
-  Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath) -ErrorAction SilentlyContinue
-  $launched = $true
-}}
-
-# 2. Cached .exe path from a previous run (handles custom install folders like D:\...)
-if (-not $launched -and (Test-Path -LiteralPath $cacheFile)) {{
-  try {{
-    $saved = (Get-Content -LiteralPath $cacheFile -Raw -ErrorAction SilentlyContinue).Trim()
-    if ($saved -and (Test-Path -LiteralPath $saved)) {{
-      Start-Process -FilePath $saved -WorkingDirectory (Split-Path -Parent $saved) -ErrorAction SilentlyContinue
-      $launched = $true
-    }}
-  }} catch {{}}
-}}
-
-# 3. MSIX / Store App via Get-AppxPackage + exact registered AUMID
-if (-not $launched) {{
-  $pkg = Get-AppxPackage -Name '{pkg_glob}' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($pkg -and $pkg.PackageFamilyName) {{
-    $aumid = $null
-    $sa = Get-StartApps -ErrorAction SilentlyContinue | Where-Object {{
-      $_.AppID -like ($pkg.PackageFamilyName + '!*')
-    }} | Select-Object -First 1
-    if ($sa -and $sa.AppID) {{ $aumid = $sa.AppID }}
-    if (-not $aumid) {{
-      try {{
-        $man = Get-AppxPackageManifest -Package $pkg -ErrorAction SilentlyContinue
-        $appNode = $man.Package.Applications.Application | Select-Object -First 1
-        if ($appNode -and $appNode.Id) {{ $aumid = $pkg.PackageFamilyName + '!' + $appNode.Id }}
-      }} catch {{}}
-    }}
-    if ($aumid) {{
-      Start-Process -FilePath ('shell:AppsFolder\' + $aumid) -ErrorAction SilentlyContinue
-      $launched = $true
-    }}
-  }}
-}}
-
-# 4. Validated Start Menu or Desktop shortcut (.lnk with existing TargetPath)
-if (-not $launched) {{
-  try {{
-    $wsh = New-Object -ComObject WScript.Shell
-    $dirs = @(
-      "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
-      "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
-      "$env:USERPROFILE\Desktop",
-      "$env:PUBLIC\Desktop"
-    ) | Where-Object {{ Test-Path -LiteralPath $_ }}
-    $lnks = Get-ChildItem -Path $dirs -Recurse -Filter '{lnk_glob}' -ErrorAction SilentlyContinue
-    foreach ($lnk in $lnks) {{
-      $target = $wsh.CreateShortcut($lnk.FullName).TargetPath
-      if ($target -and (Test-Path -LiteralPath $target)) {{
-        try {{
-          if (-not (Test-Path -LiteralPath $cacheDir)) {{ New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }}
-          Set-Content -LiteralPath $cacheFile -Value $target -Encoding UTF8 -Force
-        }} catch {{}}
-        Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) -ErrorAction SilentlyContinue
-        $launched = $true
-        break
-      }}
-    }}
-  }} catch {{}}
-}}
-
-# 5. Default known install path fallback
-if (-not $launched) {{
-  $defExe = "{fallback_exe}"
-  if ($defExe -and (Test-Path -LiteralPath $defExe)) {{
-    Start-Process -FilePath $defExe -WorkingDirectory (Split-Path -Parent $defExe) -ErrorAction SilentlyContinue
-    $launched = $true
-  }}
-}}
-"#,
-            kind_low = kind_low,
-            proc_rx = proc_rx,
-            path_rx = path_rx,
-            pkg_glob = pkg_glob,
-            lnk_glob = lnk_glob,
-            fallback_exe = fallback_exe,
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        true
+        let script = format!("{WINDOWS_RESTART}\nRestart-ExoDesktop '{kind}'");
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .is_ok()
     }
     #[cfg(target_os = "linux")]
     {
@@ -1280,9 +999,42 @@ if (-not $launched) {{
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = kind;
         false
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn restart_selection_requires_a_matching_gui_in_the_same_session() {
+    // Define the functions only. Exercise the selector with fake metadata;
+    // no process enumeration, shutdown or launch is performed by this test.
+    let tests = r#"
+$proc = [pscustomobject]@{ SessionId = 4; MainWindowHandle = 42; Path = 'C:\WindowsApps\OpenAI.Codex_1\app\Codex.exe' }
+if (!(Test-ExoWindow 'codex' $proc 4)) { exit 1 }
+if (Test-ExoWindow 'claude' $proc 4) { exit 2 }
+if (Test-ExoWindow 'codex' $proc 5) { exit 3 }
+$proc.MainWindowHandle = 0
+if (Test-ExoWindow 'codex' $proc 4) { exit 4 }
+$proc.MainWindowHandle = 1
+$proc.Path = 'C:\bin\codex.exe'
+if (Test-ExoWindow 'codex' $proc 4) { exit 5 }
+$proc.Path = 'C:\Programs\Claude\claude.exe'
+if (!(Test-ExoWindow 'claude' $proc 4)) { exit 6 }
+$proc.Path = 'C:\Programs\OpenCode\OpenCode Desktop.exe'
+if (!(Test-ExoWindow 'opencode' $proc 4)) { exit 7 }
+$proc.Path = 'C:\Programs\DeepSeek Harness\DeepSeek Harness.exe'
+if (!(Test-ExoWindow 'deepseek' $proc 4)) { exit 8 }
+"#;
+    let result = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("{WINDOWS_RESTART}\n{tests}"),
+        ])
+        .status()
+        .unwrap();
+    assert!(result.success());
 }
 
 #[cfg(target_os = "linux")]
@@ -1355,7 +1107,9 @@ fn linux_launch_desktop_entry(launcher: &Path, dirs: &[PathBuf], names: &[String
         for entry in entries.flatten() {
             let filename = entry.file_name();
             let low = filename.to_string_lossy().to_ascii_lowercase();
-            if !low.ends_with(".desktop") || !names.iter().any(|name| low.contains(name)) {
+            if !low.ends_with(".desktop")
+                || !names.iter().any(|name| low == format!("{name}.desktop"))
+            {
                 continue;
             }
             // gtk-launch exits after dispatch and can reject a stale desktop entry.
@@ -1390,235 +1144,98 @@ fn desktop_launch_continues_after_rejected_entry() {
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dirs[0].join("app-stale.desktop"), "").unwrap();
     fs::write(dirs[1].join("app-working.desktop"), "").unwrap();
-    let names = [String::from("app-")];
+    let names = [String::from("app-stale"), String::from("app-working")];
     assert!(!linux_launch_desktop_entry(&launcher, &dirs[..1], &names));
     assert!(linux_launch_desktop_entry(&launcher, &dirs, &names));
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Only an identified X11 top-level window can receive a close request.
+/// With Wayland, absent wmctrl, multiple windows or a rejected close, do nothing.
 #[cfg(target_os = "linux")]
 fn linux_restart_desktop_app(kind: &str) -> bool {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-
-    let kind_low = kind.to_ascii_lowercase();
-    let (comm_patterns, desktop_names, fallback_bins): (&[&str], &[&str], &[&str]) =
-        match kind_low.as_str() {
-            "codex" => (
-                &["codex-desktop", "openai-codex", "codex"],
-                &["codex", "openai-codex", "com.openai.codex"],
-                &["codex-desktop", "openai-codex"],
-            ),
-            "claude" => (
-                &["claude-desktop", "claude"],
-                &["claude-desktop", "claude", "anthropic-claude"],
-                &["claude-desktop"],
-            ),
-            "opencode" => (
-                &["opencode-desktop", "opencode"],
-                &["opencode", "opencode-desktop"],
-                &["opencode-desktop"],
-            ),
-            "deepseek" => (
-                &[
-                    "deepseek-harness",
-                    "deepseek-desktop",
-                    "dsh-desktop",
-                    "deepseek",
-                ],
-                &["deepseek-harness", "deepseek-desktop", "dsh-desktop"],
-                &["deepseek-harness", "dsh-desktop"],
-            ),
-            _ => return false,
-        };
-
-    // Never attempt GUI relaunch in a headless non-graphical session.
-    if !std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        && !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    let names: &'static [&str] = match kind {
+        "codex" => &["codex-desktop", "openai-codex", "com.openai.codex"],
+        "claude" => &["claude-desktop", "anthropic-claude"],
+        "opencode" => &["opencode-desktop", "opencode"],
+        "deepseek" => &["deepseek-harness", "deepseek-desktop", "dsh-desktop"],
+        _ => return false,
+    };
+    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
     {
         return false;
     }
-
-    let kind_owned = kind_low.clone();
-    let comms: Vec<String> = comm_patterns.iter().map(|s| s.to_string()).collect();
-    let desktops: Vec<String> = desktop_names.iter().map(|s| s.to_string()).collect();
-    let fallbacks: Vec<String> = fallback_bins.iter().map(|s| s.to_string()).collect();
-
     std::thread::spawn(move || {
-        let self_pid = std::process::id();
-        let self_uid = linux_process_uid(Path::new("/proc/self"));
-        let owned = |pid: u32| {
-            self_uid.is_some_and(|uid| {
-                linux_process_uid(Path::new(&format!("/proc/{pid}"))) == Some(uid)
-            })
+        let Some(uid) = linux_process_uid(Path::new("/proc/self")) else {
+            return;
         };
-        let mut pids: Vec<u32> = Vec::new();
-        let mut discovered_exe: Option<PathBuf> = None;
-        let mut discovered_appimage: Option<PathBuf> = None;
-
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                    continue;
-                };
-                if pid == self_pid {
-                    continue;
-                }
-                let proc_dir = entry.path();
-                if !owned(pid) {
-                    continue;
-                }
-                let comm = fs::read_to_string(proc_dir.join("comm"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase();
-                let exe = fs::read_link(proc_dir.join("exe")).ok();
-                let exe_str = exe
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let cmdline_raw = fs::read(proc_dir.join("cmdline")).unwrap_or_default();
-                let cmdline_lower = String::from_utf8_lossy(&cmdline_raw).to_ascii_lowercase();
-
-                let is_electron_host = exe_str.contains("electron")
-                    || cmdline_lower.contains("--type=renderer")
-                    || cmdline_lower.contains("--type=gpu-process")
-                    || cmdline_lower.contains("--ozone-platform");
-                let name_matches = comms.iter().any(|pat| {
-                    comm == *pat
-                        || exe_str.ends_with(&format!("/{pat}"))
-                        || (is_electron_host && cmdline_lower.contains(pat.as_str()))
-                });
-                if !name_matches {
-                    continue;
-                }
-                // Guard: only match explicit GUI/Electron/AppImage/Flatpak desktop apps,
-                // never piped/non-interactive CLI or subagent processes.
-                let is_gui = is_electron_host
-                    || exe_str.contains("appimage")
-                    || exe_str.contains("desktop")
-                    || exe_str.contains("harness")
-                    || exe_str.contains("/opt/")
-                    || exe_str.contains("/app/");
-                if !is_gui {
-                    continue;
-                }
-                pids.push(pid);
-                if discovered_appimage.is_none() {
-                    if let Ok(env_raw) = fs::read(proc_dir.join("environ")) {
-                        for kv in env_raw.split(|b| *b == 0) {
-                            if let Some(val) = kv.strip_prefix(b"APPIMAGE=") {
-                                let p = PathBuf::from(String::from_utf8_lossy(val).into_owned());
-                                if p.exists() {
-                                    discovered_appimage = Some(p);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if discovered_exe.is_none() {
-                    if let Some(ref p) = exe {
-                        if p.exists() && !p.to_string_lossy().contains(" (deleted)") {
-                            discovered_exe = Some(p.clone());
-                        }
-                    }
-                }
-            }
+        let Ok(list) = Command::new("wmctrl")
+            .arg("-lp")
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        if !list.status.success() {
+            return;
         }
-
-        let cache_file = crate::config::data_dir().join(format!("harness_exe_{kind_owned}.txt"));
-        let best_exec = discovered_appimage.or(discovered_exe);
-        if let Some(ref p) = best_exec {
-            let _ = crate::config::atomic_write_file(&cache_file, p.to_string_lossy().as_bytes());
-        }
-
-        if !pids.is_empty() {
-            for &pid in &pids {
-                if !owned(pid) {
-                    continue;
-                }
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(175));
-                if !pids.iter().copied().any(owned) {
-                    break;
-                }
-            }
-            for &pid in &pids {
-                if owned(pid) {
-                    let _ = Command::new("kill")
-                        .args(["-KILL", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(350));
-        }
-
-        let spawn_detached = |program: &Path| -> bool {
-            let mut cmd = Command::new(program);
-            cmd.stdin(Stdio::null())
+        let windows = String::from_utf8_lossy(&list.stdout);
+        let matches: Vec<_> = windows
+            .lines()
+            .filter_map(|line| {
+                let mut columns = line.split_whitespace();
+                let id = columns.next()?;
+                u64::from_str_radix(id.strip_prefix("0x")?, 16).ok()?;
+                let pid = columns.nth(1)?.parse::<u32>().ok()?;
+                let proc = PathBuf::from(format!("/proc/{pid}"));
+                let exe = fs::read_link(proc.join("exe")).ok()?;
+                let name = exe.file_name()?.to_str()?.to_ascii_lowercase();
+                (linux_process_uid(&proc) == Some(uid) && names.contains(&name.as_str()))
+                    .then_some((id, proc))
+            })
+            .collect();
+        let [(id, proc)] = matches.as_slice() else {
+            return;
+        };
+        if linux_process_uid(proc) != Some(uid)
+            || !Command::new("wmctrl")
+                .args(["-ic", *id])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .process_group(0);
-            if let Some(dir) = program.parent() {
-                if dir.is_dir() {
-                    cmd.current_dir(dir);
-                }
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                true
-            } else {
-                false
-            }
-        };
-
-        // 1. Relaunch captured AppImage/binary from running process
-        if let Some(ref p) = best_exec {
-            if p.exists() && spawn_detached(p) {
-                return;
-            }
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return;
         }
-        // 2. Cached path from a previous run
-        if let Ok(saved) = fs::read_to_string(&cache_file) {
-            let p = PathBuf::from(saved.trim());
-            if p.exists() && spawn_detached(&p) {
-                return;
+        for _ in 0..75 {
+            if !proc.exists() {
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        // 3. Installed desktop entry via gtk-launch (respecting XDG_DATA_HOME / XDG_DATA_DIRS)
+        if proc.exists() {
+            return;
+        }
         let home = crate::config::home_dir();
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local/share"));
-        let mut app_dirs = vec![
+        let mut dirs = vec![
             data_home.join("applications"),
             home.join(".local/share/flatpak/exports/share/applications"),
         ];
-        let data_dirs = std::env::var_os("XDG_DATA_DIRS");
-        app_dirs.extend(linux_system_app_dirs(data_dirs.as_deref()));
-        if linux_launch_desktop_entry(Path::new("gtk-launch"), &app_dirs, &desktops) {
-            return;
-        }
-        // 4. Fallback binary on PATH
-        for bin in fallbacks {
-            if spawn_detached(Path::new(&bin)) {
-                return;
-            }
-        }
+        dirs.extend(linux_system_app_dirs(
+            std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        ));
+        let entries = names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        linux_launch_desktop_entry(Path::new("gtk-launch"), &dirs, &entries);
     });
     true
 }
