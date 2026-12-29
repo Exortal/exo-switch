@@ -417,13 +417,18 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   // This browser has no graphics card. Here it draws anyway, but only for this check.
   await evaluate("window.realContext=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(kind,how){return realContext.call(this,kind,{...how,failIfMajorPerformanceCaveat:false})};EdgeLight.stop();EdgeLight.failed=false;document.querySelector('#view-settings [data-edge=frame]').click()");
   const [busy, drawn, moving] = await light();
-  assert.deepEqual([busy, moving],[true, drawn]);
+  // Headless runners may advertise prefers-reduced-motion. In that mode WebGL
+  // still draws the static frame, but EdgeLight deliberately does not retain an
+  // animation-frame handle. Test both branches instead of making CI depend on
+  // the runner's accessibility preference.
+  const calmMotion = await evaluate("calm.matches");
+  assert.deepEqual([busy, moving],[true, drawn && !calmMotion]);
   if (drawn) {
     assert.equal(await evaluate("EdgeLight.gl.getError()"),0);
     await evaluate("EdgeLight.pulse();innerWidth;dispatchEvent(new Event('resize'));Look.set('motion',false)");
     await until("!EdgeLight.raf");
     await evaluate("Look.set('motion',true)");
-    assert.equal((await light())[2],true);
+    assert.equal((await light())[2],!calmMotion);
   } else {
     assert.equal(await evaluate("EdgeLight.failed"),true);
   }
