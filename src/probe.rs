@@ -264,8 +264,10 @@ pub(crate) fn relay_headers(
         reqwest::header::HeaderValue::from_static("application/json"),
     );
     if crate::wire::native_path("models", entry) {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(api_key) {
-            hdrs.insert("x-goog-api-key", value);
+        if !api_key.is_empty() {
+            if let Ok(value) = reqwest::header::HeaderValue::from_str(api_key) {
+                hdrs.insert("x-goog-api-key", value);
+            }
         }
         apply_provider_headers(&mut hdrs, entry, &entry.base_url);
         return hdrs;
@@ -292,8 +294,10 @@ pub(crate) fn relay_headers(
         if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_codex_ua()) {
             hdrs.insert(reqwest::header::USER_AGENT, uv);
         }
-        if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
-            hdrs.insert(reqwest::header::AUTHORIZATION, av);
+        if !api_key.is_empty() {
+            if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+                hdrs.insert(reqwest::header::AUTHORIZATION, av);
+            }
         }
         hdrs.insert(
             reqwest::header::HeaderName::from_static("originator"),
@@ -722,12 +726,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     }
     push_probe_state(&state, &pid);
 
-    let api_key = entry
-        .keys
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if api_key.is_empty() {
+    let Some(api_key) = entry.relay_key() else {
         let mut map = state.probe_states.lock().unwrap();
         let st = map.entry(pid.clone()).or_default();
         st.state = "nokey".to_string();
@@ -739,7 +738,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         drop(map);
         push_probe_state(&state, &pid);
         return;
-    }
+    };
 
     let base = normalize_base_url(&entry.base_url);
     let url = format!("{}/models", base.trim_end_matches('/'));
@@ -748,7 +747,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         &entry,
         &url,
         reqwest::Method::GET,
-        &api_key,
+        api_key,
         None,
         8,
         false,
@@ -803,7 +802,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         let mut last_probe: Option<ModelProbeResult> = None;
 
         for cand in cands.iter().take(3) {
-            let pr = test_single_model_raw(&state.client, &entry, &api_key, cand).await;
+            let pr = test_single_model_raw(&state.client, &entry, api_key, cand).await;
             let st_s = pr.state.clone();
             last_probe = Some(pr.clone());
             if st_s == "ok" || st_s == "mismatch" {
@@ -943,14 +942,9 @@ pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
     }
     let entry = state.config_snapshot().providers.get(&pid).cloned();
     let Some(entry) = entry else { return };
-    let api_key = entry
-        .keys
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if api_key.is_empty() {
+    let Some(api_key) = entry.relay_key() else {
         return;
-    }
+    };
 
     {
         let mut map = state.probe_states.lock().unwrap();
@@ -971,7 +965,7 @@ pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
     }
     push_probe_state(&state, &pid);
 
-    let res = test_single_model_raw(&state.client, &entry, &api_key, &model).await;
+    let res = test_single_model_raw(&state.client, &entry, api_key, &model).await;
     {
         let mut map = state.probe_states.lock().unwrap();
         let st = map.entry(pid.clone()).or_default();
@@ -1013,12 +1007,7 @@ pub async fn test_provider_models_for_harness(
         return;
     }
 
-    let api_key = entry
-        .keys
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if api_key.is_empty() {
+    let Some(api_key) = entry.relay_key() else {
         {
             let mut map = state.probe_states.lock().unwrap();
             let st = map.entry(pid.clone()).or_default();
@@ -1031,7 +1020,7 @@ pub async fn test_provider_models_for_harness(
         push_probe_state(&state, &pid);
         finish_batch_member(&state, run_id);
         return;
-    }
+    };
 
     let mut models_to_test = {
         let mut map = state.probe_states.lock().unwrap();
@@ -1053,7 +1042,7 @@ pub async fn test_provider_models_for_harness(
             &entry,
             &url,
             reqwest::Method::GET,
-            &api_key,
+            api_key,
             None,
             8,
             false,
@@ -1154,7 +1143,7 @@ pub async fn test_provider_models_for_harness(
         }
         push_probe_state(&state, &pid);
 
-        let res = test_single_model_raw(&state.client, &entry, &api_key, m).await;
+        let res = test_single_model_raw(&state.client, &entry, api_key, m).await;
         let res_state = res.state.clone();
         {
             let mut map = state.probe_states.lock().unwrap();

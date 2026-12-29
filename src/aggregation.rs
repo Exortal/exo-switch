@@ -19,11 +19,7 @@ pub fn usable(cfg: &ProxyConfig, pid: &str, model: &str) -> bool {
             .chars()
             .chain(model.chars())
             .any(|c| c.is_control() || matches!(c, '"' | '\\'))
-        && cfg.providers.get(pid).is_some_and(|e| {
-            !e.base_url.trim().is_empty()
-                && (e.keys.iter().any(|k| !k.trim().is_empty())
-                    || cfg.sessions.slots(pid, e).is_some())
-        })
+        && cfg.providers.get(pid).is_some_and(|e| e.usable(cfg, pid))
 }
 
 /// Claude Code only lists models with "claude" in their ID, so it gets this form.

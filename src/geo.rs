@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use crate::config::{atomic_write_file, data_dir, extract_host, ProxyConfig};
+use crate::config::{atomic_write_file, data_dir, normalize_base_url, ProxyConfig};
 
 const KEEP_SECS: i64 = 7 * 24 * 3600;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -222,6 +222,9 @@ async fn find_place(client: &reqwest::Client, host: &str) -> Place {
 /// Time to open a connection, best of two. None when a VPN or proxy app sits in
 /// between, because that would only measure the app.
 async fn latency(host: &str) -> Option<u64> {
+    if is_local_host(host) {
+        return None;
+    }
     let addr: SocketAddr = tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((host, 443)))
         .await
         .ok()?
@@ -249,11 +252,10 @@ pub async fn locations(
     let wanted: Vec<(String, String, String, bool)> = cfg
         .providers
         .iter()
-        .map(|(id, p)| {
-            let host = extract_host(&p.base_url);
-            let host = host.split(':').next().unwrap_or("").to_string();
-            let keyed = p.keys.iter().any(|k| !k.trim().is_empty());
-            (id.clone(), p.name.clone(), host, keyed)
+        .filter_map(|(id, p)| {
+            let url = reqwest::Url::parse(&normalize_base_url(&p.base_url)).ok()?;
+            let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+            Some((id.clone(), p.name.clone(), host, p.usable(cfg, id)))
         })
         .filter(|(_, _, host, keyed)| !host.is_empty() && (all || *keyed))
         .collect();
@@ -286,7 +288,7 @@ pub async fn locations(
     let me = async {
         match fresh(ME) {
             Some(p) => Some(p),
-            None if wanted.is_empty() => None,
+            None if hosts.iter().all(|host| is_local_host(host)) => None,
             None => locate(client, None).await.map(|p| Place {
                 at: now,
                 ip: String::new(),

@@ -616,7 +616,7 @@ impl AppState {
     }
 
     /// Zero-allocation steady-state key slot picker (only resyncs when keys change).
-    pub fn pick_best_slot(
+    fn pick_best_slot(
         &self,
         pid: &str,
         entry_keys: &[String],
@@ -636,7 +636,8 @@ impl AppState {
                 existing.drain(..).map(|s| (s.key.clone(), s)).collect();
             for raw_k in entry_keys {
                 let k = raw_k.trim();
-                if k.is_empty() {
+                // The caller supplies a single empty slot only for loopback.
+                if k.is_empty() && entry_keys.len() > 1 {
                     continue;
                 }
                 let slot = by_key.remove(k).unwrap_or_else(|| {
@@ -2661,18 +2662,17 @@ async fn forward_routed(
         &state.client
     };
     if session.is_some()
-        && (!(matches!(
-            clean_sub.trim_end_matches('/'),
-            "responses" | "chat/completions"
-        ) || (primary_pid == crate::auth_import::ANTHROPIC && clean_sub == "messages"))
-            || (primary_pid == crate::auth_import::CODEX
-                && (!is_stream || clean_sub.trim_end_matches('/') != "responses")))
+        && (!is_post
+            || !match (primary_pid.as_str(), clean_sub.trim_end_matches('/')) {
+                (crate::auth_import::CODEX, path) => is_stream && path == "responses",
+                (crate::auth_import::ANTHROPIC, "messages" | "messages/count_tokens") => true,
+                (_, "responses" | "chat/completions") => true,
+                _ => false,
+            })
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Session imports are for inference only. Codex OAuth requires streaming Responses."}}))).into_response();
     }
-    if primary_base.is_empty()
-        || (session.is_none() && !primary_entry.keys.iter().any(|k| !k.trim().is_empty()))
-    {
+    if primary_base.is_empty() || (session.is_none() && primary_entry.relay_key().is_none()) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -2853,10 +2853,16 @@ async fn forward_routed(
             continue;
         }
         let base_url = normalize_base_url(&entry.base_url);
-        let keys = session.as_deref().unwrap_or(&entry.keys);
-        if base_url.is_empty() || !keys.iter().any(|k| !k.trim().is_empty()) {
-            continue;
-        }
+        let local = [String::new()];
+        let keys = match session.as_deref() {
+            Some(slots) if cand_pid == &primary_pid => slots,
+            Some(_) => continue,
+            None => match entry.relay_key() {
+                None => continue,
+                Some("") => &local[..],
+                Some(_) => &entry.keys,
+            },
+        };
         let provider_name = resolve_provider_display_name(cand_pid, Some(entry));
         let is_failover = cand_idx > 0 || cand_pid != &primary_pid;
         if is_failover {
@@ -3103,7 +3109,7 @@ async fn forward_routed(
         let backup_waiting = cand_idx + 1 < candidates.len();
 
         while attempt <= max_retries {
-            let active_keys: &[String] = if pin_key {
+            let active_keys: &[String] = if pin_key && keys.len() > 1 {
                 if let Some(first_idx) = keys.iter().position(|k| !k.trim().is_empty()) {
                     &keys[first_idx..=first_idx]
                 } else {
@@ -3206,8 +3212,10 @@ async fn forward_routed(
                 {
                     up_headers.remove("x-api-key");
                     up_headers.remove(reqwest::header::AUTHORIZATION);
-                    if let Ok(value) = HeaderValue::from_str(&slot.key) {
-                        up_headers.insert("x-goog-api-key", value);
+                    if !slot.key.is_empty() {
+                        if let Ok(value) = HeaderValue::from_str(&slot.key) {
+                            up_headers.insert("x-goog-api-key", value);
+                        }
                     }
                 }
                 apply_provider_headers(&mut up_headers, entry, &base_url);

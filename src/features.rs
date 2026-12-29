@@ -255,9 +255,8 @@ pub fn pick_failover_candidates(
         let Some(entry) = cfg.providers.get(&bpid) else {
             continue;
         };
-        if normalize_base_url(&entry.base_url).is_empty()
-            || !entry.keys.iter().any(|k| !k.trim().is_empty())
-        {
+        // Session-only accounts never become automatic failover targets.
+        if entry.relay_key().is_none() {
             continue;
         }
         if breaker.is_open(&bpid) {
@@ -2032,22 +2031,16 @@ pub async fn verify_model_identity(
     entry: &ProviderEntry,
     model: &str,
 ) -> IdentityCheckResult {
-    let key = entry
-        .keys
-        .iter()
-        .map(|k| k.trim())
-        .find(|k| !k.is_empty())
-        .unwrap_or("");
-    if key.is_empty() {
+    let Some(key) = entry.relay_key() else {
         return IdentityCheckResult {
             verdict: "error".into(),
             requested_model: model.into(),
             reported_model: String::new(),
             fingerprint: String::new(),
             ttft_ms: 0,
-            detail: "Add an API key first.".into(),
+            detail: "Add a valid provider address and API key first.".into(),
         };
-    }
+    };
 
     let base = normalize_base_url(&entry.base_url);
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
@@ -2055,8 +2048,10 @@ pub async fn verify_model_identity(
     if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_any_ua()) {
         hdrs.insert(reqwest::header::USER_AGENT, uv);
     }
-    if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key)) {
-        hdrs.insert(reqwest::header::AUTHORIZATION, v);
+    if !key.is_empty() {
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key)) {
+            hdrs.insert(reqwest::header::AUTHORIZATION, v);
+        }
     }
     hdrs.insert(
         reqwest::header::CONTENT_TYPE,

@@ -113,7 +113,7 @@ const SettingsPage = {
       : '<div class="st-empty"><b>No fixed order</b><p>Exo tries every provider that has a key and the same model.</p></div>');
     const free = S.providers.filter((p) => !queue.includes(p.id)), pick = byId('addQueueSelect'), chosen = pick.value;
     if (document.activeElement !== pick || free.every((p) => p.id !== chosen)) {
-      setHtml(pick, free.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}${p.key_count ? '' : ' (no key)'}</option>`).join('') || '<option value="">Every provider is in the list</option>');
+      setHtml(pick, free.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}${providerReady(p) ? '' : ' (no key)'}</option>`).join('') || '<option value="">Every provider is in the list</option>');
       if (free.some((p) => p.id === chosen)) pick.value = chosen;
     }
     pick.disabled = byId('addQueueBtn').disabled = !free.length;

@@ -549,6 +549,37 @@ pub fn slugify_provider_id(name: &str) -> String {
     }
 }
 
+fn loopback_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+pub fn loopback_base(url: &str) -> bool {
+    reqwest::Url::parse(&normalize_base_url(url)).is_ok_and(|parsed| loopback_host(&parsed))
+}
+
+impl ProviderEntry {
+    /// An empty key is a deliberate anonymous slot for loopback inference.
+    /// None means this provider is unavailable without a live session.
+    pub fn relay_key(&self) -> Option<&str> {
+        let url = reqwest::Url::parse(&normalize_base_url(&self.base_url)).ok()?;
+        self.keys
+            .iter()
+            .map(|k| k.trim())
+            .find(|k| !k.is_empty())
+            .or_else(|| loopback_host(&url).then_some(""))
+    }
+
+    pub fn usable(&self, cfg: &ProxyConfig, pid: &str) -> bool {
+        self.relay_key().is_some() || cfg.sessions.service(pid, self).is_some()
+    }
+}
+
 pub fn normalize_base_url(url: &str) -> String {
     let mut u = url.trim().trim_end_matches('/').to_string();
     if u.is_empty() {
@@ -560,13 +591,7 @@ pub fn normalize_base_url(url: &str) -> String {
     let Ok(parsed) = reqwest::Url::parse(&u) else {
         return String::new();
     };
-    let local = parsed.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
+    let local = loopback_host(&parsed);
     if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && local))
         || parsed.host().is_none()
         || !parsed.username().is_empty()
@@ -1296,9 +1321,7 @@ pub fn resolve_active_provider<'a>(
         }
     }
     for (k, e) in &cfg.providers {
-        if (!e.keys.is_empty() || cfg.sessions.slots(k, e).is_some())
-            && !e.base_url.trim().is_empty()
-        {
+        if e.usable(cfg, k) {
             return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
         }
     }
@@ -1311,6 +1334,37 @@ pub fn resolve_active_provider<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_inference_is_only_for_loopback() {
+        let mut entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+            "name":"test","base_url":"","keys":[" "]
+        }))
+        .unwrap();
+        for base in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.2:8888",
+            "https://[::1]/test",
+        ] {
+            entry.base_url = base.into();
+            assert_eq!(entry.relay_key(), Some(""), "{base}");
+        }
+        for base in [
+            "http://0.0.0.0:8080",
+            "https://[::]",
+            "https://localhost.example.test/v1",
+            "https://192.168.1.1",
+            "http://example.test@localhost:9999",
+            "https://example.test/localhost",
+        ] {
+            entry.base_url = base.into();
+            assert_eq!(entry.relay_key(), None, "{base}");
+        }
+        entry.keys.push(" test-key ".into());
+        assert_eq!(entry.relay_key(), Some("test-key"));
+        entry.base_url = "http://127.0.0.1:8080".into();
+        assert_eq!(entry.relay_key(), Some("test-key"));
+    }
 
     #[test]
     fn credentials_only_travel_to_tls_or_loopback_addresses() {

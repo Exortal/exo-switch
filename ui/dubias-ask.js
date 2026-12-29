@@ -6,7 +6,7 @@ const Contest = {
   all: (r) => [r, ...(r.rivals || [])],
   dead: (r) => Contest.all(r).every((x) => x.verdict === 'failed'),
 
-  usable: () => S.providers.filter((p) => p.key_count && !p.session_only),
+  usable: () => S.providers.filter((p) => providerReady(p) && !p.session_only),
   models: (pid) => S.providers.find((p) => p.id === pid)?.probe?.models || [],
   first: (pid) => { const p = S.providers.find((x) => x.id === pid), list = Contest.models(pid); return list.includes(p?.default_model) || !list.length ? p?.default_model || '' : list[0]; },
 

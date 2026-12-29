@@ -35,6 +35,7 @@ async fn provider(
     let bearer = header("authorization").and_then(|v| v.strip_prefix("Bearer "));
     let key = bearer
         .or(header("x-api-key"))
+        .or(header("x-goog-api-key"))
         .unwrap_or_default()
         .to_string();
     let body: Value = serde_json::from_str(&body).unwrap_or_default();
@@ -89,7 +90,9 @@ async fn provider(
             .into_response();
     }
     let text = format!("answer from {key}");
-    Json(if path.ends_with("/chat/completions") {
+    Json(if path.ends_with(":generateContent") {
+        json!({"modelVersion":"m","candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP"}]})
+    } else if path.ends_with("/chat/completions") {
         json!({"id":"c","object":"chat.completion","model":model,"choices":[{"index":0,
             "message":{"role":"assistant","content":text},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
@@ -966,6 +969,163 @@ fn latency_probes_are_anonymous_and_promotion_is_destination_specific() {
                     .iter()
                     .all(|r| r["status"] == 401));
                 assert_eq!(exo.state.config_snapshot().providers["main"].base_url, b);
+            })
+        },
+    );
+}
+
+#[test]
+fn session_import_only_wires_matching_subscription_apps() {
+    run(
+        "session_import_only_wires_matching_subscription_apps",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let answer = exo
+                    .http
+                    .post(format!("{}/_api/import/oauth", exo.base))
+                    .header("x-exo-session", crate::guard::session())
+                    .header("origin", &exo.base)
+                    .header("x-exo-editor", "1")
+                    .json(&json!({"model":"m","files":[
+                        {"claudeAiOauth":{"accessToken":"synthetic-claude-import"}},
+                        {"tokens":{"access_token":"synthetic-codex-import"}},
+                        {"OPENAI_API_KEY":"synthetic-session-key"}
+                    ]}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                assert_eq!(answer["imported"], 3, "{answer}");
+                let snapshot = exo.state.config_snapshot();
+                for (app, pid, allowed) in [
+                    ("codex", "codex-session", true),
+                    ("claude", "anthropic-session", true),
+                    ("opencode", "openai-session", true),
+                    ("claude", "codex-session", false),
+                    ("codex", "anthropic-session", false),
+                    ("pi", "anthropic-session", false),
+                ] {
+                    let entry = &snapshot.providers[pid];
+                    assert_eq!(
+                        crate::wiring::check_wiring(&snapshot, pid, entry, app, true).is_ok(),
+                        allowed
+                    );
+                    assert!(
+                        crate::wiring::check_wiring(&snapshot, pid, entry, app, false).is_err()
+                    );
+                    let ids = [format!("exo/{pid}/m")];
+                    let wired = set(app, &snapshot, &ids, false);
+                    assert_eq!(wired.is_ok(), allowed, "{app} {pid} {wired:?}");
+                    if allowed {
+                        assert_eq!(super::models::models(app), ids);
+                    }
+                }
+                let mixed = ["exo/main/m".into(), "exo/anthropic-session/m".into()];
+                assert!(set("codex", &snapshot, &mixed, false).is_err());
+                assert_eq!(super::models::models("codex"), ["exo/codex-session/m"]);
+                let state = exo
+                    .http
+                    .get(format!("{}/_api/state", exo.base))
+                    .header("x-exo-session", crate::guard::session())
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                assert!(!state.to_string().contains("synthetic-"));
+                for service in ["anthropic", "codex", "openai"] {
+                    assert!(state["providers"].as_array().unwrap().iter().any(|p| p
+                        ["session_only"]
+                        == true
+                        && p["session_service"] == service
+                        && p["usable"] == true));
+                }
+            })
+        },
+    );
+}
+
+#[test]
+fn anonymous_loopback_inference_and_catalog_send_no_client_or_placeholder_key() {
+    run(
+        "anonymous_loopback_inference_and_catalog_send_no_client_or_placeholder_key",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let upstream = serve(Router::new().fallback(
+                    |headers: HeaderMap, OriginalUri(uri): OriginalUri| async move {
+                        for name in [
+                            "authorization",
+                            "x-api-key",
+                            "x-goog-api-key",
+                            "x-exo-session",
+                            "cookie",
+                        ] {
+                            assert!(!headers.contains_key(name), "{name}");
+                        }
+                        assert!(!uri.query().unwrap_or_default().contains("client-token"));
+                        if uri.path().ends_with("/models") {
+                            Json(json!({"data":[{"id":"local-model"}]}))
+                        } else {
+                            Json(json!({"model":"local-model","status":"completed","output":[]}))
+                        }
+                    },
+                ))
+                .await;
+                exo.state.update_config(|cfg| {
+                    let entry = cfg.providers.get_mut("main").unwrap();
+                    entry.keys.clear();
+                    entry.base_url = format!("{upstream}/v1");
+                });
+                exo.set("opencode", &["exo/main/local-model"]);
+                crate::probe::scan_provider_catalog(exo.state.clone(), "main".into()).await;
+                assert_eq!(
+                    exo.state.probe_states.lock().unwrap()["main"].models,
+                    ["local-model"]
+                );
+                for (proto, path, body) in [
+                    (
+                        "responses",
+                        "v1/responses",
+                        json!({"model":"local-model","input":"hello"}),
+                    ),
+                    (
+                        "anthropic",
+                        "v1/messages",
+                        json!({"model":"local-model","messages":[]}),
+                    ),
+                    (
+                        "chat_completions",
+                        "v1/chat/completions",
+                        json!({"model":"local-model","messages":[]}),
+                    ),
+                    (
+                        "gemini",
+                        "v1beta/models/local-model:generateContent",
+                        json!({"contents":[]}),
+                    ),
+                ] {
+                    exo.state.update_config(|cfg| {
+                        cfg.providers.get_mut("main").unwrap().protocol = proto.into()
+                    });
+                    let answer = exo
+                        .http
+                        .post(format!("{}/p/main/{path}?key=client-token", exo.base))
+                        .header("authorization", "Bearer client-token")
+                        .header("x-api-key", "client-token")
+                        .header("x-goog-api-key", "client-token")
+                        .header("x-exo-session", "client-token")
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = answer.status();
+                    assert_eq!(status, 200, "{proto}: {}", answer.text().await.unwrap());
+                }
             })
         },
     );

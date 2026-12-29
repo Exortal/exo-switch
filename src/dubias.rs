@@ -513,23 +513,16 @@ async fn ask(
     stop: watch::Receiver<u64>,
     mut on_text: impl FnMut(&Reply) + Send,
 ) -> Result<Reply, String> {
-    let key = entry
-        .keys
-        .iter()
-        .map(|k| k.trim())
-        .find(|k| !k.is_empty())
-        .unwrap_or_default()
-        .to_string();
-    if key.is_empty() {
-        return Err("This provider has no API key.".into());
-    }
+    let Some(key) = entry.relay_key() else {
+        return Err("This provider needs a valid address and API key.".into());
+    };
     let mut why = String::new();
     for api in styles(pid, entry, model) {
         let mut got = ask_as(
             state,
             api,
             entry,
-            &key,
+            key,
             model,
             prompt,
             max,
@@ -546,7 +539,7 @@ async fn ask(
                 state,
                 api,
                 entry,
-                &key,
+                key,
                 model,
                 prompt,
                 max,
@@ -570,7 +563,7 @@ async fn ask(
                 if !why.is_empty() && e.starts_with("HTTP 403") {
                     continue;
                 }
-                return Err(clean(&e, &key));
+                return Err(clean(&e, key));
             }
             Err(Fail::Style(e)) => {
                 if why.is_empty() {
@@ -579,7 +572,7 @@ async fn ask(
             }
         }
     }
-    Err(clean(&why, &key))
+    Err(clean(&why, key))
 }
 
 fn clean(e: &str, key: &str) -> String {
@@ -1326,7 +1319,7 @@ fn in_use(state: &AppState) -> Option<Target> {
             && cfg
                 .providers
                 .get(agg_pid)
-                .is_some_and(|e| e.keys.iter().any(|k| !k.trim().is_empty()))
+                .is_some_and(|e| e.relay_key().is_some())
         {
             return Some(Target {
                 pid: agg_pid.to_string(),
@@ -1335,7 +1328,7 @@ fn in_use(state: &AppState) -> Option<Target> {
         }
     }
     let (pid, entry, _) = resolve_active_provider(&cfg, None)?;
-    if pid == crate::auth_import::CODEX || !entry.keys.iter().any(|k| !k.trim().is_empty()) {
+    if pid == crate::auth_import::CODEX || entry.relay_key().is_none() {
         return None;
     }
     let listed = state

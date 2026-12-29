@@ -509,7 +509,7 @@ fn upsert_provider(
                 changed = true;
             }
         }
-        if existing.keys.is_empty() {
+        if existing.relay_key().is_none() {
             summary.need_credentials += 1;
         }
         if changed {
@@ -537,7 +537,7 @@ fn upsert_provider(
         } else {
             vec![extracted.api_key]
         };
-        if keys.is_empty() {
+        if keys.is_empty() && !crate::config::loopback_base(&extracted.base_url) {
             summary.need_credentials += 1;
         }
         let display = if name.trim().is_empty() {

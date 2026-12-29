@@ -50,12 +50,23 @@ impl Sessions {
         self.0.clear();
     }
 
-    pub fn slots(&self, pid: &str, entry: &ProviderEntry) -> Option<Vec<String>> {
-        let pool = self.0.get(pid)?;
-        // Never reuse credentials if a provider was edited or replaced.
-        if !matches!(pid, CODEX | API | ANTHROPIC) || !compatible(pid, entry) {
+    /// Do not infer permissions from a user-chosen provider ID. A session
+    /// requires a live pool and an unchanged, official destination.
+    pub fn service(&self, pid: &str, entry: &ProviderEntry) -> Option<&'static str> {
+        if self.0.get(pid)?.credentials.is_empty() || !compatible(pid, entry) {
             return None;
         }
+        match pid {
+            CODEX => Some("codex"),
+            ANTHROPIC => Some("anthropic"),
+            API => Some("openai"),
+            _ => None,
+        }
+    }
+
+    pub fn slots(&self, pid: &str, entry: &ProviderEntry) -> Option<Vec<String>> {
+        self.service(pid, entry)?;
+        let pool = self.0.get(pid)?;
         Some(pool.credentials.iter().map(|c| c.slot.clone()).collect())
     }
 

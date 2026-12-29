@@ -440,6 +440,7 @@ pub fn wire_extra_harness(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
+    crate::wiring::check_wiring(cfg, &pid, entry, kind, true)?;
     let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models(kind, entry, available_models, requested_model);
     let target_model = harness_models

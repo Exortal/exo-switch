@@ -1251,7 +1251,7 @@ const Exa = {
   paint() {
     Exa.badge();
     if (!byId('exaMenu').open) return;
-    const plan = Exa.plan(), keyed = S.providers.filter((p) => p.key_count && !p.session_only);
+    const plan = Exa.plan(), keyed = S.providers.filter((p) => providerReady(p) && !p.session_only);
     byId('ocOn').classList.toggle('on', plan.enabled);
     byId('ocLuna').classList.toggle('on', S.settings.notify_luna !== false);
     byId('ocTop').classList.toggle('on', S.settings.exa_overlay !== false);

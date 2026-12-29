@@ -273,8 +273,8 @@ const Dubias = {
     if (!Dubias.built) Dubias.build();
     try { Dubias.data = await (await fetch('/_api/dubias')).json(); } catch { return; }
     const d = Dubias.data;
-    if (!Dubias.provider()?.key_count || Dubias.provider()?.session_only) {
-      Dubias.pid = (d.in_use?.pid || S.providers.find((p) => p.key_count && !p.session_only)?.id) || '';
+    if (!providerReady(Dubias.provider()) || Dubias.provider()?.session_only) {
+      Dubias.pid = (d.in_use?.pid || S.providers.find((p) => providerReady(p) && !p.session_only)?.id) || '';
       Dubias.picked = new Set(d.in_use && d.in_use.pid === Dubias.pid ? [d.in_use.model] : []);
     }
     if (!Dubias.show && d.history.length) Dubias.show = d.history[0];
@@ -401,7 +401,7 @@ const Dubias = {
     byId('dbFresh').disabled = e.state === 'loading' || !!Dubias.data.run;
     byId('dbModes').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === Dubias.mode));
     byId('dbCard').querySelectorAll('[data-mode]').forEach((x) => { x.hidden = x.dataset.mode !== Dubias.mode; });
-    const keyed = S.providers.filter((p) => p.key_count && !p.session_only);
+    const keyed = S.providers.filter((p) => providerReady(p) && !p.session_only);
     setHtml(byId('dbProv'), keyed.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('') || '<option value="">Add a provider with a key first</option>');
     byId('dbProv').value = Dubias.pid;
     setHtml(byId('dbNames'), (e.models || []).map((m) => `<option value="${esc(m.id)}">`).join(''));

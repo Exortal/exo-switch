@@ -403,22 +403,30 @@ fn escape_toml_basic_str(s: &str) -> String {
     out
 }
 
-pub fn reject_session_only(
+pub fn check_wiring(
     cfg: &ProxyConfig,
     pid: &str,
     entry: &ProviderEntry,
-    harness: &str,
+    app: &str,
+    via_proxy: bool,
 ) -> Result<(), String> {
-    if pid == crate::auth_import::CODEX
-        || (!entry.keys.iter().any(|k| !k.trim().is_empty())
-            && cfg.sessions.slots(pid, entry).is_some())
-    {
-        return Err(format!(
-            "{} is a Codex session account and cannot be wired to {}. Wire it to Codex via Exo Proxy instead.",
-            entry.name, harness
-        ));
+    match cfg.sessions.service(pid, entry) {
+        Some(_) if !via_proxy => Err("Session credentials require the Exo Switch proxy.".into()),
+        Some("codex") if app != "codex" => Err("Wire Codex OAuth to Codex via Exo Proxy.".into()),
+        Some("anthropic") if app != "claude" => {
+            Err("Wire Anthropic OAuth to Claude Desktop or Claude Code via Exo Proxy.".into())
+        }
+        // A session-only OpenAI API key is not a Codex subscription.
+        Some(_) => Ok(()),
+        None => match entry.relay_key() {
+            Some("") if !via_proxy => Err("Use Exo Proxy for a keyless local provider.".into()),
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "{} needs a valid address and an API key or session.",
+                entry.name
+            )),
+        },
     }
-    Ok(())
 }
 
 fn ensure_local_proxy_key() -> Result<(), String> {
@@ -468,9 +476,7 @@ pub fn wire_codex(
     };
     let entry = entry_ref.clone();
     let display_name = connection_name(display_name, available_models);
-    if !via_proxy && cfg.sessions.slots(&pid, &entry).is_some() {
-        return Err("Session credentials require the Exo Switch proxy.".into());
-    }
+    check_wiring(cfg, &pid, &entry, "codex", via_proxy)?;
 
     // Always use a fixed "custom" provider ID (matches cc-switch convention) so switching
     // upstream providers never invalidates existing Codex chat sessions with
@@ -769,7 +775,7 @@ pub fn wire_opencode(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "OpenCode")?;
+    check_wiring(cfg, &pid, entry, "opencode", true)?;
     let display_name = connection_name(display_name, available_models);
     let harness_models =
         filter_harness_models("opencode", entry, available_models, requested_model);
@@ -920,7 +926,7 @@ pub fn wire_cli_env(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "CLI Environment")?;
+    check_wiring(cfg, &pid, entry, "cli", true)?;
     let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models("cli", entry, available_models, requested_model);
     let target_model = harness_models
@@ -1336,11 +1342,7 @@ pub fn match_provider_id(
     let usable = |pid_k: &str| -> bool {
         cfg.providers
             .get(pid_k)
-            .map(|e| {
-                !e.base_url.trim().is_empty()
-                    && (!e.keys.is_empty() || cfg.sessions.slots(pid_k, e).is_some())
-            })
-            .unwrap_or(false)
+            .is_some_and(|e| check_wiring(cfg, pid_k, e, "codex", true).is_ok())
     };
 
     // When Codex uses the fixed "custom" (or "exoproxy") model_provider ID, resolve the actual
@@ -1436,7 +1438,7 @@ pub fn wire_claude_code(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "Claude Code")?;
+    check_wiring(cfg, &pid, entry, "claude", true)?;
     let display_name = connection_name(display_name, available_models);
     let picked_models = filter_harness_models("claude", entry, available_models, requested_model);
     let combined = picked_models.iter().any(|m| is_qualified(m));
@@ -1796,7 +1798,7 @@ pub fn wire_gemini_cli(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "Gemini CLI")?;
+    check_wiring(cfg, &pid, entry, "gemini", true)?;
     let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models("gemini", entry, available_models, requested_model);
     let target_model = harness_models
@@ -2000,7 +2002,7 @@ pub fn wire_deepseek_harness(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "DeepSeek Harness")?;
+    check_wiring(cfg, &pid, entry, "deepseek", true)?;
     let display_name = connection_name(display_name, available_models);
     let harness_models =
         filter_harness_models("deepseek", entry, available_models, requested_model);

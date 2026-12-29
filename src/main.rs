@@ -703,6 +703,9 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "accent": if entry.accent.is_empty() { "#E86A33" } else { &entry.accent },
                 "key_count": keys_count,
                 "session_only": session.is_some(),
+                "session_service": cfg_snap.sessions.service(&pid, entry),
+                "keyless_local": entry.relay_key() == Some(""),
+                "usable": entry.usable(&cfg_snap, &pid),
                 "default_model": entry.default_model,
                 "fallback_model": entry.fallback_model,
                 "header_count": entry.extra_headers.len(),
@@ -2186,6 +2189,9 @@ async fn ensure_models_tested_for_wiring(
     skip_test: bool,
 ) -> Result<Vec<String>, String> {
     let resolved = crate::config::resolve_active_provider(cfg, target_pid);
+    if let Some((pid, entry, _)) = &resolved {
+        wiring::check_wiring(cfg, pid, entry, harness_kind, true)?;
+    }
     let is_stealth = resolved
         .as_ref()
         .and_then(|(pid, _, _)| cfg.providers.get(pid))

@@ -58,10 +58,7 @@ const Board = {
 
   /* ---- Why something can't be used, or may not work ---- */
   blocked(pid) {
-    const p = Board.provider(pid);
-    if (!p) return 'Its provider was removed.';
-    if (!p.key_count) return `${p.name} has no API key.`;
-    return p.session_only && Board.app && Board.app !== 'codex' ? `${p.name} is a Codex account and only works with Codex.` : '';
+    return wiringProblem(Board.provider(pid), Board.app);
   },
   why(pid, model) {
     const blocked = Board.blocked(pid);
@@ -73,8 +70,8 @@ const Board = {
   /* Shown instead of the models when a provider has none. */
   none(p) {
     const pr = p.probe || {};
-    const [title, text, button] = p.session_only ? ['Models of a Codex account can\'t be listed', 'Set a default model when you import the account.']
-      : !p.key_count ? [`${p.name} has no API key`, 'Paste the key above to see its models.']
+    const [title, text, button] = p.session_only ? [sessionLabel(p) + ' has no model set', 'Set a default model when you import the account.']
+      : !providerReady(p) ? [`${p.name} has no API key`, 'Paste the key above to see its models.']
       : pr.state === 'scanning' ? ['Getting the models', `Asking ${p.name} for its list.`]
       : pr.checked_at ? [`No models from ${p.name}`, pr.detail || 'It answered with an empty list.', 'Try again']
       : ['No models yet', `Exo hasn't asked ${p.name} for its list.`, 'Get models'];

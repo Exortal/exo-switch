@@ -1757,7 +1757,7 @@
     </div>
     <label class="look-row" for="authRotate">Allow rotation between imported accounts<input type="checkbox" id="authRotate"></label>
     <p>Off pins the first credential. On allows the session provider to select other imported credentials.</p>
-    <p>Anthropic tokens use Messages at api.anthropic.com. Codex OAuth uses streaming Responses at chatgpt.com. API keys use api.openai.com. No browser sign-in or token refresh. Reimport expired tokens.</p>
+    <p>Wire Anthropic OAuth to Claude Desktop or Code (Messages at api.anthropic.com), and Codex OAuth to Codex (streaming Responses at chatgpt.com). Both require Exo Proxy. API keys use api.openai.com. No browser sign-in or token refresh. Reimport expired tokens.</p>
   </section>
   <section id="tool-plugins" class="modal-body" hidden>
     <p>Local plugins live in <code id="pluginDir">~/ExoProxy/plugins</code>. The master switch is off by default; installed plugins are listed here and only run when enabled.</p>
@@ -1816,7 +1816,7 @@
         <label>Accent Color</label>
         <div class="swatches" id="swatchRow"></div>
       </div>
-      <div class="field"><label>API keys (first key in strict mode)</label><small id="storedKeys" hidden></small><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /><label id="clearKeysLabel" hidden><input type="checkbox" id="clearKeys" /> Clear saved keys</label></div>
+      <div class="field"><label>API keys (optional on loopback; first key in strict mode)</label><small id="storedKeys" hidden></small><div id="keyList"></div><button type="button" class="btn btn-sm" onclick="KeyList.add('', true)">Add another key</button><input type="hidden" id="fKeys" /><label id="clearKeysLabel" hidden><input type="checkbox" id="clearKeys" /> Clear saved keys</label></div>
       <div class="field"><label>Default Model (optional)</label><input id="fDefModel" placeholder="Leave blank to keep current Codex model" /></div>
       <div class="field"><label>Fallback Model (Luna models stripped automatically)</label><input id="fFallback" placeholder="Optional fallback on 400/404" /></div>
       <div class="field">
@@ -2080,9 +2080,25 @@ function positionIndicator(containerId, indicatorId, activeSelector) {
   ind.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
 }
 
+function providerReady(p) {
+  return !!(p && (p.usable ?? (p.key_count || p.keyless_local)));
+}
+function sessionLabel(p) {
+  return { codex: 'Codex OAuth', anthropic: 'Anthropic OAuth', openai: 'OpenAI API' }[p.session_service] || p.name;
+}
+function wiringProblem(p, app, viaProxy = true) {
+  if (!p) return 'Its provider was removed.';
+  if (!providerReady(p)) return p.name + ' has no API key.';
+  if (!viaProxy && (p.session_only || p.keyless_local)) return p.name + ' requires Exo Proxy.';
+  if (!p.session_only || !app) return '';
+  if (p.session_service === 'anthropic') return app === 'claude' ? '' : 'Wire Anthropic OAuth to Claude Desktop or Claude Code via Exo Proxy.';
+  if (p.session_service === 'openai') return '';
+  return app === 'codex' ? '' : 'Wire Codex OAuth to Codex via Exo Proxy.';
+}
+
 function getEffectiveBadge(p) {
   if (p.session_only) return { state: 'idle', label: 'Session', cls: 't-scan', dot: 'st-scan' };
-  if (!p.key_count) return { state: 'nokey', label: 'Add key', cls: 't-nokey', dot: 'st-nokey' };
+  if (!providerReady(p)) return { state: 'nokey', label: 'Add key', cls: 't-nokey', dot: 'st-nokey' };
   const pr = p.probe || {};
   if (pr.testing) return { state: 'testing', label: 'Testing', cls: 't-scan', dot: 'st-scan' };
   const results = Object.values(pr.model_results || {});
@@ -2110,7 +2126,7 @@ function getEffectiveBadge(p) {
 }
 
 function computeProviderFooter(p) {
-  if (!p.key_count) return 'API key needed';
+  if (!providerReady(p)) return 'API key needed';
   const pr = p.probe || {};
   const mCount = (pr.models || []).length;
   if (Object.keys(pr.model_results || {}).length > 0) {
@@ -2120,6 +2136,8 @@ function computeProviderFooter(p) {
   if (mCount > 0) return `${mCount} models${pr.latency_ms ? ' · ' + pr.latency_ms + 'ms' : ''}`;
   if (pr.state === 'scanning') return 'Scanning catalog...';
   if (pr.state && pr.state !== 'idle') return (pr.detail || '').slice(0, 44);
+  if (p.keyless_local) return 'Local · no key needed';
+  if (p.session_only) return sessionLabel(p) + ' · session';
   return `${p.key_count} key${p.key_count === 1 ? '' : 's'} · ready`;
 }
 
@@ -2243,7 +2261,7 @@ function renderProviderList() {
         || ((p.probe?.models)||[]).some(m => m.toLowerCase().includes(q));
       if (!hit) continue;
     }
-    const k = p.key_count && (p.is_codex_active || p.is_default || wired.has(p.id)) ? 0
+    const k = providerReady(p) && (p.is_codex_active || p.is_default || wired.has(p.id)) ? 0
       : ['online','degraded'].includes(b.state) ? 1
       : ['scanning','testing','idle'].includes(b.state) ? 2
       : b.state === 'nokey' ? 4 : 3;
@@ -2282,7 +2300,7 @@ function patchProviderRow() {
 
 function patchModelsInPlace(p) {
   const pr = p.probe || {};
-  const models = pr.models || [];
+  const models = p.session_only && p.default_model ? [p.default_model] : (pr.models || []);
   const resMap = pr.model_results || {};
   const noted = new Set((p.agents_md_models || []).map(m => m.toLowerCase()));
   const q = (document.getElementById('txtModelFilter').value || '').trim();
@@ -2372,11 +2390,11 @@ function renderInspector(inPlaceModels = false) {
     pb.style.display = 'none';
   }
   Balance.paint(p);
-  document.getElementById('btnVerifyId').disabled = !p.key_count || p.session_only;
+  document.getElementById('btnVerifyId').disabled = !providerReady(p) || p.session_only;
   document.getElementById('btnScanSelected').disabled = !!p.session_only;
   document.getElementById('detUrl').textContent = p.base_url;
-  byId('detUrl').hidden = /^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\])/i.test(p.base_url);
-  document.getElementById('detEnv').textContent = `${p.env_key || 'ENV'} · ${p.key_count} key${p.key_count===1?'':'s'}`;
+  byId('detUrl').hidden = !p.base_url;
+  document.getElementById('detEnv').textContent = p.keyless_local ? 'Local · no key needed' : p.session_only ? sessionLabel(p) : `${p.env_key || 'ENV'} · ${p.key_count} key${p.key_count===1?'':'s'}`;
 
   const stEl = document.getElementById('detStatus');
   stEl.textContent = b.label; stEl.className = 'tag ' + b.cls;
@@ -2390,12 +2408,12 @@ function renderInspector(inPlaceModels = false) {
   } else {
     btnTP.textContent = 'Test All Models'; btnTP.className = 'btn';
   }
-  btnTP.disabled = !p.key_count || p.session_only;
+  btnTP.disabled = !providerReady(p) || p.session_only;
 
-  // Seamless inline key prompt when key_count == 0
+  // Only prompt for a key when the selected route actually requires one.
   const kb = document.getElementById('keyBanner');
-  kb.classList.toggle('show', p.key_count === 0);
-  if (p.key_count === 0) {
+  kb.classList.toggle('show', !providerReady(p));
+  if (!providerReady(p)) {
     document.getElementById('keyBannerName').textContent = p.name;
   }
 
@@ -2416,7 +2434,7 @@ function renderInspector(inPlaceModels = false) {
     dTitle.textContent = `Live Test${pr.checked_at ? ' · ' + pr.checked_at : ''}`;
     dBody.textContent = `${ok} live OK, ${sw} swapped, ${rl} rate-limited, ${fl} failed.${pr.test_aborted ? ' — ' + pr.test_aborted : ''}`;
     diag.style.borderLeftColor = ok > 0 ? 'var(--green)' : (sw > 0 || rl > 0 ? 'var(--amber)' : 'var(--red)');
-  } else if (p.key_count === 0) {
+  } else if (!providerReady(p)) {
     dTitle.textContent = 'Setup';
     dBody.textContent = `Add an API key above or via Edit / Keys to scan models on ${p.name}.`;
     diag.style.borderLeftColor = 'var(--brand)';
@@ -2461,7 +2479,7 @@ function renderModels() {
   const grid = document.getElementById('modelsGrid');
   if (!p) { grid.innerHTML = ''; setHtml(document.getElementById('modelFams'), ''); return; }
   const pr = p.probe || {};
-  const models = pr.models || [];
+  const models = p.session_only && p.default_model ? [p.default_model] : (pr.models || []);
   const resMap = pr.model_results || {};
   const noted = new Set((p.agents_md_models || []).map(m => m.toLowerCase()));
   const q = (document.getElementById('txtModelFilter').value || '').trim().toLowerCase();
@@ -2516,7 +2534,7 @@ function renderModels() {
     (order.length > 1 && family === 'all' ? `<h4 class="mgroup">${f.name}</h4>` : '') + byFam.get(f.id).join('')
   ).join('') || (top ? '' : '<div class="mnone">No models match.</div>')));
   document.getElementById('btnModelAgents').disabled = !hasSel;
-  document.getElementById('btnTestModel').disabled = !hasSel || !p.key_count || p.session_only;
+  document.getElementById('btnTestModel').disabled = !hasSel || !providerReady(p) || p.session_only;
 }
 
 function fmtTok(n) {
@@ -2931,9 +2949,8 @@ function confirmCliWiring() {
 async function wireClient(kind, viaProxy = true) {
   const targetPid = selectedPid || S.default_provider || '';
   const targetProv = S.providers.find(p => p.id === targetPid);
-  if (targetProv?.session_only && (kind !== 'codex' || !viaProxy)) {
-    return toast(`${targetProv.name} is a Codex session account and can only be wired to Codex via Exo Proxy.`);
-  }
+  const problem = wiringProblem(targetProv, kind, viaProxy);
+  if (problem) return toast(problem);
   if (!viaProxy && !confirm('Direct mode uses a matching key already in your environment. Custom headers are written to Codex settings. Continue?')) return;
   if (kind === 'cli' && !confirmCliWiring()) return;
   await Setup.run(kind, targetPid, '/_api/wire/' + kind, {
@@ -3414,7 +3431,7 @@ function renderUpgrader() {
   if (simSel && document.activeElement !== simSel) {
     const cur = simSel.value;
     simSel.innerHTML = '<option value="">Current provider</option>' +
-      provs.filter(p => p.key_count > 0).map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>').join('');
+      provs.filter(providerReady).map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>').join('');
     if (cur) simSel.value = cur;
   }
 
@@ -4460,8 +4477,6 @@ async function applyAppUpdate() {
 
 
 const PRESET_ACCENTS = { 'Model makers': '#22C55E', 'Coding plans': '#38BDF8', 'Hosts': '#A855F7', 'On this PC': '#E86A33' };
-/* Local servers need no key, but Exo only uses providers that have one. */
-const LOCAL_KEY = 'local';
 const Presets = {
   all: [],
   async open() {
@@ -4525,8 +4540,8 @@ const Presets = {
     toolEl('fEnv').value = p.env_key + suffix;
     toolEl('fDefModel').value = p.model;
     toolEl('fProtocol').value = p.protocol;
-    if (local && !p.own_key) KeyList.load([LOCAL_KEY]);
-    else if (toolEl('fKeys').value.trim() === LOCAL_KEY) KeyList.load([]);
+    // A preset can switch origins. Never carry a pasted key to the next one.
+    KeyList.load([]);
     drawerAccent = PRESET_ACCENTS[p.group];
     renderSwatches();
     const link = document.createElement('a');
@@ -4536,7 +4551,7 @@ const Presets = {
     link.textContent = new URL(p.website).host;
     toolEl('presetHint').replaceChildren(
       p.own_key ? 'Start it on this PC, then paste the key it gave you. More at '
-        : local ? 'Start ' + p.name + ' on this PC first, then save. More at ' : 'Paste your API key below, then save. Get one at ', link, '.');
+        : local ? 'Start ' + p.name + ' on this PC. Leave the key blank unless you enabled authentication. More at ' : 'Paste your API key below, then save. Get one at ', link, '.');
     toolEl('presetHint').classList.add('show');
   }
 };

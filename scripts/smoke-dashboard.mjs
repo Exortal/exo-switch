@@ -206,6 +206,15 @@ try {
   // Why something can't be used is said where it is.
   assert.deepEqual(await evaluate("(()=>{const p=S.providers[0],r=p.probe.model_results;p.probe.model_results={'local-model':{state:'fail',tag:'401',detail:'Bad key'}};renderModels();const a=document.querySelector('.mwhy').textContent;p.probe.model_results=r;p.key_count=0;const b=[Board.why('mock','local-model'),AppRail.fault('opencode'),Board.why('gone','m')];p.key_count=1;renderModels();return [a,...b]})()"),
     ['Bad key','Fixture has no API key.','Fixture has no API key.','Its provider was removed.']);
+  // Capability and credential counts are distinct. Sessions stay on their own apps.
+  assert.deepEqual(await evaluate(`(() => {
+    const local = {key_count:0,keyless_local:true}, claude={name:'Claude',session_only:true,key_count:1,session_service:'anthropic'};
+    const codex = {...claude,session_service:'codex'};
+    return [providerReady(local), wiringProblem(local,'codex'), !!wiringProblem(local,'codex',false),
+      wiringProblem(claude,'claude'), !!wiringProblem(claude,'codex'), !!wiringProblem(codex,'claude'),
+      wiringProblem(codex,'codex'), !!wiringProblem(codex,'codex',false), Board.none(claude).includes('Anthropic OAuth'),
+      AppRail.mark('unknown-app').includes('<svg')];
+  })()`), [true,'',true,'',true,true,'',true,true,true]);
   // Tools: one click for a cell, a whole line or a whole column. The app's own things stay.
   await evaluate("switchView('tools')");
   await until("document.querySelectorAll('.mx tbody tr').length === 2");
