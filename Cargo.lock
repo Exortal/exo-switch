@@ -479,6 +479,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "ksni",
+ "libc",
  "lmfpd",
  "png",
  "regex",
@@ -495,6 +496,7 @@ dependencies = [
  "toml",
  "toml_edit 0.22.27",
  "uuid",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 

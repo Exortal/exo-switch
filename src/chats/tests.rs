@@ -1015,6 +1015,7 @@ fn only_safe_commands_are_offered() {
         Some("claude --resume a_1.b")
     );
     assert_eq!(words("deepseek", "abc"), None);
+    assert_eq!(words("codex", &"a".repeat(257)), None);
     for id in [
         "", "-x", "..", "a b", "a&calc", "a|b", "a%PATH%", "a\"b", "a;b", "a\nb", "é",
     ] {

@@ -850,6 +850,36 @@ fn management_requires_a_local_session_including_streams_and_exports() {
                     .unwrap();
                 assert_eq!(export.headers()["cache-control"], "no-store");
                 assert!(export.text().await.unwrap().contains("key-main"));
+                for path in [
+                    "/_api/app-plugins/list",
+                    "/_api/app-plugins/change",
+                    "/_api/chats/open",
+                    "/_api/skill-finder/change",
+                    "/_api/settings",
+                    "/_api/balance/main",
+                ] {
+                    let denied = exo
+                        .http
+                        .post(url(path))
+                        .header("origin", &exo.base)
+                        .header("x-exo-editor", "1")
+                        .json(&json!({}))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(denied.status(), 401, "{path}");
+                    let foreign = exo
+                        .http
+                        .post(url(path))
+                        .header("origin", "https://foreign.invalid")
+                        .header("x-exo-editor", "1")
+                        .header("x-exo-session", session)
+                        .json(&json!({}))
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(foreign.status(), 403, "{path}");
+                }
                 let toggle = || {
                     exo.http
                         .post(url("/_api/toggle"))

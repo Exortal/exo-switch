@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 /// when the ID has anything in it that a terminal could misread.
 pub fn command(app: &str, id: &str) -> Option<Vec<String>> {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    if id.is_empty() || id.starts_with(['-', '.']) || !id.chars().all(plain) {
+    if id.is_empty() || id.len() > 256 || id.starts_with(['-', '.']) || !id.chars().all(plain) {
         return None;
     }
     let (program, option) = match app {
@@ -70,8 +70,19 @@ pub fn open_terminal(words: &[String], folder: &Path) -> Result<(), String> {
     }
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    std::process::Command::new("cmd.exe")
-        .args(["/D", "/K"])
+    // Resolve only in absolute PATH entries (not the resumed project) and
+    // use exactly the extensions checked by on_path above.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
+        .map_err(|_| "The terminal path is invalid.")?;
+    let system = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .ok_or("Windows system folder not found.")?;
+    std::process::Command::new(system.join("System32").join("cmd.exe"))
+        .args(["/D", "/V:OFF", "/K"])
+        .env("PATH", path)
+        .env("PATHEXT", ".EXE;.CMD;.BAT")
         .args(words)
         .current_dir(folder)
         // Otherwise a file called codex.cmd in the project would run instead.

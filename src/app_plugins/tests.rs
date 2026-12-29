@@ -245,6 +245,31 @@ fn names_cant_become_options_or_commands() {
     ] {
         assert!(check_id(App::get(app).unwrap(), id).is_err(), "{app} {id}");
     }
+    for source in [
+        "acme/name",
+        "https://github.com/acme/name.git",
+        "git@github.com:acme/name",
+        "git:https://github.com/acme/name",
+        "./my plugins",
+        r"C:\My Plugins\local",
+        "npm:@a/b@1.2",
+    ] {
+        assert!(is_source(source), "{source}");
+    }
+    for source in [
+        "https://user:token@host.example/name",
+        "http://host.example/name",
+        "file:///local",
+        "repo --flag",
+        "a%VAR%",
+        "a!b",
+        "a^b",
+        "x:y",
+        r"\\server\share",
+        "a\nb",
+    ] {
+        assert!(!is_source(source), "{source}");
+    }
     assert!(App::get("gemini").is_err());
 }
 
@@ -338,6 +363,12 @@ fn claude_does_every_step_through_its_own_command() {
         assert!(order("claude", json!({ "do": "install", "id": "--help" })).is_err());
         assert!(order("claude", json!({ "do": "add_market", "source": "a & b" })).is_err());
         assert!(fake.asked().is_empty(), "nothing ran");
+        fake.says(
+            "marketplace-list",
+            &sample!("claude-markets.json").replace("ccs-test", "--option"),
+        );
+        assert!(order("claude", json!({ "do": "refresh" })).is_err());
+        assert_eq!(fake.asked(), ["plugin marketplace list --json"]);
     });
 }
 
@@ -618,4 +649,56 @@ fn real_claude() {
             .all(|p| !p.removable),
         "only the built-in ones are left"
     );
+}
+
+#[test]
+fn cli_rejects_unsafe_shim_arguments_and_stops_a_timed_out_command() {
+    run(
+        "cli_rejects_unsafe_shim_arguments_and_stops_a_timed_out_command",
+        || {
+            use std::time::Duration;
+            let app = App::get("claude").unwrap();
+            let fake = Fake::new(app);
+            for argument in ["bad\nname", "%HOME%", "bad|name", "bad^name", "a&b"] {
+                assert!(wait(cli::run(app, &["plugin", "list", argument], cli::QUICK)).is_err());
+            }
+            assert!(fake.asked().is_empty());
+            #[cfg(windows)]
+            fs::write(
+                fake.0.join("claude.cmd"),
+                "@echo off\r\n\"%EXO_TEST_EXE%\" --exact app_plugins::tests::slow_cli_helper\r\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            fs::write(
+                fake.0.join("claude"),
+                "#!/bin/sh\n\"$EXO_TEST_EXE\" --exact app_plugins::tests::slow_cli_helper\n",
+            )
+            .unwrap();
+            let marker = fake.0.join("marker");
+            std::env::set_var("EXO_TEST_EXE", std::env::current_exe().unwrap());
+            std::env::set_var("EXO_TEST_CLI_MARKER", &marker);
+            let result = wait(cli::run(app, &["plugin", "list"], Duration::from_secs(2)));
+            assert!(
+                matches!(result, Err(ref e) if e.contains("didn't finish")),
+                "expected CLI timeout"
+            );
+            assert_eq!(fs::read_to_string(&marker).unwrap(), "started");
+            std::thread::sleep(Duration::from_millis(3100));
+            assert_eq!(fs::read_to_string(marker).unwrap(), "started");
+        },
+    );
+}
+
+#[test]
+fn slow_cli_helper() {
+    if std::env::var_os("EXO_APP_SETTINGS_CHILD").is_none() {
+        return;
+    }
+    let Some(marker) = std::env::var_os("EXO_TEST_CLI_MARKER") else {
+        return;
+    };
+    fs::write(&marker, "started").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    fs::write(marker, "finished").unwrap();
 }

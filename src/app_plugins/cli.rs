@@ -51,6 +51,17 @@ pub async fn run(app: &App, args: &[&str], limit: Duration) -> Result<Output, St
             app.name
         ));
     }
+    // Includes arguments obtained from CLI listings, not just form inputs.
+    // A Windows npm shim is a batch file, so do not feed it shell syntax.
+    if args.iter().any(|arg| {
+        arg.is_empty()
+            || arg.len() > 512
+            || arg
+                .chars()
+                .any(|c| !(c.is_alphanumeric() || "-_./:@#~+\\ ".contains(c)))
+    }) {
+        return Err("Invalid app plugin argument.".into());
+    }
     let mut command = Command::new(program);
     command
         .args(args)
@@ -68,10 +79,13 @@ pub async fn run(app: &App, args: &[&str], limit: Duration) -> Result<Output, St
     }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .spawn()
         .map_err(|e| format!("Exo couldn't start {}: {e}.", app.command))?;
-    let id = child.id();
+    let mut scope =
+        CommandScope::attach(&mut child).map_err(|_| "Exo couldn't supervise the app command.")?;
     let stdout = child.stdout.take().ok_or("No plugin stdout")?;
     let stderr = child.stderr.take().ok_or("No plugin stderr")?;
     let work = async {
@@ -82,41 +96,103 @@ pub async fn run(app: &App, args: &[&str], limit: Duration) -> Result<Output, St
         )
     };
     match tokio::time::timeout(limit, work).await {
-        Ok(Ok((status, out, err))) => Ok(Output {
-            ok: status.success(),
-            out: String::from_utf8_lossy(&out).into_owned(),
-            err: String::from_utf8_lossy(&err).into_owned(),
-        }),
+        Ok(Ok((status, out, err))) => {
+            scope.complete = true;
+            Ok(Output {
+                ok: status.success(),
+                out: String::from_utf8_lossy(&out).into_owned(),
+                err: String::from_utf8_lossy(&err).into_owned(),
+            })
+        }
         Ok(Err(e)) => Err(format!(
             "Exo couldn't read the answer of {}: {e}.",
             app.command
         )),
-        Err(_) => {
-            stop_all(id).await;
-            Err(format!(
-                "{} didn't finish within {} seconds.",
-                app.name,
-                limit.as_secs()
-            ))
-        }
+        Err(_) => Err(format!(
+            "{} didn't finish within {} seconds.",
+            app.name,
+            limit.as_secs()
+        )),
     }
 }
 
-/// On Windows a `.cmd` starts the real program below it, which would keep running.
-async fn stop_all(id: Option<u32>) {
+/// A CLI shim may start other processes that keep its output pipes open.
+/// Clean up only this invocation on timeout, excess output or cancellation.
+/// A normal exit leaves any deliberately launched helpers alone.
+struct CommandScope {
+    complete: bool,
     #[cfg(windows)]
-    if let Some(id) = id {
-        let mut stop = Command::new("taskkill.exe");
-        stop.args(["/T", "/F", "/PID", &id.to_string()])
-            .creation_flags(0x0800_0000);
-        let _ = stop
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+    job: std::os::windows::io::OwnedHandle,
+    #[cfg(unix)]
+    group: libc::pid_t,
+}
+
+impl CommandScope {
+    fn attach(child: &mut tokio::process::Child) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW,
+            };
+            // SAFETY: No attributes or name; the owned handle closes the new job once.
+            let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if raw.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let process = child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("missing process"))?;
+            // SAFETY: Both handles are live for the duration of the call.
+            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+                let error = std::io::Error::last_os_error();
+                // A fast CLI may already have finished before assignment.
+                if child.try_wait()?.is_none() {
+                    return Err(error);
+                }
+            }
+            job
+        };
+        #[cfg(unix)]
+        let group = child
+            .id()
+            .and_then(|id| libc::pid_t::try_from(id).ok())
+            .filter(|id| *id > 1)
+            .ok_or_else(|| std::io::Error::other("missing command group"))?;
+        Ok(Self {
+            complete: false,
+            #[cfg(windows)]
+            job,
+            #[cfg(unix)]
+            group,
+        })
     }
-    #[cfg(not(windows))]
-    let _ = id;
+}
+
+impl Drop for CommandScope {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: This unnamed job belongs only to the child above.
+            unsafe {
+                TerminateJobObject(self.job.as_raw_handle(), 1);
+            }
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: process_group(0) created this child's own group at spawn,
+            // and the positive ID was checked before the scope was armed.
+            unsafe {
+                libc::killpg(self.group, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// JSON that may have ordinary lines around it.

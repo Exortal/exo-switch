@@ -102,11 +102,40 @@ fn is_package(text: &str) -> bool {
 /// Nothing that a command could take for an option, or a terminal for something else.
 fn is_source(text: &str) -> bool {
     let ok = |c: char| c.is_alphanumeric() || "-_./:@#~+\\ ".contains(c);
-    !text.is_empty()
-        && text.len() <= 512
-        && !text.starts_with(['-', ' '])
-        && !text.ends_with(' ')
-        && text.chars().all(ok)
+    if text.is_empty()
+        || text.len() > 512
+        || text.starts_with(['-', ' '])
+        || text.ends_with(' ')
+        || !text.chars().all(ok)
+        || text.starts_with("//")
+        || text.starts_with(r"\\")
+        || text.split_whitespace().any(|word| word.starts_with('-'))
+    {
+        return false;
+    }
+    if text.contains("://") {
+        let remote = text.strip_prefix("git:").unwrap_or(text);
+        return !remote.contains(' ')
+            && reqwest::Url::parse(remote).is_ok_and(|url| {
+                matches!(url.scheme(), "https" | "git+https" | "ssh" | "git+ssh")
+                    && url.host_str().is_some()
+                    && (url.username().is_empty()
+                        || (matches!(url.scheme(), "ssh" | "git+ssh") && url.username() == "git"))
+                    && url.password().is_none()
+            });
+    }
+    // Local folders with spaces remain a single argument. Pi also accepts
+    // npm: and git: coordinates; neither is an arbitrary URI scheme.
+    if let Some((prefix, rest)) = text.split_once(':') {
+        return !rest.is_empty()
+            && !rest.starts_with('-')
+            && (matches!(prefix, "npm" | "git")
+                || prefix.starts_with("git@")
+                || (prefix.len() == 1
+                    && prefix.as_bytes()[0].is_ascii_alphabetic()
+                    && rest.starts_with(['/', '\\'])));
+    }
+    !text.contains(' ') || text.contains(['/', '\\'])
 }
 
 fn check_id(app: &App, id: &str) -> Result<(), String> {
@@ -120,7 +149,7 @@ fn check_id(app: &App, id: &str) -> Result<(), String> {
         _ => is_source(id) && !matches!(id, "pi" | "self"),
     };
     ok.then_some(())
-        .ok_or_else(|| format!("\"{id}\" isn't a plugin of {}.", app.name))
+        .ok_or_else(|| format!("Invalid plugin ID for {}.", app.name))
 }
 
 #[derive(Debug, Deserialize)]
@@ -381,6 +410,10 @@ async fn refresh(app: &App) -> Result<String, String> {
     match app.id {
         "claude" | "grok" => {
             for market in markets(app).await? {
+                if !is_name(&market.name) {
+                    problems.push("Skipped a marketplace with an invalid name.".into());
+                    continue;
+                }
                 let named = ["plugin", "marketplace", "update", &market.name, "--json"];
                 let args = if app.id == "claude" {
                     &named[..]
@@ -449,7 +482,7 @@ async fn perform(app: &'static App, action: Action) -> Result<String, String> {
         Action::Switch { id, on } => switch(app, &id, on).await,
         Action::Update { id } => update(app, &id).await,
         Action::AddMarket { source } => {
-            let source = source.trim();
+            let source = source.trim_matches(' ');
             if !is_source(source) {
                 return Err("Write the marketplace as owner/name, a link, or a folder.".to_string());
             }
