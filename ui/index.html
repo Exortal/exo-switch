@@ -1523,7 +1523,7 @@
               <div class="st-do"><button type="button" class="btn btn-sm" onclick="openUpdateModal(true)">Check for updates</button></div>
             </div>
             <div class="st-row">
-              <div class="st-say"><b>Get updates from</b><p>A GitHub project, written as owner/name.</p></div>
+              <div class="st-say"><b>Get updates from</b><p>GitHub owner/name. Only official Exortal/exo-switch builds support in-app installation.</p></div>
               <div class="st-do"><input id="setUpdateRepo" type="text" aria-label="GitHub project for updates" placeholder="owner/exo-switch" onkeydown="if(event.key==='Enter'){event.preventDefault();saveUpdateRepo();}" /><button type="button" class="btn btn-sm" onclick="saveUpdateRepo()">Save</button></div>
             </div>
           </section>
@@ -1944,7 +1944,7 @@
     <div class="modal-head">
       <div>
         <h3 style="margin:0;font-size:16px">Exo Switch Updates</h3>
-        <div style="font-size:12px;color:var(--text-3);margin-top:2px" id="updSub">GitHub Releases · SHA-256 verified self-updater</div>
+        <div style="font-size:12px;color:var(--text-3);margin-top:2px" id="updSub">In-app updates require a current, signed-in GitHub CLI (gh) to verify release provenance.</div>
       </div>
       <button class="btn btn-ghost icon-btn" onclick="closeUpdateModal()">✕</button>
     </div>
@@ -4270,7 +4270,7 @@ async function checkForUpdates(showToast = false, useInputRepo = false) {
     if (curEl && (d.current_version || S.version)) curEl.textContent = versionLabel();
     if (latEl) latEl.textContent = d.latest_version ? ('v' + d.latest_version) : '—';
     if (verEl) {
-      verEl.textContent = d.checksum_url ? 'SHA-256 Ready' : 'Manual';
+      verEl.textContent = d.checksum_url ? 'Attestation + SHA-256' : 'Manual';
       verEl.style.color = d.checksum_url ? 'var(--green)' : 'var(--text-2)';
     }
     if (msgEl) msgEl.textContent = d.message || 'Checked.';

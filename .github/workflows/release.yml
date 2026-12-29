@@ -28,7 +28,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -36,6 +36,7 @@ jobs:
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
         shell: pwsh
         run: |
           $cargoToml = Get-Content -Raw Cargo.toml
@@ -51,8 +52,14 @@ jobs:
           } else {
             "v$cargoVer"
           }
+          if ($cargoVer -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "Only stable major.minor.patch releases are supported."
+          }
           if ($tag -cne "v$cargoVer") {
             throw "Expected release tag v$cargoVer."
+          }
+          if ($env:DRY_RUN -ne 'true' -and $env:GITHUB_REF -cne "refs/tags/$tag") {
+            throw "Publish from the matching version tag or choose dry_run."
           }
           $ver = $cargoVer
           $tauriToml = Get-Content -Raw -LiteralPath "src-tauri\Cargo.toml"
@@ -71,10 +78,12 @@ jobs:
         run: ./scripts/check-secrets.ps1
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
@@ -133,7 +142,7 @@ jobs:
           Remove-Item -Recurse -Force "dist\stage"
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-windows-x64
           path: |
@@ -147,7 +156,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -163,10 +172,12 @@ jobs:
             xdg-utils
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
@@ -198,33 +209,31 @@ jobs:
           rm -rf dist/stage
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-linux-x64
           path: |
             dist/exo-switch-linux-x64
             dist/exo-switch-v${{ needs.build-windows.outputs.version }}-linux-x64.tar.gz
 
-  publish:
-    permissions:
-      contents: write
-    name: Checksums & Publish GitHub Release
+  bundle:
+    name: Checksums & Release Bundle
     needs: [build-windows, build-linux]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-windows-x64
           path: dist
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-linux-x64
           path: dist
@@ -305,7 +314,7 @@ jobs:
           PY
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
           path: |
@@ -317,15 +326,47 @@ jobs:
             dist/SHA256SUMS.txt
             dist/RELEASE_NOTES.md
 
+  attest:
+    if: ${{ inputs.dry_run != true && github.ref_type == 'tag' }}
+    name: Attest the versioned checksum manifest
+    needs: [build-windows, bundle]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
+          path: dist
+      - name: Verify the release files before attesting
+        run: cd dist && sha256sum --strict --check SHA256SUMS.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/SHA256SUMS.txt
+          create-storage-record: false
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, attest]
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
+          path: dist
       - name: Publish GitHub Release
-        if: ${{ inputs.dry_run != true }}
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ needs.build-windows.outputs.tag }}
           name: Exo Switch ${{ needs.build-windows.outputs.tag }}
           body_path: dist/RELEASE_NOTES.md
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
             dist/ExoSwitch-Setup-v${{ needs.build-windows.outputs.version }}.exe
             dist/exo-switch.exe

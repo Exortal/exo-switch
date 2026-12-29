@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -24,7 +24,7 @@ jobs:
         run: ./scripts/check-secrets.ps1
 
       - name: Set up Node.js for plugin tests
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           package-manager-cache: false
@@ -35,8 +35,9 @@ jobs:
           plugins/harness-themer/themer.gui.test.mjs plugins/oauth-quota/quota.test.mjs
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt
 
       - name: Check Rust formatting in both workspaces
@@ -46,7 +47,7 @@ jobs:
           cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
@@ -54,6 +55,12 @@ jobs:
 
       - name: Cargo tests
         run: cargo test --locked --all-targets
+
+      - name: Test the desktop shell
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Smoke test the dashboard
+        run: node scripts/smoke-dashboard.mjs
 
       - name: Cargo release build
         run: cargo build --release --locked
@@ -66,7 +73,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -87,10 +94,12 @@ jobs:
           bash -n build-linux.sh
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
