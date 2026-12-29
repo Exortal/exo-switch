@@ -2787,8 +2787,15 @@ function scheduleUpdateChecks() {
 }
 let shownSettingsNotice = '';
 async function fetchState() {
-  const r = await fetch('/_api/state');
-  S = await r.json();
+  // A bare URL or expired tab gets a pairing prompt, not a state document.
+  // Keep the last usable snapshot while the backend is restarting.
+  try {
+    const r = await fetch('/_api/state');
+    if (!r.ok) return;
+    const next = await r.json();
+    if (!next?.settings || !Array.isArray(next.providers)) return;
+    S = next;
+  } catch { return; }
   if (S.version) {
     if (_bootVersion && _bootVersion !== versionLabel()) {
       location.reload();
@@ -2833,7 +2840,7 @@ async function saveQuickKey() {
   if (!d.ok) { toast(d.message || 'Save failed'); return; }
   inp.value = '';
   inp.redraw();
-  toast(`Saved key for ${p.name} — scanning catalog...`);
+  toast(S.settings.automatic_catalogs ? `Saved key for ${p.name} — scanning catalog...` : `Saved key for ${p.name}`);
   fetchState();
 }
 

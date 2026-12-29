@@ -7,6 +7,7 @@ const Relay = {
   links: [],
   wires: {},
   unfolded: new Set(),
+  hidden: new Map(),
   picked: '',
   timer: 0,
 
@@ -36,7 +37,7 @@ const Relay = {
   fold(links) {
     const shown = new Map();
     for (const { pid, model } of links) shown.set(pid, (shown.get(pid) || new Set()).add(model));
-    Relay.hidden = new Map();
+    Relay.hidden.clear();
     for (const [pid, models] of shown) {
       if (Relay.unfolded.has(pid) || models.size <= Relay.FOLD + 1) continue;
       [...models].slice(Relay.FOLD).forEach((model) => Relay.hidden.set(`m:${pid}/${model}`, `m:${pid}/+`));

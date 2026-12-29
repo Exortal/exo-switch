@@ -1,7 +1,8 @@
 // Starts the real backend with made-up data on http://127.0.0.1:8977, to try and
 // change the page. Changes to files in ui/ show after a reload; changes to Rust code
 // need a restart. Nothing outside target/demo is read or changed. Needs Node 22+.
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { build, environment } from './test-router.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -182,23 +183,6 @@ function apps() {
   skill(path.join(home, '.claude', 'skills'), 'my-own-skill', 'A skill that only Claude Code has.');
 }
 
-async function build() {
-  console.log('Building…');
-  const out = execFileSync('cargo', ['test', '--locked', '--no-run', '--message-format=json'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
-  const made = out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
-  const program = made.find((m) => m.executable && m.profile?.test && m.target.name === 'exo-switch')?.executable;
-  if (!program) throw new Error('The build made no test program.');
-  // A copy, so that later builds aren't blocked while the demo runs.
-  const copy = path.join(demo, windows ? 'demo.exe' : 'demo');
-  // Windows keeps a program locked for a moment after it ends or was built.
-  for (let left = 20; ; left--) {
-    try { fs.copyFileSync(program, copy); return copy; } catch (error) {
-      if (!left || !['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
-      await sleep(500);
-    }
-  }
-}
-
 const post = async (address, body) => {
   const answer = await fetch(`http://127.0.0.1:${PORT}/_api/${address}`, { method: 'POST', body: JSON.stringify(body),
     headers: { 'content-type': 'application/json',  'x-exo-editor': '1', 'x-exo-session': fs.readFileSync(path.join(home, 'ExoProxy', 'demo.html'), 'utf8').split('#exo=')[1].split('"')[0], origin: `http://127.0.0.1:${PORT}` } });
@@ -234,18 +218,6 @@ async function traffic() {
   setInterval(() => send().catch((e) => console.error(`traffic: ${e.message}`)), 2500);
 }
 
-function environment() {
-  // Only what a program needs to start. Everything personal points into the demo.
-  const keep = ['SystemRoot', 'windir', 'ComSpec', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'LANG'];
-  const env = Object.fromEntries(keep.filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
-  const system = windows ? [path.join(process.env.SystemRoot, 'System32')] : ['/usr/bin', '/bin'];
-  const temp = path.join(demo, 'temp');
-  fs.mkdirSync(temp, { recursive: true });
-  return { ...env, PATH: [bin, ...system].join(path.delimiter), HOME: home, USERPROFILE: home, TEMP: temp, TMP: temp, TMPDIR: temp,
-    APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'), XDG_CONFIG_HOME: path.join(home, '.config'),
-    CODEX_HOME: path.join(home, '.codex'), EXO_TEST_PROFILE: home, EXO_DEMO_PORT: String(PORT), EXO_SWITCH_PORT: String(PORT), NO_PROXY: '127.0.0.1,localhost' };
-}
-
 // Only the demo's own folder, made by the last start.
 fs.mkdirSync(demo, { recursive: true });
 const downloads = path.join(home, 'ExoProxy', 'skill_downloads'), kept = path.join(demo, 'skill_downloads');
@@ -255,7 +227,7 @@ if (fs.existsSync(downloads)) {
 }
 for (const old of [home, bin]) fs.rmSync(old, { recursive: true, force: true });
 fs.mkdirSync(bin, { recursive: true });
-const program = await build();
+const program = await build(demo);
 if (fs.existsSync(kept)) {
   fs.mkdirSync(path.dirname(downloads), { recursive: true });
   fs.renameSync(kept, downloads);
@@ -264,7 +236,7 @@ providers(await startProvider());
 usage();
 chats();
 apps();
-const backend = spawn(program, ['--exact', 'demo::serve', '--ignored', '--nocapture'], { env: environment(), cwd: demo, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+const backend = spawn(program, ['--exact', 'demo::serve', '--ignored', '--nocapture'], { env: environment(demo, PORT), cwd: demo, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
 backend.on('exit', (code) => process.exit(code ?? 1));
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => backend.kill());
 process.on('exit', () => backend.kill());

@@ -2,12 +2,10 @@
 // Runs the real dashboard against a loopback fixture, never the user's Exo backend.
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { withBrowser } from './smoke-browser.mjs';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as sleep } from 'node:timers/promises';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const state = {version:'test', enabled:true, onboarding_seen:false, default_provider:'mock',
@@ -18,7 +16,7 @@ const state = {version:'test', enabled:true, onboarding_seen:false, default_prov
 let balanceReads = 0, balances = {mock:{ok:true, status:'ok', display:'$12.40', detail:'', low:false, checked_at:1800000000, plan:null, amounts:[{left:12.4, total:20, currency:'USD'}], windows:[]}};
 let refuse = '', skillCalls = 2, hold = null, brokenSkills = false, skillTime = 0, refuseSettings = '';
 const extra = {id:'other', name:'<b>Second</b>', base_url:'https://api.openai.com/v1', route:'/p/other/v1', key_count:1, protocol:'openai', probe:{models:['local-model','x"<i>'], model_results:{}}};
-const posts = [], images = [], problems = [];
+const posts = [], images = [];
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost'), p = url.pathname;
   const json = obj => { res.writeHead(200, {'Content-Type':'application/json'}); res.end(JSON.stringify(obj)); };
@@ -91,54 +89,8 @@ const server = http.createServer(async (req, res) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 state.local_url = 'http://127.0.0.1:' + server.address().port;
-const prefix = path.join(os.tmpdir(), 'exo-smoke-');
-const profile = await fs.mkdtemp(prefix);
-const bin = process.env.CHROME_BIN || (process.platform === 'win32' ? path.join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe') : 'chromium');
-const browser = spawn(bin, ['--headless=new','--remote-debugging-port=0','--user-data-dir='+profile,
-  '--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-gpu',
-  '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--window-size=1180,800','about:blank'],
-  {stdio:'ignore', windowsHide:true});
-let startError; browser.on('error', e => { startError = e; });
-const stopped = new Promise(resolve => { browser.once('exit', resolve); browser.once('error', resolve); });
-let ws;
-try {
-  let target;
-  for (let i=0; i<100 && !target; i++) {
-    if (startError) throw startError;
-    if (browser.exitCode !== null) throw Error('Chromium exited before startup');
-    try {
-      const port = (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
-      const targets = await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
-      target = targets.find(t => t.type === 'page');
-    } catch { await sleep(100); }
-  }
-  assert.ok(target, 'Chromium must be able to start with a clean test profile');
-  ws = new WebSocket(target.webSocketDebuggerUrl);
-  await new Promise((ok,no) => { ws.onopen=ok; ws.onerror=no; });
-  let seq=0; const pending = new Map();
-  ws.onmessage = ev => {
-    const m=JSON.parse(ev.data);
-    if (m.method === 'Runtime.exceptionThrown') problems.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
-    if (!pending.has(m.id)) return;
-    const [ok,no]=pending.get(m.id); pending.delete(m.id);
-    if (m.error) no(Error(m.error.message)); else ok(m.result);
-  };
-  function send(method,params={}) {
-    return new Promise((ok,no) => { const id=++seq; const timer=setTimeout(()=>no(Error('CDP timeout: '+method)),12000);
-      pending.set(id,[v=>{clearTimeout(timer);ok(v);},e=>{clearTimeout(timer);no(e);}]); ws.send(JSON.stringify({id,method,params})); });
-  }
-  async function evaluate(expression) {
-    const r=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});
-    if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  }
-  const inPage = (fn) => evaluate('(' + fn.toString() + ')()');
-  async function until(expr) {
-    for (let i=0;i<100;i++) { if (await evaluate(expr)) return; await sleep(60); }
-    const diag = await evaluate("JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText.slice(0,100),toolStatus:document.querySelector('#toolStatus')?.textContent,guide:typeof openGuide,state:typeof S,ready:document.readyState})");
-    throw Error('Dashboard did not reach: '+expr+'; '+diag+'; '+problems.join('; '));
-  }
-  await send('Runtime.enable'); await send('Page.enable'); await send('Page.navigate',{url:state.local_url+'/#exo='+'a'.repeat(64)});
+await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
+  await send('Page.navigate',{url:state.local_url+'/#exo='+'a'.repeat(64)});
   await until("document.querySelector('#guideBg')?.open");
   assert.equal(images.length,0,'no character art requested on first launch');
   assert.equal(posts.filter(x=>/import|onboarding/.test(x.p)).length,0);
@@ -552,12 +504,7 @@ try {
   await until("S.settings.show_balances === false");
   assert.deepEqual(problems,[]);
   console.log('PASS: neutral first paint, opt-in CC migration and session import, no refresh tokens, persisted preferences, protocol and UA editing, decacher/cache settings, provider presets and plugin action.');
-} finally {
-  // Asked to close, the browser lets go of its files. Killed, it can hold on to them for a while.
-  if (ws?.readyState === 1) ws.send(JSON.stringify({id:0,method:'Browser.close'}));
-  await Promise.race([stopped,sleep(3000)]);
-  ws?.close(); browser.kill(); await Promise.race([stopped,sleep(2000)]);
-  server.closeAllConnections(); server.close();
-  if (path.dirname(profile) === path.dirname(prefix) && profile.startsWith(prefix))
-    await fs.rm(profile,{recursive:true,force:true,maxRetries:20,retryDelay:150});
-}
+}).finally(() => {
+  server.closeAllConnections();
+  server.close();
+});
