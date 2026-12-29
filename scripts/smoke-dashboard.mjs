@@ -61,6 +61,7 @@ const server = http.createServer(async (req, res) => {
         if (hold && p.startsWith('/_api/app-settings/')) { hold(() => json({ok:true, message:'Saved late'})); return; }
         if (refuse && p.startsWith('/_api/app-settings/')) return json({ok:false, message:refuse});
         if (p === '/_api/onboarding/seen') { state.onboarding_seen = true; state.settings.hide_mascot = data.hide_mascot; }
+        if (p === '/_api/import') return json({ok:true, imported:1, skipped:1, revision:42, changes:{added:0, updated:1, removed:1, redirected:1, settings:['auto_failover'], provider_fields:['base_url']}});
         if (p === '/_api/import/router') return json({ok:true, imported:1, keys:1, skipped:0, unmatched:0});
         if (p === '/_api/settings' && refuseSettings) return json({ok:false, message:refuseSettings});
         if (p === '/_api/dubias/ask') { const side = (t) => ({id:5,kind:'ask',pid:t.pid,provider:t.pid,model:t.model,output:'',thinking:'',verdict:''}); return json({ok:true, record:{...side(data),prompt:data.prompt,rivals:data.against.map(side)}}); }
@@ -131,6 +132,28 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await send('Page.reload'); await until("typeof S !== 'undefined' && S.local_url && S.onboarding_seen");
   assert.equal(await evaluate("mascotHidden() && !byId('guideBg').open && Look.state.radius === 7"),true);
   assert.equal(images.length,0);
+  await evaluate(`(async () => {
+    const input = byId('importFileInput');
+    byId('restoreMode').value = 'replace';
+    const original = window.confirm;
+    for (const apply of [false, true]) {
+      const dt = new DataTransfer();
+      dt.items.add(new File(['{"providers":{}}'], 'backup.json'));
+      input.files = dt.files;
+      let review = '';
+      window.confirm = text => { review = text; return apply; };
+      await importConfigFile(input);
+      if (!['Replace providers', '1 removed', '1 skipped', 'auto failover', 'base url'].every(field => review.includes(field))) throw Error('Missing backup preview');
+    }
+    window.confirm = original;
+    if (byId('ccUsage').checked) throw Error('CC history must be opt-in');
+    await importCcSwitchDb();
+  })()`);
+  const restores = posts.filter(x => x.p === '/_api/import').map(x => x.data);
+  assert.deepEqual(restores.map(x => !!x.preview), [true,true,false]);
+  assert.ok(restores.every(x => !x.merge));
+  assert.equal(restores.at(-1).revision, 42);
+  assert.equal(posts.filter(x => x.p.endsWith('import-db')).at(-1).data.import_usage, false);
   // Wiring: a model is given to an app with a thinking level, and only Save sends it.
   await until("AppSettings.apps.length && document.querySelectorAll('.app-row').length === 20");
   await until("document.querySelectorAll('#boardWires .wire.lit').length === 3");

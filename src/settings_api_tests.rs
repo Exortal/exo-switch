@@ -189,6 +189,77 @@ fn a_failed_save_is_shown_until_saving_works_again() {
 }
 
 #[test]
+fn backup_preview_excludes_values_is_read_only_and_refuses_a_stale_restore() {
+    run(
+        "backup_preview_excludes_values_is_read_only_and_refuses_a_stale_restore",
+        || {
+            let state = exo();
+            state.update_config(|cfg| {
+                cfg.auto_check.enabled = true;
+                cfg.auto_check.providers = vec!["a".into()];
+                cfg.dubias.enabled = true;
+                cfg.dubias.watch = vec![dubias::Target {
+                    pid: "a".into(),
+                    model: "m".into(),
+                }];
+            });
+            let file = json!({"providers":{
+            "a":{"name":"One","base_url":"https://new.example/v1","keys":["preview-key"]},
+            "new":{"name":"New","base_url":"https://two.example/v1"},
+            "bad":{"name":"Bad","base_url":""}},
+            "privacy_filter_enabled":false,"max_retries":49,"location_lookups":true});
+            let run_import = |preview, revision: Value| {
+                let req = serde_json::from_value(
+                    json!({"config":file, "merge":false,"preview":preview,"revision":revision}),
+                )
+                .unwrap();
+                wait(api_import(State(state.clone()), Json(req))).0
+            };
+            let res = run_import(true, Value::Null);
+            let changes = &res["changes"];
+            for key in ["added", "updated", "redirected", "removed"] {
+                assert_eq!(changes[key], 1, "{res}");
+            }
+            assert_eq!(res["skipped"], 1);
+            assert!(changes["settings"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("privacy_filter_enabled")));
+            assert!(changes["provider_fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("base_url")));
+            for hidden in [
+                "preview-key",
+                "fixture-only",
+                "x-team",
+                "https://",
+                "location_lookups",
+            ] {
+                assert!(!res.to_string().contains(hidden));
+            }
+            assert!(state.config_snapshot().privacy_filter_enabled);
+            assert!(!config::config_path().exists());
+            state.update_config(|cfg| cfg.hide_mascot = true);
+            assert_eq!(run_import(false, res["revision"].clone())["ok"], false);
+            assert!(state.config_snapshot().providers.contains_key("b"));
+            let refreshed = run_import(true, Value::Null);
+            assert_eq!(run_import(false, refreshed["revision"].clone())["ok"], true);
+            let cfg = state.config_snapshot();
+            assert!(!cfg.providers.contains_key("b"));
+            assert!(!cfg.privacy_filter_enabled && !cfg.location_lookups);
+            assert!(cfg.auto_check.providers.is_empty() && !cfg.dubias.enabled);
+            assert!(cfg.hide_mascot);
+            assert!(
+                !serde_json::from_value::<CcSwitchImportDbReq>(json!({}))
+                    .unwrap()
+                    .import_usage
+            );
+        },
+    );
+}
+
+#[test]
 fn restoring_a_backup_recovers_routing_and_display_policy() {
     run(
         "restoring_a_backup_recovers_routing_and_display_policy",

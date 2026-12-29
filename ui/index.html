@@ -1570,7 +1570,7 @@
               <div class="st-do"><button type="button" class="btn btn-sm" onclick="restorePresets()">Restore</button></div>
             </div>
             <div class="st-row">
-              <div class="st-say"><b>Import from CC Switch</b><p id="ccSwitchStatusText">Brings over providers, backups and usage.</p></div>
+              <div class="st-say"><b>Import from CC Switch</b><p id="ccSwitchStatusText">Import providers from a local database or JSON file.</p><label><input id="ccUsage" type="checkbox" /> Include usage history from the database</label></div>
               <div class="st-do"><button type="button" class="btn btn-sm" onclick="importCcSwitchDb()" id="btnImportCcDb">From CC Switch</button><button type="button" class="btn btn-sm" onclick="document.getElementById('ccImportJsonInput').click()">From a file</button><input type="file" id="ccImportJsonInput" accept=".json" hidden onchange="importCcSwitchJsonFile(this)" /></div>
             </div>
             <div class="st-row">
@@ -3774,15 +3774,23 @@ async function importConfigFile(input) {
     const parsed = JSON.parse(text);
     const config = parsed.config || parsed;
     const merge = byId('restoreMode').value !== 'replace';
-    const action = merge ? 'Merge providers?' : 'Replace all providers? Unlisted providers and session accounts will be removed.';
-    if (!confirm(action + ' The file can change routing, privacy rules and where requests go. Only continue if you trust its source.')) return;
-    const r = await fetch('/_api/import', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ config, merge }) });
-    const d = await r.json();
-    if (!d.ok) { toast(d.message || 'Import failed'); return; }
-    toast('Imported ' + (d.imported || 0) + ' provider(s); skipped ' + (d.skipped || 0));
+    const preview = await toolRequest('import', { config, merge, preview: true });
+    const { added, updated, removed, redirected, settings, provider_fields } = preview.changes;
+    const labels = fields => fields.map(f => f.replaceAll('_', ' ')).join(', ');
+    const review = [
+      merge ? 'Merge providers?' : 'Replace providers? Unlisted providers and session accounts will be removed.',
+      `${added} new, ${updated} changed, ${removed} removed, ${preview.skipped} skipped.`,
+      redirected && `${redirected} existing provider address(es) will change.`,
+      provider_fields.length && 'Updated provider fields: ' + labels(provider_fields),
+      settings.length && 'Changed settings: ' + labels(settings),
+      'This can change where requests go. Only continue if you trust the file.'
+    ].filter(Boolean);
+    if (!confirm(review.join('\n\n'))) return;
+    const d = await toolRequest('import', { config, merge, revision: preview.revision });
+    toast('Imported ' + d.imported + ' provider(s); skipped ' + d.skipped);
     await fetchState();
-  } catch {
-    toast('Invalid JSON config file');
+  } catch (e) {
+    toast(e instanceof SyntaxError ? 'Invalid JSON config file' : e.message || 'Import failed.');
   } finally {
     input.value = '';
   }
@@ -3818,7 +3826,7 @@ async function ccImport(fromGuide, task) {
 async function importCcSwitchDb(button = byId('btnImportCcDb')) {
   const wizard = button.id === 'guideDb';
   button.disabled = true;
-  try { await ccImport(wizard, () => toolRequest('cc-switch/import-db', {import_usage:wizard ? byId('guideUsage').checked : true})); }
+  try { await ccImport(wizard, () => toolRequest('cc-switch/import-db', {import_usage:byId(wizard ? 'guideUsage' : 'ccUsage').checked})); }
   finally { await refreshCcSwitchStatus(); }
 }
 async function importCcSwitchJsonFile(input) {

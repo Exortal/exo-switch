@@ -440,6 +440,9 @@ pub struct AppState {
     pub enabled: AtomicBool,
     /// Copy-on-write Arc<ProxyConfig> for O(1) zero-allocation hot-path reads.
     pub cfg: RwLock<Arc<ProxyConfig>>,
+    // Updated under the configuration writer lock. Preview callers can
+    // detect edits without sending hashes of stored credentials to the UI.
+    pub config_revision: AtomicU64,
     pub client: reqwest::Client,
     pub(crate) session_client: reqwest::Client,
     pub(crate) balances: crate::balance::Store,
@@ -540,6 +543,7 @@ impl AppState {
             enabled: AtomicBool::new(true),
             usage_sync: UsageSyncStore::with_sources(&cfg.history_sources),
             cfg: RwLock::new(Arc::new(cfg)),
+            config_revision: AtomicU64::new(0),
             client,
             session_client,
             balances: Default::default(),
@@ -617,6 +621,7 @@ impl AppState {
             self.circuit_breaker.forget(pid);
         }
         *current = Arc::new(draft);
+        self.config_revision.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Check the snapshot after each await, then take the result lock before

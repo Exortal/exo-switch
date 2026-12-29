@@ -1816,12 +1816,58 @@ async fn api_export(
 #[derive(Deserialize)]
 struct ImportReq {
     config: Value,
+    #[serde(default)]
+    preview: bool,
+    revision: Option<u64>,
     #[serde(default = "default_merge_true")]
     merge: bool,
 }
 
 fn default_merge_true() -> bool {
     true
+}
+
+/// Describe the effective changes after validation and permission filtering.
+/// No values, including old keys, custom headers and local paths, cross the API.
+fn import_preview(before: &ProxyConfig, after: &ProxyConfig) -> Value {
+    use std::collections::BTreeSet;
+    fn fields(a: &Value, b: &Value) -> BTreeSet<String> {
+        [a, b]
+            .into_iter()
+            .filter_map(Value::as_object)
+            .flat_map(|obj| obj.keys())
+            .filter(|&key| a.get(key) != b.get(key))
+            .cloned()
+            .collect()
+    }
+    let old = json!(before);
+    let new = json!(after);
+    let mut settings = fields(&old, &new);
+    settings.remove("initialized");
+    settings.remove("providers");
+    let mut provider_fields = BTreeSet::new();
+    let (mut added, mut updated, mut removed, mut redirected) = (0, 0, 0, 0);
+    for id in before.providers.keys() {
+        if !after.providers.contains_key(id) {
+            removed += 1;
+        }
+    }
+    for id in after.providers.keys() {
+        if !before.providers.contains_key(id) {
+            added += 1;
+        } else {
+            let changes = fields(&old["providers"][id], &new["providers"][id]);
+            if changes.contains("base_url") {
+                redirected += 1;
+            }
+            if !changes.is_empty() {
+                updated += 1;
+                provider_fields.extend(changes);
+            }
+        }
+    }
+    json!({"added":added, "updated":updated, "removed":removed, "redirected":redirected,
+           "settings":settings, "provider_fields":provider_fields})
 }
 
 async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportReq>) -> Json<Value> {
@@ -1833,7 +1879,7 @@ async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportRe
         .unwrap_or_default();
     let mut file: ProxyConfig = match serde_json::from_value(req.config) {
         Ok(file) => file,
-        Err(e) => return refused(format!("This isn't an Exo settings file: {e}")),
+        Err(_) => return refused("This file is not a valid Exo backup.".into()),
     };
     let submitted = file.providers.len();
     for entry in file.providers.values_mut() {
@@ -1857,7 +1903,31 @@ async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportRe
     if imported == 0 {
         return refused("This file has no providers with an address.".to_string());
     }
+    if req.preview {
+        let (before, revision) = {
+            let current = state.cfg.read().unwrap();
+            (
+                Arc::clone(&current),
+                state.config_revision.load(Ordering::Relaxed),
+            )
+        };
+        let mut draft = (*before).clone();
+        merge_import(&mut draft, file, &has, req.merge);
+        return Json(
+            json!({ "ok": true, "revision":revision, "imported":imported,
+            "skipped":submitted-imported, "changes":import_preview(&before, &draft) }),
+        );
+    }
     if let Err(message) = state.persist_config(|cfg| {
+        if req
+            .revision
+            .is_some_and(|revision| revision != state.config_revision.load(Ordering::Relaxed))
+        {
+            return Err(
+                "Settings changed while you were reviewing this backup. Choose the file again."
+                    .into(),
+            );
+        }
         merge_import(cfg, file, &has, req.merge);
         Ok(())
     }) {
@@ -1954,15 +2024,22 @@ fn merge_import(
         aggregation::parse(id).is_some_and(|(pid, _)| cfg.providers.contains_key(pid))
     });
     cfg.auto_check.minutes = cfg.auto_check.minutes.clamp(5, 24 * 60);
-    cfg.auto_check
-        .providers
-        .retain(|pid| cfg.providers.contains_key(pid));
+    // A provider id alone isn't permission to send periodic prompts to a
+    // replacement endpoint. Nor should a removed watch turn into "any model".
+    let unchanged = |pid: &str| {
+        before
+            .get(pid)
+            .zip(cfg.providers.get(pid))
+            .is_some_and(|(old, new)| normalize_base_url(&old.base_url) == new.base_url)
+    };
+    cfg.auto_check.providers.retain(|pid| unchanged(pid));
     cfg.balance_providers
         .retain(|pid| cfg.providers.contains_key(pid));
-    cfg.dubias = cfg
-        .dubias
-        .clone()
-        .tidy(|pid| cfg.providers.contains_key(pid));
+    let explicit_watch = !cfg.dubias.watch.is_empty();
+    cfg.dubias = cfg.dubias.clone().tidy(unchanged);
+    if explicit_watch && cfg.dubias.watch.is_empty() {
+        cfg.dubias.enabled = false;
+    }
     if has("auto_failover") {
         cfg.auto_failover = file.auto_failover;
     }
@@ -2010,7 +2087,7 @@ fn merge_import(
 struct CcSwitchImportDbReq {
     #[serde(default)]
     path: Option<String>,
-    #[serde(default = "default_merge_true")]
+    #[serde(default)]
     import_usage: bool,
 }
 
