@@ -919,6 +919,57 @@ fn management_requires_a_local_session_including_streams_and_exports() {
 }
 
 #[test]
+fn legacy_credentials_in_addresses_do_not_appear_in_routine_management_responses() {
+    run(
+        "legacy_credentials_in_addresses_do_not_appear_in_routine_management_responses",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.state.update_config(|cfg| {
+                    let entry = cfg.providers.get_mut("main").unwrap();
+                    entry.name.clear();
+                    entry.base_url = "https://legacy-user:legacy-secret@invalid.example/v1".into();
+                    entry.mirror_urls = vec![
+                        "https://invalid.example/v1?key=legacy-mirror".into(),
+                        "https://mirror.example/v1".into(),
+                    ];
+                    entry
+                        .extra_headers
+                        .insert("x-private".into(), "legacy-header".into());
+                });
+                for path in [
+                    "/_api/state",
+                    "/_api/provider/main",
+                    "/_api/export",
+                    "/_api/cc-switch/export",
+                ] {
+                    let reply = exo
+                        .http
+                        .get(format!("{}{path}", exo.base))
+                        .header("x-exo-session", crate::guard::session())
+                        .header("x-exo-export", "confirmed")
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(reply.status(), 200);
+                    let body = reply.text().await.unwrap().to_lowercase();
+                    assert!(body.contains("https://mirror.example/v1"), "{path}");
+                    assert!(
+                        !body.contains("legacy-") && !body.contains("key-main"),
+                        "{path}"
+                    );
+                }
+                assert!(exo.state.config_snapshot().providers["main"]
+                    .base_url
+                    .contains("legacy-"));
+                assert_eq!(exo.ask("responses", "m").await.0, 503);
+                assert!(exo.calls.lock().unwrap().is_empty());
+            })
+        },
+    )
+}
+
+#[test]
 fn editing_metadata_preserves_secrets_only_at_the_same_destination() {
     run(
         "editing_metadata_preserves_secrets_only_at_the_same_destination",

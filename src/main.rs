@@ -698,7 +698,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "id": pid,
                 "name": resolve_provider_display_name(&pid, Some(entry)),
                 "sub": entry.sub,
-                "base_url": entry.base_url,
+                "base_url": normalize_base_url(&entry.base_url),
                 "env_key": entry.env_key,
                 "accent": if entry.accent.is_empty() { "#E86A33" } else { &entry.accent },
                 "key_count": keys_count,
@@ -710,7 +710,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "fallback_model": entry.fallback_model,
                 "header_count": entry.extra_headers.len(),
                 "protocol": if entry.protocol.is_empty() { "auto" } else { &entry.protocol },
-                "mirror_urls": entry.mirror_urls,
+                "mirror_urls": entry.public_mirrors(),
                 "agents_md_models": entry.model_agents_md.keys().collect::<Vec<_>>(),
                 "user_agent": entry.user_agent,
                 "stealth_mode": entry.stealth_mode,
@@ -1258,7 +1258,9 @@ async fn api_usage_reset(State(state): State<Arc<AppState>>) -> Json<Value> {
 async fn api_get_provider(State(state): State<Arc<AppState>>, Path(pid): Path<String>) -> Response {
     let cfg = state.config_snapshot();
     if let Some(entry) = cfg.providers.get(&pid) {
-        let mut val = serde_json::to_value(entry).unwrap_or_default();
+        let mut public = entry.clone();
+        public.omit_credentials();
+        let mut val = serde_json::to_value(public).unwrap_or_default();
         if let Some(map) = val.as_object_mut() {
             map.insert("id".to_string(), Value::String(pid));
             map.remove("keys");
@@ -1633,6 +1635,7 @@ async fn api_delete_provider(
     if let Err(message) = saved {
         return save_error(message);
     }
+    state.balances.forget(&pid);
     if let Ok(mut m) = state.probe_states.lock() {
         m.remove(&pid);
     }
@@ -1717,11 +1720,13 @@ async fn api_speedtest(
         let best_url = best.url.clone();
         if let Err(message) = state.persist_config(|cfg| {
             if let Some(p) = cfg.providers.get_mut(&pid) {
-                if p.base_url != entry.base_url || !p.mirror_urls.contains(&best_url) {
+                if p.base_url != entry.base_url || !p.public_mirrors().contains(&best_url) {
                     return Err("Provider changed during speed test. Try again.".into());
                 }
                 let old_primary = normalize_base_url(&p.base_url);
                 p.base_url = best_url.clone();
+                cfg.balance_providers.remove(&pid);
+                cfg.sessions.remove(&pid);
                 p.mirror_urls.retain(|u| normalize_base_url(u) != best_url);
                 if !old_primary.is_empty()
                     && !p
@@ -1808,9 +1813,7 @@ async fn api_export(
     let mut cfg = (*state.config_snapshot()).clone();
     if !include_keys {
         for p in cfg.providers.values_mut() {
-            p.keys.clear();
-            // Arbitrary imported custom headers may carry a private token under any name.
-            p.extra_headers.clear();
+            p.omit_credentials();
         }
     }
     Json(json!({

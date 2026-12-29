@@ -1166,7 +1166,10 @@ pub fn export_cc_switch_json(cfg: &ProxyConfig, include_keys: bool) -> Value {
     let mut endpoints_out = Vec::new();
 
     for (idx, pid) in ids.iter().enumerate() {
-        let entry = &cfg.providers[*pid];
+        let mut entry = cfg.providers[*pid].clone();
+        if !include_keys {
+            entry.omit_credentials();
+        }
         let api_key = if include_keys {
             entry
                 .keys

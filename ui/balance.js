@@ -96,8 +96,10 @@ const Balance = (() => {
     if (busy === p.id) return 'Asking the provider what is left...';
     if (!b) return known ? "Exo hasn't asked this provider what is left yet." : '';
     const read = b.ok ? `${b.plan ? `Plan: ${b.plan}. ` : ''}Read at ${new Date(b.checked_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.` : '';
+    const stale = b.status === 'unreachable' && b.display
+      ? `Last known: ${b.display} at ${new Date(b.checked_at * 1000).toLocaleString()}.` : '';
     const first = b.ok && p.key_count > 1 ? (p.session_only ? ' For your first account.' : ' For your first key.') : '';
-    return [read + first, b.detail].filter(Boolean).join(' ');
+    return [read + first, stale, b.detail].filter(Boolean).join(' ');
   }
 
   /// On the provider's own page.

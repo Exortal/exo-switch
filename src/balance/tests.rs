@@ -329,16 +329,20 @@ fn your_own_headers_stay_with_the_address_they_were_made_for() {
     let e = entry(
         json!({"base_url": "https://api.minimax.cn/v1", "keys": ["k"], "extra_headers": {"x-team": "secret"}}),
     );
-    let other = &read::known(&e.base_url).unwrap()[0];
+    assert!(read::known(&e.base_url).unwrap()[0]
+        .url
+        .starts_with("https://api.minimax.cn/"));
+    let other = &read::known("https://api.minimaxi.com/v1").unwrap()[0];
     let headers = key_headers(&e, "k", other);
-    assert!(headers.get("x-team").is_none() && headers[AUTHORIZATION] == "Bearer k");
+    assert!(headers.get("x-team").is_none() && headers.get(AUTHORIZATION).is_none());
     assert_eq!(
         key_headers(&e, "k", &read::relay(&e.base_url)[0])["x-team"],
         "secret"
     );
     // Zhipu wants the key alone.
+    let glm = entry(json!({"base_url":"https://api.z.ai/api", "keys":["k"]}));
     assert_eq!(
-        key_headers(&e, "k", &read::known("https://api.z.ai/api").unwrap()[0])[AUTHORIZATION],
+        key_headers(&glm, "k", &read::known("https://api.z.ai/api").unwrap()[0])[AUTHORIZATION],
         "k"
     );
 }
@@ -495,6 +499,30 @@ async fn nothing_is_asked_while_the_setting_is_off() {
 }
 
 #[tokio::test]
+async fn quota_labels_and_error_details_do_not_echo_sent_credentials() {
+    for status in [200, 400, 401, 500] {
+        let answers: &'static [(&str, u16, &str)] = match status {
+            200 => &[(
+                "/v1/usage",
+                200,
+                r#"{"remaining":4,"unit":"unittoken","planName":"Echo example-token"}"#,
+            )],
+            400 => &[("/v1/usage", 400, "example-token")],
+            401 => &[("/v1/usage", 401, "Bearer example-token")],
+            _ => &[("/v1/usage", 500, "example-token")],
+        };
+        let (base, _) = provider(answers).await;
+        let exo = state(
+            json!({"r":{"base_url":base, "keys":["example-token"], "extra_headers":{"x-unit":"unittoken"}}}),
+        );
+        let items = settled(&exo).await;
+        assert_eq!(items["r"]["ok"], status == 200);
+        let raw = items.to_string();
+        assert!(!raw.contains("example-token") && !raw.contains("unittoken"));
+    }
+}
+
+#[tokio::test]
 async fn a_busy_provider_keeps_its_last_figures_and_gets_no_more_questions() {
     let (base, log) = provider(&[("/v1/usage", 429, "{}")]).await;
     let e = entry(json!({"base_url": base, "keys": ["k"]}));
@@ -515,6 +543,8 @@ async fn a_busy_provider_keeps_its_last_figures_and_gets_no_more_questions() {
         (&items["r"]["display"], &items["r"]["checked_at"]),
         (&json!("$4.00"), &json!(5))
     );
+    assert_eq!(items["r"]["ok"], false);
+    assert_eq!(items["r"]["status"], "unreachable");
     assert!(items["r"]["detail"]
         .as_str()
         .unwrap()

@@ -580,6 +580,23 @@ pub fn loopback_base(url: &str) -> bool {
 }
 
 impl ProviderEntry {
+    /// Older configurations could put credentials in the URL or in custom
+    /// headers. Do not copy those into the editor or a shareable backup.
+    pub fn omit_credentials(&mut self) {
+        self.keys.clear();
+        self.extra_headers.clear();
+        self.base_url = normalize_base_url(&self.base_url);
+        self.mirror_urls = self.public_mirrors();
+    }
+
+    pub fn public_mirrors(&self) -> Vec<String> {
+        self.mirror_urls
+            .iter()
+            .map(|url| normalize_base_url(url))
+            .filter(|url| !url.is_empty())
+            .collect()
+    }
+
     /// An empty key is a deliberate anonymous slot for loopback inference.
     /// None means this provider is unavailable without a live session.
     pub fn relay_key(&self) -> Option<&str> {
@@ -627,18 +644,15 @@ pub fn normalize_base_url(url: &str) -> String {
 }
 
 pub fn extract_host(url: &str) -> String {
-    let trimmed = url.trim();
-    let stripped = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let host_port = stripped.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.to_lowercase()
+    // Deriving labels from the first colon-separated part can reveal the
+    // username of a rejected legacy URL instead of its actual host.
+    reqwest::Url::parse(&normalize_base_url(url))
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+        })
+        .unwrap_or_default()
 }
 
 pub fn is_real_openai_url(url: &str) -> bool {

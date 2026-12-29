@@ -78,6 +78,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn forget(&self, pid: &str) {
+        self.lock().remove(pid);
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Kept>> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -105,6 +109,8 @@ impl Store {
             .map(|k| k.report.clone());
         let report = match old {
             Some(old) if report.status == Status::Unreachable => Report {
+                ok: false,
+                status: report.status,
                 detail: report.detail,
                 ..old
             },
@@ -124,7 +130,7 @@ impl Store {
 
 fn mark(entry: &ProviderEntry) -> u64 {
     let mut h = DefaultHasher::new();
-    (&entry.base_url, key(entry)).hash(&mut h);
+    (&entry.base_url, key(entry), &entry.extra_headers).hash(&mut h);
     h.finish()
 }
 
@@ -222,10 +228,41 @@ enum Answer {
     Down,
 }
 
+/// Never let a reflected credential or arbitrary upstream message become a
+/// quota label in the dashboard or a plugin report. Window names are local.
+fn checked_labels(mut found: Found, sent: &HeaderMap) -> Found {
+    let reflected = |label: &str| {
+        sent.iter().any(|(name, value)| {
+            if name == USER_AGENT {
+                return false;
+            }
+            value.to_str().is_ok_and(|value| {
+                let value = value.strip_prefix("Bearer ").unwrap_or(value);
+                !value.is_empty() && (label == value || (value.len() >= 4 && label.contains(value)))
+            })
+        })
+    };
+    found.plan = found.plan.filter(|name| {
+        name.len() <= 64
+            && !reflected(name)
+            && !name.to_ascii_lowercase().starts_with("bearer ")
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || " -_+.()".contains(c))
+    });
+    for amount in &mut found.amounts {
+        let unit = &amount.currency;
+        if reflected(unit) || unit.len() > 12 || !unit.chars().all(char::is_alphabetic) {
+            amount.currency = "units".into();
+        }
+    }
+    found
+}
+
 async fn answer(client: &reqwest::Client, ask: &Ask, headers: HeaderMap) -> Answer {
     let sent = client
         .get(&ask.url)
-        .headers(headers)
+        .headers(headers.clone())
         .timeout(ASK_TIMEOUT)
         .send()
         .await;
@@ -252,7 +289,9 @@ async fn answer(client: &reqwest::Client, ask: &Ask, headers: HeaderMap) -> Answ
     serde_json::from_slice(&body)
         .ok()
         .and_then(|v| (ask.read)(&v))
-        .map_or(Answer::Unknown, Answer::Found)
+        .map_or(Answer::Unknown, |found| {
+            Answer::Found(checked_labels(found, &headers))
+        })
 }
 
 /// Asks one address after the other until one tells what is left.
@@ -297,9 +336,10 @@ fn key_headers(entry: &ProviderEntry, key: &str, ask: &Ask) -> HeaderMap {
     // The user's own headers can hold secrets, so they stay with the address they were made for.
     let base = normalize_base_url(&entry.base_url);
     let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
-    if origin(&base).is_some_and(|o| Some(o) == origin(&ask.url)) {
-        apply_provider_headers(&mut headers, entry, &base);
+    if !origin(&base).is_some_and(|o| Some(o) == origin(&ask.url)) {
+        return headers;
     }
+    apply_provider_headers(&mut headers, entry, &base);
     let value = if ask.auth == Auth::Plain {
         key.to_owned()
     } else {
@@ -379,6 +419,12 @@ async fn check(state: &AppState, pid: &str, entry: &ProviderEntry, by_hand: bool
         return nothing(Status::NoKey, "Add an API key first.");
     };
     let base = normalize_base_url(&entry.base_url);
+    if base.is_empty() {
+        return nothing(
+            Status::NotShared,
+            "Check the provider address before requesting its balance.",
+        );
+    }
     let (asks, known) = match read::known(&base) {
         Some(asks) => (asks, true),
         None if !by_hand && shares_nothing(&base) => (Vec::new(), false),
@@ -425,7 +471,17 @@ fn refresh(state: &Arc<AppState>) {
         let state = &done.0;
         futures_util::stream::iter(due)
             .for_each_concurrent(AT_ONCE, |(pid, entry)| async move {
-                let pressed = state.config_snapshot().balance_providers.contains(&pid);
+                let current = state.config_snapshot();
+                if !current.show_balances
+                    || !may_ask(&current, &pid, &entry)
+                    || !current
+                        .providers
+                        .get(&pid)
+                        .is_some_and(|p| mark(p) == mark(&entry))
+                {
+                    return;
+                }
+                let pressed = current.balance_providers.contains(&pid);
                 let report = check(state, &pid, &entry, pressed).await;
                 state.balances.put(&pid, &entry, report);
             })
@@ -465,7 +521,7 @@ pub async fn one(State(state): State<Arc<AppState>>, Path(pid): Path<String>) ->
             if !cfg
                 .providers
                 .get(&pid)
-                .is_some_and(|p| p.base_url == entry.base_url)
+                .is_some_and(|p| mark(p) == mark(&entry))
             {
                 return Err("The provider changed while checking its balance.".to_string());
             }

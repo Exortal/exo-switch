@@ -82,7 +82,13 @@ fn ask(url: impl Into<String>, read: fn(&Value) -> Option<Found>) -> Ask {
 /// The addresses of a provider Exo knows, or None for any other.
 pub fn known(base_url: &str) -> Option<Vec<Ask>> {
     let url = Url::parse(base_url.trim()).ok()?;
-    if url.scheme() != "https" || url.port().is_some() {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return None;
     }
     let (host, path) = (url.host_str()?, url.path());
@@ -125,10 +131,8 @@ pub fn known(base_url: &str) -> Option<Vec<Ask>> {
             plain(GLM_MONEY, |v| glm_money(v, "USD")),
         ],
         "api.minimax.io" => vec![at(MINIMAX, minimax)],
-        // MiniMax's older address in China, and the only one that tells this.
-        "api.minimax.cn" | "api.minimaxi.com" => {
-            vec![ask(format!("https://api.minimaxi.com{MINIMAX}"), minimax)]
-        }
+        // Do not transfer an API key between a vendor's old and new domains.
+        "api.minimax.cn" | "api.minimaxi.com" => vec![at(MINIMAX, minimax)],
         "opencode.ai" if within(path, "/inference/go") || within(path, "/zen/go") => {
             vec![at("/inference/go/v1/usage", opencode)]
         }
