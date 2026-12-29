@@ -29,6 +29,15 @@ pub(crate) fn failed(v: &Value) -> bool {
         )
 }
 
+pub(crate) fn failure_event(line: &str) -> bool {
+    line.trim().strip_prefix("event:").is_some_and(|tag| {
+        matches!(
+            tag.trim(),
+            "error" | "response.failed" | "response.cancelled"
+        )
+    })
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 enum End {
     #[default]
@@ -42,7 +51,11 @@ impl End {
         if *self == Self::Failed {
             return;
         }
-        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+        if failure_event(line) {
+            *self = Self::Failed;
+            return;
+        }
+        let Some(data) = crate::wire::data_of(line) else {
             return;
         };
         if data == "[DONE]" {
@@ -126,14 +139,6 @@ impl Meter {
         if !self.oversized && !self.carry.is_empty() {
             let line = String::from_utf8_lossy(&self.carry);
             extract_tokens_from_sse_line(&line, &mut self.usage);
-            if line.trim().strip_prefix("event:").is_some_and(|tag| {
-                matches!(
-                    tag.trim(),
-                    "error" | "response.failed" | "response.cancelled"
-                )
-            }) {
-                self.end = End::Failed;
-            }
             self.end.observe(&line);
         }
         self.oversized = false;
@@ -245,6 +250,12 @@ impl Bridge {
                 }
                 let line = String::from_utf8_lossy(&carry);
                 end.observe(&line);
+                // Keep the following error payload when a provider splits the
+                // event name and the explanatory JSON across HTTP chunks.
+                let error_header = failure_event(&line);
+                if end == End::Failed && crate::wire::data_of(&line) == Some("[DONE]") {
+                    break 'read Some("Upstream reported an error.");
+                }
                 let bytes = self.line(&line);
                 carry.clear();
                 if blocked(self.model(), denied) {
@@ -265,7 +276,7 @@ impl Bridge {
                 if rejected {
                     return 502;
                 }
-                if end == End::Failed {
+                if end == End::Failed && !error_header {
                     break 'read Some("Upstream reported an error.");
                 }
             }
@@ -370,6 +381,7 @@ mod tests {
         for mode in [BridgeMode::Anthropic, BridgeMode::Gemini, BridgeMode::Chat] {
             for payload in [
                 "data: {\"type\":\"error\",\"error\":{\"message\":\"test\"}}\n\ndata: [DONE]\n",
+                "event: error\ndata: {\"message\":\"test\"}\n\ndata: [DONE]\n",
                 "data: {\"type\":\"ping\"}\n\n",
             ] {
                 let (code, _, out) = translate(mode, payload).await;

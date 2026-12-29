@@ -386,10 +386,7 @@ fn complete_response(content_type: &str, bytes: &[u8]) -> bool {
     };
     let mut done = false;
     for line in text.lines() {
-        if line
-            .strip_prefix("event:")
-            .is_some_and(|name| name.trim() == "error")
-        {
+        if crate::proxy::streams::failure_event(line) {
             return false;
         }
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
@@ -457,7 +454,10 @@ pub async fn capture(
         let mut stream = stream;
         let mut captured = Vec::new();
         let mut keep = true;
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = tokio::select! {
+            _ = tx.closed() => return,
+            next = stream.next() => next,
+        } {
             match chunk {
                 Ok(bytes) => {
                     if keep {
@@ -652,6 +652,9 @@ mod tests {
     fn cache_requires_complete_successful_protocol_responses() {
         let sse = |s: &str| complete_response("text/event-stream", s.as_bytes());
         assert!(!sse("data: {\"type\":\"response.created\"}\n\n"));
+        assert!(!sse(
+            "event: response.cancelled\ndata: {}\n\ndata: [DONE]\n\n"
+        ));
         assert!(!sse("data: {\"error\":{}}\n\ndata: [DONE]\n\n"));
         assert!(!sse(
             "data: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n\n"

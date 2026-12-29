@@ -300,6 +300,51 @@ async fn emit(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, bytes: Vec<u8>) 
 
 pub(crate) const MAX_SSE_LINE: usize = 16 << 20;
 
+// A few servers put the failure only in the event name, or send a bare
+// error envelope. Never let a trailing [DONE] turn that into a normal stop.
+fn response_line(
+    translator: &mut dyn LineTranslator,
+    error_event: &mut bool,
+    line: &str,
+) -> Vec<u8> {
+    if crate::proxy::streams::failure_event(line) {
+        *error_event = true;
+        return Vec::new();
+    }
+    if let Some(data) = data_of(line) {
+        let tagged = std::mem::take(error_event);
+        if tagged
+            || ["error", "failed", "cancelled", "response.done"]
+                .iter()
+                .any(|s| data.contains(s))
+        {
+            let mut value: Value = serde_json::from_str(data).unwrap_or_default();
+            if (value["type"] == "error" && !value["error"].is_null())
+                || (value["type"] == "response.failed" && !value["response"]["error"].is_null())
+            {
+                return translator.push_line(line);
+            }
+            if tagged || crate::proxy::streams::failed(&value) {
+                let message = value
+                    .pointer("/response/error/message")
+                    .or_else(|| value.pointer("/error/message"))
+                    .or_else(|| value.get("message"))
+                    .or_else(|| value.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("The upstream response failed.");
+                let failed =
+                    json!({"type":"response.failed","response":{"error":{"message":message}}});
+                return translator.push_line(&format!("data: {failed}"));
+            }
+            if value["type"] == "response.done" {
+                value["type"] = json!("response.completed");
+                return translator.push_line(&format!("data: {value}"));
+            }
+        }
+    }
+    translator.push_line(line)
+}
+
 /// A Responses event stream re-framed for the client, line by line as it
 /// arrives, so a long answer still streams.
 fn reframe(body: Body, inbound: Inbound) -> Body {
@@ -308,7 +353,11 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
         let mut stream = body.into_data_stream();
         let mut translator = translator(&inbound);
         let mut carry = Vec::new();
-        while let Some(chunk) = stream.next().await {
+        let mut error_event = false;
+        while let Some(chunk) = tokio::select! {
+            _ = tx.closed() => return,
+            next = stream.next() => next,
+        } {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
@@ -325,7 +374,16 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
                 }
                 carry.extend_from_slice(part);
                 if part.ends_with(b"\n") {
-                    if emit(&tx, translator.push_line(&String::from_utf8_lossy(&carry))).await {
+                    if emit(
+                        &tx,
+                        response_line(
+                            &mut *translator,
+                            &mut error_event,
+                            &String::from_utf8_lossy(&carry),
+                        ),
+                    )
+                    .await
+                    {
                         return;
                     }
                     carry.clear();
@@ -333,11 +391,27 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
             }
         }
         if !carry.is_empty()
-            && emit(&tx, translator.push_line(&String::from_utf8_lossy(&carry))).await
+            && emit(
+                &tx,
+                response_line(
+                    &mut *translator,
+                    &mut error_event,
+                    &String::from_utf8_lossy(&carry),
+                ),
+            )
+            .await
         {
             return;
         }
-        let _ = emit(&tx, translator.finish()).await;
+        if error_event {
+            let _ = emit(
+                &tx,
+                response_line(&mut *translator, &mut error_event, "data: {}"),
+            )
+            .await;
+        } else {
+            let _ = emit(&tx, translator.finish()).await;
+        }
     });
     Body::from_stream(ReceiverStream::new(rx))
 }
@@ -724,6 +798,45 @@ mod tests {
         );
         assert_eq!(inbound("v1beta/models", &post(), None), None);
         assert_eq!(inbound("v1/responses", &post(), None), None);
+    }
+
+    #[tokio::test]
+    async fn cancelled_responses_never_become_successful_stops_in_another_format() {
+        for inbound in [
+            Inbound::Chat,
+            Inbound::Messages,
+            gemini("m", true, true).unwrap(),
+            gemini("m", true, false).unwrap(),
+        ] {
+            for source in [
+                "event: error\ndata: {\"message\":\"failed\"}\n\ndata: [DONE]\n",
+                "data: {\"type\":\"response.cancelled\"}\n\ndata: [DONE]\n",
+                "data: {\"error\":{\"message\":\"failure\"}}\n\ndata: [DONE]\n",
+                "event: response.failed",
+            ] {
+                let body = reframe(Body::from(source), inbound.clone());
+                let out = to_bytes(body, 1 << 16).await.unwrap();
+                let text = std::str::from_utf8(&out).unwrap();
+                assert!(text.contains("\"error\""), "{text}");
+                assert!(
+                    !text.contains("message_stop") && !text.contains("finishReason"),
+                    "{text}"
+                );
+                if matches!(inbound, Inbound::Gemini { sse: false, .. }) {
+                    assert!(serde_json::from_slice::<Value>(&out).unwrap()[0]["error"].is_object());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_idle_translated_answer_closes_the_source() {
+        let (source, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let body = Body::from_stream(ReceiverStream::new(rx));
+        drop(reframe(body, Inbound::Messages));
+        tokio::time::timeout(std::time::Duration::from_secs(1), source.closed())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

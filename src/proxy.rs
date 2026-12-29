@@ -1594,7 +1594,7 @@ struct SsePeekInspect {
 
 fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
     let mut out = SsePeekInspect::default();
-    let mut current_event = String::new();
+    let mut error_event = false;
     let mut err_data_seen = false;
     for raw_line in peek_text.lines() {
         let line = raw_line.trim();
@@ -1602,13 +1602,12 @@ fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
             if err_data_seen {
                 out.has_err_payload = true;
             }
-            current_event.clear();
+            error_event = false;
             continue;
         }
-        if let Some(ev) = line.strip_prefix("event:") {
-            let ev_t = ev.trim();
-            current_event = ev_t.to_string();
-            if ev_t == "error" || ev_t == "response.failed" {
+        if line.starts_with("event:") {
+            error_event = streams::failure_event(line);
+            if error_event {
                 out.has_err = true;
             }
             continue;
@@ -1622,15 +1621,14 @@ fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
             }
             if let Ok(v) = serde_json::from_str::<Value>(payload) {
                 let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
-                if typ == "error"
-                    || typ == "response.failed"
-                    || current_event == "error"
-                    || current_event == "response.failed"
-                {
+                if error_event || streams::failed(&v) {
                     out.has_err = true;
                     out.has_err_payload = true;
                     err_data_seen = true;
-                } else if typ == "response.completed" || typ == "response.done" {
+                } else if matches!(
+                    typ,
+                    "response.completed" | "response.done" | "response.incomplete"
+                ) {
                     out.has_done = true;
                     out.has_real_output = true;
                 } else if typ == "response.output_text.delta"
@@ -1651,7 +1649,7 @@ fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
                         out.has_real_output = true;
                     }
                 }
-            } else if current_event == "error" || current_event == "response.failed" {
+            } else if error_event {
                 err_data_seen = true;
             }
         }
@@ -2286,7 +2284,11 @@ async fn keep_alive(body: Body, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>
     let mut stream = body.into_data_stream();
     let mut between = true;
     loop {
-        match tokio::time::timeout(NEXT_SIGN, stream.next()).await {
+        let next = tokio::select! {
+            _ = tx.closed() => return,
+            next = tokio::time::timeout(NEXT_SIGN, stream.next()) => next,
+        };
+        match next {
             Ok(None) => return,
             Ok(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
@@ -3165,7 +3167,7 @@ async fn forward_routed(
 
                         // Do not mark the model healthy until the final event.
                         let stream_model = sent_model.clone();
-                        let mut stream = upstream_resp.bytes_stream();
+                        let mut stream = upstream_resp.bytes_stream().fuse();
 
                         if let Some(mut bridge) = streams::Bridge::new(bridge_mode, &sent_model) {
                             let mut shapes = CallShapes::of(&base_body);
@@ -3483,6 +3485,7 @@ async fn forward_routed(
                             let mut final_model = detected_model;
                             let mut final_status: u16 = 200;
                             let mut disconnected = false;
+                            let mut read_error = None;
 
                             // Peeked chunks have already passed the same guard.
                             for b in buffered {
@@ -3584,9 +3587,7 @@ async fn forward_routed(
                                     }
                                     Err(e) => {
                                         final_status = 502;
-                                        let _ = tx
-                                            .send(Err(std::io::Error::other(e.to_string())))
-                                            .await;
+                                        read_error = Some(e);
                                         break;
                                     }
                                 }
@@ -3595,12 +3596,10 @@ async fn forward_routed(
                             if final_status == 200 {
                                 final_status = meter.status(disconnected);
                                 if !disconnected && meter.missing_end() {
-                                    let _ = tx
-                                        .send(Err(std::io::Error::new(
-                                            std::io::ErrorKind::UnexpectedEof,
-                                            "Provider stream ended before completion",
-                                        )))
-                                        .await;
+                                    read_error = Some(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "Provider stream ended before completion",
+                                    ));
                                 }
                             }
                             if !late_carry.trim().is_empty() {
@@ -3627,6 +3626,11 @@ async fn forward_routed(
                                 &final_model,
                                 meter.usage,
                             );
+                            // A body reader can return immediately on Err, without
+                            // waiting for this task to drop its sender.
+                            if let Some(error) = read_error {
+                                let _ = tx.send(Err(error)).await;
+                            }
                         });
 
                         let mut resp_builder = Response::builder().status(StatusCode::OK);
@@ -4135,6 +4139,31 @@ mod reasoning_loop_guard_tests {
 #[cfg(test)]
 mod forwarding_policy_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_reaches_the_provider_through_idle_keepalives() {
+        let (source, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let body = Body::from_stream(ReceiverStream::new(rx));
+        let (tx, downstream) = mpsc::channel(1);
+        tokio::spawn(async move { keep_alive(body, &tx).await });
+        drop(downstream);
+        tokio::time::timeout(Duration::from_secs(1), source.closed())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn terminal_errors_and_partial_answers_do_not_trigger_empty_sse_retries() {
+        for payload in [
+            "data: {\"type\":\"response.cancelled\"}",
+            "event: error\ndata: {\"message\":\"try later\"}",
+            "data: {\"error\":{\"message\":\"try later\"}}",
+        ] {
+            let peek = inspect_sse_peek(payload);
+            assert!(peek.has_err && peek.has_err_payload, "{payload}");
+        }
+        assert!(inspect_sse_peek("data: {\"type\":\"response.incomplete\"}").has_done);
+    }
 
     #[test]
     fn only_the_top_level_transport_option_can_open_sse() {
