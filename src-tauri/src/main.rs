@@ -80,6 +80,36 @@ fn backend_exe() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name(name))
 }
 
+/// Never close a shell for another install or a backend-only swap. Only the
+/// normal window requests reopening; overlays are short lived.
+fn yield_to_bundle(marker: &std::path::Path, reopen: bool) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(marker) else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.len() != endpoint::REPLACE_UI.len() as u64
+        || !meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(120))
+        || std::fs::read(marker).ok().as_deref() != Some(endpoint::REPLACE_UI)
+    {
+        return false;
+    }
+    !reopen
+        || std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(marker.with_extension("updating.reopen"))
+            .is_ok()
+}
+
+fn replacing_shell(reopen: bool) -> bool {
+    backend_exe()
+        .is_some_and(|exe| yield_to_bundle(&exe.with_file_name("exo-switch.updating"), reopen))
+}
+
 /// The backend's updater writes `exo-switch.updating` (or legacy `.new`) before restarting.
 fn update_in_progress() -> bool {
     let Some(exe) = backend_exe() else {
@@ -365,6 +395,10 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
             }
             continue;
         }
+        if replacing_shell(true) {
+            window.app_handle().exit(0);
+            return;
+        }
         misses += 1;
         if live {
             let updating = update_in_progress();
@@ -412,6 +446,9 @@ fn run_overlay(notice: i64) {
         while misses < 3 && began.elapsed() < Duration::from_secs(150) {
             std::thread::sleep(Duration::from_secs(1));
             misses = if backend_healthy() { 0 } else { misses + 1 };
+            if misses > 0 && replacing_shell(false) {
+                std::process::exit(0);
+            }
         }
         std::process::exit(1);
     });
@@ -473,7 +510,7 @@ fn main() {
         .setup(|app| {
             let healthy = backend_healthy();
             // Start the backend first: it is usually ready before the webview is.
-            let failed = !healthy && spawn_backend().is_err();
+            let failed = !healthy && !update_in_progress() && spawn_backend().is_err();
             if healthy {
                 allow_dashboard(app.handle())?;
             }
@@ -501,11 +538,50 @@ fn main() {
         // No usable webview: the dashboard still works in a normal browser.
         Err(e) => {
             eprintln!("exo-switch-ui: {e}");
-            if backend_healthy() || start_backend().is_ok() {
+            if backend_healthy() || (!update_in_progress() && start_backend().is_ok()) {
                 if let Some(url) = endpoint::launcher_url() {
                     let _ = open::that_detached(url);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn only_fresh_adjacent_bundles_ask_the_window_to_exit_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "exo-shell-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("exo-switch.updating");
+        let ack = marker.with_extension("updating.reopen");
+        assert!(!yield_to_bundle(&marker, true));
+        std::fs::write(&marker, b"backend").unwrap();
+        assert!(!yield_to_bundle(&marker, true));
+        std::fs::write(&marker, endpoint::REPLACE_UI).unwrap();
+        assert!(yield_to_bundle(&marker, false));
+        assert!(!ack.exists());
+        assert!(yield_to_bundle(&marker, true));
+        assert!(ack.exists());
+        std::fs::remove_file(ack).unwrap();
+        let stale = std::time::SystemTime::now() - Duration::from_secs(180);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert!(!yield_to_bundle(&marker, true));
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

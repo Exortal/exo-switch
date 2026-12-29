@@ -23,10 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The release this build is based on. Updates are compared with it.
+/// One version for the dashboard, executable metadata and update checks.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// What this build calls itself, as in CHANGELOG.md.
-pub const BUILD_NAME: &str = "A1";
+pub const BUILD_NAME: &str = APP_VERSION;
 const PUBLISHER: &str = "Exortal/exo-switch";
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_BYTES: usize = 200 * 1024 * 1024;
@@ -350,7 +349,9 @@ pub fn updating_marker_path(target_exe: &Path) -> PathBuf {
 /// Clears any leftover update marker once the new process has bound its listener.
 pub fn clear_updating_marker() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = fs::remove_file(updating_marker_path(&exe));
+        let marker = updating_marker_path(&exe);
+        let _ = fs::remove_file(marker.with_extension("updating.reopen"));
+        let _ = fs::remove_file(marker);
         let legacy = PathBuf::from(format!("{}.new", exe.display()));
         if fs::metadata(&legacy).is_ok_and(|m| m.len() == 0) {
             let _ = fs::remove_file(legacy);
@@ -1011,36 +1012,34 @@ async fn download_and_stage_update_inner(
     let target_exe = std::env::current_exe()
         .map_err(|e| format!("Could not resolve current executable path: {}", e))?;
     let target_dir = target_exe.parent().unwrap_or_else(|| Path::new("."));
-    // The open window watches for this marker and shows "Updating..." while it exists.
     let marker = updating_marker_path(&target_exe);
-    let legacy_marker = PathBuf::from(format!("{}.new", target_exe.display()));
     let installer = is_installer(&req.asset_name);
     let win_zip = low_asset.ends_with(".zip");
     let linux_bundle = low_asset.ends_with(".tar.gz");
     let nonce = uuid::Uuid::new_v4().simple().to_string();
-
-    fs::write(&marker, req.latest_version.as_bytes())
-        .map_err(|e| format!("Failed to write to the install folder: {}", e))?;
-
     let staged_path = if installer {
-        let _ = fs::write(&legacy_marker, b"");
         std::env::temp_dir().join(format!("ExoSwitch-Setup-{nonce}.exe"))
     } else if win_zip {
         std::env::temp_dir().join(format!("exo-switch-update-{nonce}.zip"))
     } else if linux_bundle {
         target_dir.join(format!(".exo-switch-update-{nonce}.tar.gz"))
     } else {
-        legacy_marker.clone()
+        target_dir.join(format!(".exo-switch-update-{nonce}.new"))
     };
+    crate::config::atomic_write_file(&staged_path, &bytes)
+        .map_err(|e| format!("Could not stage the verified update: {e}"))?;
 
-    if let Err(e) = crate::config::atomic_write_file(&staged_path, &bytes) {
-        let _ = fs::remove_file(&marker);
-        let _ = fs::remove_file(&legacy_marker);
-        return Err(format!(
-            "Failed to stage update binary to {}: {}",
-            staged_path.display(),
-            e
-        ));
+    // Only the adjacent desktop shell, after observing the backend go away,
+    // may acknowledge and exit for a bundle. Standalone updates leave it open.
+    let marker_data = if installer || win_zip || linux_bundle {
+        crate::endpoint::REPLACE_UI
+    } else {
+        b"backend"
+    };
+    let _ = fs::remove_file(marker.with_extension("updating.reopen"));
+    if let Err(e) = crate::config::atomic_write_file(&marker, marker_data) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(format!("Failed to write to the install folder: {e}"));
     }
 
     trace_line(&format!(
@@ -1066,10 +1065,7 @@ async fn download_and_stage_update_inner(
             headless,
         )) {
             let _ = fs::remove_file(&marker);
-            let _ = fs::remove_file(&legacy_marker);
-            if staged_path != legacy_marker {
-                let _ = fs::remove_file(&staged_path);
-            }
+            let _ = fs::remove_file(&staged_path);
             return Err(e);
         }
         emit_progress(
@@ -1108,10 +1104,7 @@ async fn download_and_stage_update_inner(
             headless,
         )) {
             let _ = fs::remove_file(&marker);
-            let _ = fs::remove_file(&legacy_marker);
-            if staged_path != legacy_marker {
-                let _ = fs::remove_file(&staged_path);
-            }
+            let _ = fs::remove_file(&staged_path);
             return Err(e);
         }
         emit_progress(
@@ -1218,145 +1211,73 @@ fn swap_script(
             .replace(['"', '\r', '\n'], "")
             .replace('%', "%%")
     };
-    let dir_path = target.parent().unwrap_or_else(|| Path::new("."));
-    let dir_clean = {
-        let s = clean(dir_path);
-        // Strip trailing backslash except for drive root like `C:\`
-        if s.len() > 3 && s.ends_with('\\') {
-            s.trim_end_matches('\\').to_string()
-        } else {
-            s
-        }
+    let target_dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let kind = match kind {
+        WindowsUpdateKind::Installer => "installer",
+        WindowsUpdateKind::ZipBundle => "zip",
+        WindowsUpdateKind::StandaloneExe => "standalone",
     };
-    let marker = clean(&updating_marker_path(target));
-    let launch_args = if headless { " --headless" } else { "" };
-
-    let install = match kind {
-        WindowsUpdateKind::Installer => format!(
-            "\"%STAGED%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR%\"\r\n\
-             if errorlevel 1 (\r\n\
-               del /F /Q \"%MARKER%\" \"%TARGET%.new\" \"%STAGED%\" >NUL 2>&1\r\n\
-               if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n\
-             ) else (\r\n\
-               del /F /Q \"%MARKER%\" \"%TARGET%.new\" \"%STAGED%\" >NUL 2>&1\r\n\
-             )\r\n"
-        ),
-        // Both files are first copied into the install folder, then swapped by
-        // renaming, and swapped back if either can't be. The temp folder may be on
-        // another drive, where moving straight over the old file can leave half of it.
-        WindowsUpdateKind::ZipBundle => {
-            let reopen_ui = if headless {
-                "if \"%UI_WAS_UP%\"==\"1\" if exist \"%DIR%\\exo-switch-ui.exe\" start \"\" \"%DIR%\\exo-switch-ui.exe\"\r\n"
-            } else {
-                ""
-            };
-            format!(
-                "set \"EXTDIR=%TEMP%\\exo-upd-{pid}\"\r\n\
-                 set \"UI_WAS_UP=0\"\r\n\
-                 tasklist /FI \"IMAGENAME eq exo-switch-ui.exe\" /NH /FO CSV 2>NUL | find /I \"exo-switch-ui.exe\" >NUL && set \"UI_WAS_UP=1\"\r\n\
-                 if exist \"%EXTDIR%\" rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
-                 mkdir \"%EXTDIR%\" >NUL 2>&1\r\n\
-                 tar.exe -xf \"%STAGED%\" -C \"%EXTDIR%\" >NUL 2>&1\r\n\
-                 if errorlevel 1 powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Expand-Archive -LiteralPath $env:STAGED -DestinationPath $env:EXTDIR -Force\" >NUL 2>&1\r\n\
-                 taskkill /F /IM exo-switch-ui.exe >NUL 2>&1\r\n\
-                 for /L %%w in (1,1,15) do (\r\n\
-                   tasklist /FI \"IMAGENAME eq exo-switch-ui.exe\" /NH /FO CSV 2>NUL | find /I \"exo-switch-ui.exe\" >NUL\r\n\
-                   if errorlevel 1 goto copyzip\r\n\
-                   ping -n 2 -w 200 127.0.0.1 >NUL\r\n\
-                 )\r\n\
-                 :copyzip\r\n\
-                 for /R \"%EXTDIR%\" %%F in (exo-switch.exe) do if exist \"%%~fF\" set \"NEW_EXE=%%~fF\"\r\n\
-                 for /R \"%EXTDIR%\" %%F in (exo-switch-ui.exe) do if exist \"%%~fF\" set \"NEW_UI=%%~fF\"\r\n\
-                 set \"UI=%DIR%\\exo-switch-ui.exe\"\r\n\
-                 if not defined NEW_EXE goto finish\r\n\
-                 copy /Y \"%NEW_EXE%\" \"%TARGET%.incoming\" >NUL 2>&1 || goto finish\r\n\
-                 if defined NEW_UI copy /Y \"%NEW_UI%\" \"%UI%.incoming\" >NUL 2>&1\r\n\
-                 if defined NEW_UI if errorlevel 1 goto finish\r\n\
-                 for /L %%r in (1,1,10) do (\r\n\
-                 move /Y \"%TARGET%\" \"%TARGET%.old\" >NUL 2>&1 && goto kept_exe\r\n\
-                 ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
-                 )\r\n\
-                 goto finish\r\n\
-                 :kept_exe\r\n\
-                 if not defined NEW_UI goto place\r\n\
-                 if not exist \"%UI%\" goto place\r\n\
-                 for /L %%r in (1,1,10) do (\r\n\
-                 move /Y \"%UI%\" \"%UI%.old\" >NUL 2>&1 && goto place\r\n\
-                 ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
-                 )\r\n\
-                 goto undo\r\n\
-                 :place\r\n\
-                 move /Y \"%TARGET%.incoming\" \"%TARGET%\" >NUL 2>&1 || goto undo\r\n\
-                 if not defined NEW_UI goto finish\r\n\
-                 move /Y \"%UI%.incoming\" \"%UI%\" >NUL 2>&1 && goto finish\r\n\
-                 :undo\r\n\
-                 if exist \"%TARGET%.old\" move /Y \"%TARGET%.old\" \"%TARGET%\" >NUL 2>&1\r\n\
-                 if exist \"%UI%.old\" move /Y \"%UI%.old\" \"%UI%\" >NUL 2>&1\r\n\
-                 :finish\r\n\
-                 del /F /Q \"%TARGET%.incoming\" \"%UI%.incoming\" >NUL 2>&1\r\n\
-                 if exist \"%TARGET%\" del /F /Q \"%TARGET%.old\" >NUL 2>&1\r\n\
-                 if exist \"%UI%\" del /F /Q \"%UI%.old\" >NUL 2>&1\r\n\
-                 rmdir /S /Q \"%EXTDIR%\" >NUL 2>&1\r\n\
-                 del /F /Q \"%STAGED%\" \"%MARKER%\" \"%TARGET%.new\" >NUL 2>&1\r\n\
-                 if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n\
-                 {reopen_ui}"
-            )
-        }
-        WindowsUpdateKind::StandaloneExe => format!(
-            "for /L %%r in (1,1,10) do (\r\n\
-               move /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1 && goto moved\r\n\
-               ping -n 2 -w 300 127.0.0.1 >NUL\r\n\
-             )\r\n\
-             :moved\r\n\
-             del /F /Q \"%MARKER%\" \"%TARGET%.new\" >NUL 2>&1\r\n\
-             if exist \"%TARGET%\" start \"\" \"%TARGET%\"{launch_args}\r\n"
-        ),
-    };
-
+    let helper = include_str!("../scripts/update-windows.cmd").replace("\r\n", "\n");
     format!(
-        "@echo off\r\n\
-         chcp 65001 >NUL\r\n\
-         setlocal\r\n\
-         set \"TARGET={target}\"\r\n\
-         set \"DIR={dir_clean}\"\r\n\
-         set \"STAGED={staged}\"\r\n\
-         set \"MARKER={marker}\"\r\n\
-         for /L %%i in (1,1,24) do (\r\n\
-           tasklist /FI \"PID eq {pid}\" /NH /FO CSV 2>NUL | findstr /C:\",\\\"{pid}\\\",\" >NUL\r\n\
-           if errorlevel 1 goto swap\r\n\
-           ping -n 2 -w 250 127.0.0.1 >NUL\r\n\
-         )\r\n\
-         :swap\r\n\
-         {install}\
-         del /F /Q \"%~f0\" >NUL 2>&1\r\n",
-        target = clean(target),
-        staged = clean(staged),
+        "@echo off\n\
+         chcp 65001 >NUL\n\
+         setlocal DisableDelayedExpansion\n\
+         set \"TARGET={}\"\n\
+         set \"DIR={}\"\n\
+         set \"STAGED={}\"\n\
+         set \"MARKER={}\"\n\
+         set \"OWNER={pid}\"\n\
+         set \"KIND={kind}\"\n\
+         set \"SWAP={}\"\n\
+         set \"LAUNCH_ARGS={}\"\n\
+         {helper}",
+        clean(target),
+        clean(target_dir),
+        clean(staged),
+        clean(&updating_marker_path(target)),
+        uuid::Uuid::new_v4().simple(),
+        if headless { "--headless" } else { "" },
     )
+    .replace('\n', "\r\n")
+}
+
+#[cfg(windows)]
+fn swap_command(path: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("System32")
+        .join("cmd.exe");
+    // One expansion only: a percent or ampersand in TEMP is part of the path.
+    let mut command = std::process::Command::new(cmd);
+    command
+        .env("EXO_UPDATE_SCRIPT", path)
+        .raw_arg(r#"/D /V:OFF /S /C ""%EXO_UPDATE_SCRIPT%"""#)
+        .creation_flags(CREATE_NO_WINDOW);
+    command
 }
 
 #[cfg(windows)]
 fn run_after_exit(script: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+    use std::io::Write;
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let path = std::env::temp_dir().join(format!("exo-switch-update-{nonce}.cmd"));
-    fs::write(&path, script)
-        .map_err(|e| format!("Failed to write updater helper script: {}", e))?;
-    // Use raw_arg with explicit quotes so paths containing `&` or spaces in %TEMP% never break cmd.exe.
-    let quoted = path.to_string_lossy().replace('"', "");
-    std::process::Command::new("cmd.exe")
-        .raw_arg(format!("/D /C call \"{quoted}\""))
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Failed to launch updater swap script: {}", e))?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("Failed to create updater helper: {e}"))?;
+    let written = file.write_all(script.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| swap_command(&path).spawn());
+    if let Err(e) = result {
+        let _ = fs::remove_file(&path);
+        return Err(format!("Failed to start updater helper: {e}"));
+    }
     Ok(())
 }
 
-/// POSIX shell swap helper for Linux: waits for the exiting PID, stops any
-/// running `exo-switch-ui` for this install (with wait + KILL fallback so
-/// `tauri-plugin-single-instance` never keeps the old binary alive), installs
-/// the verified bundle or ELF binary atomically on the same filesystem, and relaunches.
+/// Linux keeps its staged files and the rollback copy on the install volume.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn swap_script_unix(
     target: &Path,
@@ -1365,93 +1286,24 @@ fn swap_script_unix(
     pid: u32,
     headless: bool,
 ) -> String {
-    let sh_quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
-    let target_q = sh_quote(target);
-    let staged_q = sh_quote(staged);
-    let target_dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let dir_q = sh_quote(target_dir);
-    let marker_q = sh_quote(&updating_marker_path(target));
-    let legacy_q = sh_quote(&PathBuf::from(format!("{}.new", target.display())));
-    let launch_flag = if headless { " --headless" } else { "" };
-
-    let install = if bundle {
-        // Only spawn exo-switch-ui separately when headless=true (non-headless TARGET launches it).
-        let ui_relaunch = if headless {
-            "if [ \"$UI_WAS_UP\" -eq 1 ] && [ -x \"$DIR/exo-switch-ui\" ]; then\n\
-               sleep 0.5\n\
-               nohup \"$DIR/exo-switch-ui\" </dev/null >/dev/null 2>&1 &\n\
-             fi\n"
-        } else {
-            ""
-        };
-        format!(
-            "UI_WAS_UP=0\n\
-             UI_PIDS=\"\"\n\
-             for p in /proc/[0-9]*; do\n\
-               pid_num=\"${{p#/proc/}}\"\n\
-               exe=$(readlink -f \"$p/exe\" 2>/dev/null || true)\n\
-               if [ \"$exe\" = \"$DIR/exo-switch-ui\" ] || [ \"$exe\" = \"$DIR/exo-switch-ui (deleted)\" ]; then\n\
-                 UI_PIDS=\"$UI_PIDS $pid_num\"\n\
-                 if ! tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null | grep -q -- '--overlay='; then\n\
-                   UI_WAS_UP=1\n\
-                 fi\n\
-               fi\n\
-             done\n\
-             TMPDIR=$(mktemp -d \"$DIR/.exo-upd-XXXXXX\" 2>/dev/null || true)\n\
-             if [ -n \"$TMPDIR\" ] && tar --no-same-owner -xzf \"$STAGED\" -C \"$TMPDIR\" 2>/dev/null; then\n\
-               NEW_BIN=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch' | head -n 1)\n\
-               NEW_UI=$(find \"$TMPDIR\" -maxdepth 3 -type f -name 'exo-switch-ui' | head -n 1)\n\
-               if [ -n \"$NEW_UI\" ] && [ -n \"$UI_PIDS\" ]; then\n\
-                 for up in $UI_PIDS; do kill -TERM \"$up\" 2>/dev/null || true; done\n\
-                 w=0\n\
-                 while [ \"$w\" -lt 20 ]; do\n\
-                   still=0\n\
-                   for up in $UI_PIDS; do if kill -0 \"$up\" 2>/dev/null; then still=1; fi; done\n\
-                   [ \"$still\" -eq 0 ] && break\n\
-                   sleep 0.25\n\
-                   w=$((w + 1))\n\
-                 done\n\
-                 for up in $UI_PIDS; do kill -KILL \"$up\" 2>/dev/null || true; done\n\
-               fi\n\
-               if [ -n \"$NEW_BIN\" ]; then\n\
-                 chmod 0755 \"$NEW_BIN\" && mv -f \"$NEW_BIN\" \"$TARGET\"\n\
-               fi\n\
-               if [ -n \"$NEW_UI\" ]; then\n\
-                 chmod 0755 \"$NEW_UI\" && mv -f \"$NEW_UI\" \"$DIR/exo-switch-ui\"\n\
-               fi\n\
-             fi\n\
-             [ -n \"$TMPDIR\" ] && rm -rf \"$TMPDIR\"\n\
-             rm -f \"$STAGED\" \"$MARKER\" \"$LEGACY_MARKER\"\n\
-             if [ -x \"$TARGET\" ]; then\n\
-               nohup \"$TARGET\"{launch_flag} </dev/null >/dev/null 2>&1 &\n\
-             fi\n\
-             {ui_relaunch}"
-        )
-    } else {
-        format!(
-            "chmod 0755 \"$STAGED\" && mv -f \"$STAGED\" \"$TARGET\"\n\
-             rm -f \"$MARKER\" \"$LEGACY_MARKER\"\n\
-             if [ -x \"$TARGET\" ]; then\n\
-               nohup \"$TARGET\"{launch_flag} </dev/null >/dev/null 2>&1 &\n\
-             fi\n"
-        )
-    };
-
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
     format!(
         "#!/bin/sh\n\
-         TARGET={target_q}\n\
-         DIR={dir_q}\n\
-         STAGED={staged_q}\n\
-         MARKER={marker_q}\n\
-         LEGACY_MARKER={legacy_q}\n\
-         i=0\n\
-         while [ \"$i\" -lt 40 ]; do\n\
-           if ! kill -0 {pid} 2>/dev/null; then break; fi\n\
-           sleep 0.25\n\
-           i=$((i + 1))\n\
-         done\n\
-         {install}\
-         rm -f \"$0\"\n"
+         TARGET={}\n\
+         DIR={}\n\
+         STAGED={}\n\
+         MARKER={}\n\
+         OWNER={pid}\n\
+         BUNDLE={}\n\
+         LAUNCH_FLAG='{}'\n\
+         {}",
+        quote(target),
+        quote(target.parent().unwrap_or_else(|| Path::new("."))),
+        quote(staged),
+        quote(&updating_marker_path(target)),
+        u8::from(bundle),
+        if headless { "--headless" } else { "" },
+        include_str!("../scripts/update-linux.sh")
     )
 }
 
@@ -1735,8 +1587,8 @@ mod tests {
         );
         assert!(s.contains("set \"TARGET=C:\\Users\\a 50%% b\\ExoSwitch\\exo-switch.exe\"\r\n"));
         assert!(s.contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"%DIR%\"\r\n"));
-        assert!(s.contains("findstr /C:\",\\\"42\\\",\" >NUL\r\n"));
-        assert!(s.contains("if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n"));
+        assert!(s.contains("set \"OWNER=42\"") && s.contains("PID eq %OWNER%"));
+        assert!(s.contains("if exist \"%TARGET%\" start \"\" \"%TARGET%\" %LAUNCH_ARGS%"));
 
         let zip_s = swap_script(
             Path::new(r"C:\Portable\exo-switch.exe"),
@@ -1745,11 +1597,14 @@ mod tests {
             42,
             false,
         );
-        assert!(zip_s.contains("tar.exe -xf \"%STAGED%\""));
+        assert!(zip_s.contains("tar.exe\" -xf \"%STAGED%\""));
+        assert!(!zip_s.contains("taskkill") && !zip_s.contains("IMAGENAME"));
+        assert!(zip_s.contains("set \"EXTDIR=%STAGED%.unpack\""));
+        assert!(zip_s.contains("set \"NEW_EXE=\"") && zip_s.contains("set \"NEW_UI=\""));
         assert!(zip_s.contains("if exist \"%%~fF\" set \"NEW_EXE=%%~fF\""));
         assert!(zip_s.contains("if exist \"%%~fF\" set \"NEW_UI=%%~fF\""));
-        assert!(zip_s.contains("move /Y \"%UI%.incoming\" \"%UI%\""));
-        assert!(!zip_s.contains("if \"%UI_WAS_UP%\"==\"1\""));
+        assert!(zip_s.contains("move /Y \"%UI%.%INCOMING%\" \"%UI%\""));
+        assert!(zip_s.contains("set \"LAUNCH_ARGS=\""));
 
         let zip_headless = swap_script(
             Path::new(r"C:\Portable\exo-switch.exe"),
@@ -1758,8 +1613,58 @@ mod tests {
             42,
             true,
         );
-        assert!(zip_headless.contains("set \"UI_WAS_UP=1\""));
-        assert!(zip_headless.contains("if \"%UI_WAS_UP%\"==\"1\" if exist \"%DIR%\\exo-switch-ui.exe\" start \"\" \"%DIR%\\exo-switch-ui.exe\""));
+        assert!(zip_headless.contains("set \"LAUNCH_ARGS=--headless\""));
+        assert!(zip_headless.contains("if exist \"%MARKER%.reopen\" set \"UI_WAS_UP=1\""));
+        assert!(zip_headless.contains("if defined LAUNCH_ARGS if \"%UI_WAS_UP%\"==\"1\""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bundle_restores_the_backend_if_the_ui_cannot_be_renamed() {
+        use std::process::Command;
+        for locked in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("owner's install");
+            fs::create_dir(&folder).unwrap();
+            let target = folder.join("exo-switch");
+            let ui = folder.join("exo-switch-ui");
+            fs::write(&target, "previous").unwrap();
+            if locked {
+                fs::create_dir(&ui).unwrap();
+            } else {
+                fs::write(&ui, "previous window").unwrap();
+            }
+            for name in ["exo-switch", "exo-switch-ui"] {
+                fs::write(root.path().join(name), "replacement").unwrap();
+            }
+            let staged = folder.join("bundle.tar.gz");
+            assert!(Command::new("tar")
+                .current_dir(root.path())
+                .arg("-czf")
+                .arg(&staged)
+                .args(["exo-switch", "exo-switch-ui"])
+                .status()
+                .unwrap()
+                .success());
+
+            // Substitute a shell no-op for each relaunch. Only stand-in files.
+            let script = swap_script_unix(&target, &staged, true, i32::MAX as u32, true)
+                .replace("nohup ", ": ");
+            assert!(!script.contains("nohup ") && !script.contains("kill -KILL"));
+            let path = root.path().join("swap.sh");
+            fs::write(&path, script).unwrap();
+            let result = Command::new("/bin/sh").arg(&path).output().unwrap();
+            assert!(result.status.success());
+            assert!(!staged.exists() && !path.exists());
+            if locked {
+                assert!(ui.is_dir());
+                assert_eq!(fs::read_to_string(&target).unwrap(), "previous");
+            } else {
+                assert_eq!(fs::read_to_string(&target).unwrap(), "replacement");
+                assert_eq!(fs::read_to_string(&ui).unwrap(), "replacement");
+            }
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        }
     }
 
     #[test]
@@ -1774,8 +1679,10 @@ mod tests {
         assert!(s.starts_with("#!/bin/sh\n"));
         assert!(s.contains("TARGET='/home/user'\\''s dir/.local/lib/exo-switch/exo-switch'\n"));
         assert!(s.contains("tar --no-same-owner -xzf \"$STAGED\""));
-        assert!(s.contains("kill -KILL"));
-        assert!(s.contains("nohup \"$TARGET\" --headless"));
+        assert!(!s.contains("kill -KILL") && !s.contains("kill -TERM"));
+        assert!(s.contains("mv -fT \"$work/previous\" \"$TARGET\""));
+        assert!(s.contains("LAUNCH_FLAG='--headless'"));
+        assert!(s.contains("nohup \"$TARGET\" $LAUNCH_FLAG"));
         assert!(s.contains("nohup \"$DIR/exo-switch-ui\""));
 
         // Non-headless restart lets TARGET spawn exo-switch-ui instead of double-launching.
@@ -1786,7 +1693,8 @@ mod tests {
             42,
             false,
         );
-        assert!(!non_headless.contains("nohup \"$DIR/exo-switch-ui\""));
+        assert!(non_headless.contains("LAUNCH_FLAG=''"));
+        assert!(non_headless.contains("if [ -n \"$LAUNCH_FLAG\" ]"));
     }
 }
 
@@ -1794,25 +1702,17 @@ mod tests {
 mod zip_update_tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::process::CommandExt;
 
     /// The real script on stand-in files. Closing and starting programs is taken
     /// out, so this can't touch an Exo that is really running.
     fn harmless(script: &str) -> String {
         let mut out = script.to_string();
-        for (from, to) in [
-            ("taskkill /F /IM exo-switch-ui.exe", "rem"),
-            (
-                "IMAGENAME eq exo-switch-ui.exe",
-                "IMAGENAME eq no-such-program.exe",
-            ),
-            ("start \"\"", "rem"),
-            ("in (1,1,10)", "in (1,1,2)"),
-        ] {
+        for (from, to) in [("start \"\"", "rem"), ("in (1,1,10)", "in (1,1,2)")] {
             assert!(out.contains(from), "{from}");
             out = out.replace(from, to);
         }
         assert!(!out.contains("taskkill") && !out.contains("start "));
+        assert!(out.contains("set \"KIND=zip\""));
         out
     }
 
@@ -1854,13 +1754,21 @@ mod zip_update_tests {
             u32::MAX - 1,
             false,
         );
-        let cmd = root.join("swap.cmd");
+        let cmd = root.join("swap %EXO_FAKE% & me!.cmd");
         fs::write(&cmd, harmless(&script)).unwrap();
-        let done = std::process::Command::new("cmd.exe")
-            .raw_arg(format!("/D /C call \"{}\"", cmd.display()))
+        let done = swap_command(&cmd)
+            .env("EXO_FAKE", "not-part-of-the-path")
             .env("TEMP", &root)
+            // Must not install paths inherited from another process.
+            .env("NEW_UI", new.join("exo-switch.exe"))
+            .env("NEW_EXE", new.join("exo-switch-ui.exe"))
             .output();
-        done.unwrap();
+        let done = done.unwrap();
+        assert!(
+            !cmd.exists(),
+            "The helper did not finish: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
         drop(held);
         let mut left: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -1891,6 +1799,7 @@ mod zip_update_tests {
             install("new", "new")
         );
         assert_eq!(update(None, &["exo-switch.exe"]), install("new", "old"));
+        assert_eq!(update(None, &["exo-switch-ui.exe"]), install("old", "old"));
     }
 
     #[test]

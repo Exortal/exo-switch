@@ -92,11 +92,17 @@ jobs:
       - name: Run Rust test suite
         run: cargo test --locked --all-targets
 
-      - name: Build LTO-optimized Windows release binary
-        run: cargo build --release --locked
+      - name: Build locked Windows executables with remapped source paths
+        shell: pwsh
+        run: |
+          . ./scripts/release-env.ps1 -Package
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
 
-      - name: Build Tauri window
-        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+      - name: Verify executable versions, portable shortcuts and package contents
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
 
       - name: Build installer
         shell: pwsh
@@ -112,34 +118,6 @@ jobs:
           $iscc = Find-Iscc
           & $iscc /Q "/DAppVersion=${{ steps.meta.outputs.version }}" installer\ExoSwitch.iss
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
-
-      - name: Package Windows release artifacts
-        shell: pwsh
-        run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-
-          $exeSrc = "target\release\exo-switch.exe"
-          if (-not (Test-Path $exeSrc)) { throw "Missing $exeSrc" }
-          $uiSrc = "src-tauri\target\release\exo-switch-ui.exe"
-          if (-not (Test-Path $uiSrc)) { throw "Missing $uiSrc" }
-
-          Copy-Item $exeSrc "dist\exo-switch.exe" -Force
-
-          $stage = "dist\stage\exo-switch-$ver-windows-x64"
-          New-Item -ItemType Directory -Force -Path "$stage" | Out-Null
-          Copy-Item $exeSrc "$stage\exo-switch.exe" -Force
-          Copy-Item $uiSrc "$stage\exo-switch-ui.exe" -Force
-          if (Test-Path "assets\icon.ico") { Copy-Item "assets\icon.ico" "$stage\icon.ico" -Force }
-          Copy-Item "install-shortcuts.bat" "$stage\" -Force
-          Copy-Item ".env.example" "$stage\" -Force
-          Copy-Item "proxy_config.example.json" "$stage\" -Force
-          Copy-Item "README.md" "$stage\" -Force
-          Copy-Item "LICENSE","THIRD_PARTY_NOTICES.md","CHANGELOG.md" "$stage\" -Force
-
-          $zipPath = "dist\exo-switch-v$ver-windows-x64.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
-          Remove-Item -Recurse -Force "dist\stage"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -183,11 +161,11 @@ jobs:
             .
             src-tauri
 
-      - name: Build LTO-optimized Linux release binary
-        run: cargo build --release --locked
-
-      - name: Build Tauri window (Linux)
-        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+      - name: Build locked Linux executables with remapped source paths
+        run: |
+          source scripts/release-env.sh
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
 
       - name: Package Linux release artifacts
         env:
@@ -206,7 +184,6 @@ jobs:
           cp .env.example proxy_config.example.json README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md "$STAGE/"
 
           tar -C dist/stage -czf "dist/exo-switch-v${VER}-linux-x64.tar.gz" "exo-switch-v${VER}-linux-x64"
-          rm -rf dist/stage
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -271,7 +248,7 @@ jobs:
 
           # Exo Switch `{tag}`
 
-          **{title}**  
+          **{title}**<br/>
           *Native Rust Local AI Proxy for Codex Desktop · Claude Code · DeepSeek · OpenCode · Gemini CLI*
 
           <p>
@@ -294,7 +271,7 @@ jobs:
 
           ## How to Install / Upgrade
 
-          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). From v1.4 on, the in-app updater handles upgrades automatically.
+          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). Quit the window and tray before a manual upgrade. The in-app installer needs a recent, signed-in GitHub CLI (gh) to verify the checksum manifest attestation.
 
           **Linux x64:** Download **`exo-switch-v{ver}-linux-x64.tar.gz`**, extract it, and run `./install-linux.sh` (add `--autostart` for login startup). Requires `webkit2gtk-4.1` and `gtk3` for the desktop window; the `exo-switch` backend also runs headless or in any browser with zero GTK deps.
 
@@ -306,7 +283,7 @@ jobs:
           ```
 
           > [!NOTE]
-          > **Windows SmartScreen:** Because this open-source binary is unsigned, Windows Defender SmartScreen may show a one-time *"Windows protected your PC"* dialog. Click **More info → Run anyway**, or verify the file hash against `SHA256SUMS.txt` above.
+          > Verify the downloaded `SHA256SUMS.txt` with `gh attestation verify SHA256SUMS.txt --repo {repo} --signer-workflow {repo}/.github/workflows/release.yml --source-ref refs/tags/{tag} --deny-self-hosted-runners`, then compare your download's SHA-256 with that file. Do not install on a mismatch. GitHub provenance is not an Authenticode signature; Windows may still report an unknown publisher.
 
           </details>
           """

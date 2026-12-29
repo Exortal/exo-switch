@@ -1,7 +1,9 @@
 * text=auto
 .editorconfig text eol=lf
+.env.example text eol=lf
 .gitattributes text eol=lf
 *.ps1 text eol=lf
+*.iss text eol=lf
 *.rs text eol=lf
 *.toml text eol=lf
 *.lock text eol=lf

@@ -6,6 +6,9 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The adjacent shell exits for a verified bundle, not a backend-only update.
+pub const REPLACE_UI: &[u8] = b"bundle";
+
 pub fn preferred() -> SocketAddr {
     let host = std::env::var("EXO_SWITCH_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port = std::env::var("EXO_SWITCH_PORT")

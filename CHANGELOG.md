@@ -1,8 +1,8 @@
 # Changelog
 
-## A1 | 2026-12-29 | Many Providers, Balances & Safer Tool Calls
+## v2.1.0 | 2026-12-29 | Many Providers, Balances & Safer Tool Calls
 
-The first alpha. Every app can use models from several providers at once, and tools work across Claude, Gemini and Chat Completions providers.
+This integration of BrokenDecoder’s A1 and PR #15 is the proposed next release. Every app can use models from several providers at once, and tools work across Claude, Gemini and Chat Completions providers.
 
 ### New
 - Connect an app to models from several providers at once, undo changes to its settings step by step, or remove Exo from it.
@@ -41,6 +41,13 @@ The first alpha. Every app can use models from several providers at once, and to
 - Add opt-in local plugins with deterministic regex routes, JSONL provider telemetry, explicit harness/provider/app actions, a `provider.quota` bridge for session OAuth accounts, a native-first harness themer demo (native Codex/OpenCode TUI + Desktop config and an OpenCode Desktop GUI theme plugin, Claude Desktop injection/patch fallback), an OAuth quota viewer demo (Codex/Anthropic usage) and detailed docs.
 - Add an opt-in External Cache for exact repeated responses with TTL/entry limits, streaming capture, Privacy Guard bypass and local status/clear controls.
 - Expand Decacher into prompt-key, session-affinity, prompt-nonce and aggressive modes with per-provider overrides.
+
+### Safety and compatibility
+- Open the management dashboard from the tray, desktop window or private local launcher. A bare loopback address no longer grants access to keys, settings, history or event streams.
+- Keep saved keys and custom header values out of provider reads and key-free backups. Confirm exports, mirror promotion and desktop restarts. Restore profile-specific Codex backups and roll back incomplete wiring.
+- Choose which local histories can be read. Automatic network checks, catalog scans and on-wire model tests require a local opt-in. Restrict disk cache files to named buckets and rotate usage logs.
+- Choose a new protocol per upstream candidate before the first response byte. In strict Auto mode, trying other protocols on the same provider is opt-in. Support keyless loopback endpoints, service-specific OAuth wiring, Gemini schemas and honest HTTP stream errors.
+- In-app installation requires an official stable release and GitHub CLI verification of the release workflow's attested checksum manifest. Manual installation remains available.
 
 ### Fixed
 - Fix ZCode not showing the models Exo gave it, also when its data folder was moved. Save the models for ZCode again under Apps to repair its settings.

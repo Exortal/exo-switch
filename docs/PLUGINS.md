@@ -92,7 +92,7 @@ host sends one JSON object on stdin:
   "action": "report",
   "input": {},
   "context": {
-    "app_version": "2.0.4",
+    "app_version": "2.1.0",
     "platform": "windows",
     "provider_ids": ["relay", "local"]
   }

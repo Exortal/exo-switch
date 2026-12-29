@@ -194,7 +194,7 @@ async fn fetch(client: &reqwest::Client, repo: &str) -> Result<Vec<Release>, &'s
         403 | 429 => return Err("rate_limited"),
         _ => return Err("error"),
     }
-    let body: Value = resp.json().await.map_err(|_| "error")?;
+    let body = crate::reply::json(resp, 4 << 20).await.ok_or("error")?;
     Ok(body
         .as_array()
         .map(|a| a.iter().filter_map(from_github).collect())
@@ -203,15 +203,6 @@ async fn fetch(client: &reqwest::Client, repo: &str) -> Result<Vec<Release>, &'s
 
 /// Notes shipped with the build win over GitHub's for the same version; GitHub
 /// adds the link and any release this build doesn't know about.
-/// This build has a name and not a number. It comes right after the release it is based on.
-fn place(version: &str) -> (u64, u64, u64) {
-    parse_semver(if version == BUILD_NAME {
-        APP_VERSION
-    } else {
-        version
-    })
-}
-
 fn merge(mut ours: Vec<Release>, theirs: Vec<Release>) -> Vec<Release> {
     for r in theirs {
         match ours
@@ -222,7 +213,7 @@ fn merge(mut ours: Vec<Release>, theirs: Vec<Release>) -> Vec<Release> {
             None => ours.push(r),
         }
     }
-    ours.sort_by_key(|r| std::cmp::Reverse(place(&r.version)));
+    ours.sort_by_key(|r| std::cmp::Reverse(parse_semver(&r.version)));
     ours
 }
 
@@ -258,7 +249,7 @@ pub async fn changelog(client: &reqwest::Client, repo: &str, refresh: bool) -> V
         .map(|r| {
             let mut out = serde_json::to_value(&r).unwrap_or_default();
             out["installed"] = json!(r.version == BUILD_NAME);
-            out["newer"] = json!(place(&r.version) > current);
+            out["newer"] = json!(parse_semver(&r.version) > current);
             out
         })
         .collect();
@@ -272,10 +263,10 @@ mod tests {
     #[test]
     fn shipped_notes_cover_this_version() {
         let all = bundled();
-        assert_eq!(
-            (all[0].version.as_str(), all[1].version.as_str()),
-            (BUILD_NAME, APP_VERSION)
-        );
+        assert_eq!(all[0].version, APP_VERSION);
+        assert!(all
+            .windows(2)
+            .all(|pair| parse_semver(&pair[0].version) > parse_semver(&pair[1].version)));
         for r in &all {
             assert_eq!(r.date.len(), 10, "{}", r.version);
             assert!(!r.title.is_empty() && !r.summary.is_empty() && !r.sections.is_empty());
@@ -297,7 +288,7 @@ mod tests {
     fn newer_github_release_is_listed_first() {
         let gh = json!([
             { "tag_name": "v9.0.0", "name": "Nine", "published_at": "2027-01-01T00:00:00Z", "html_url": "javascript:alert(1)", "body": "- a" },
-            { "tag_name": format!("v{APP_VERSION}"), "name": "Other title", "html_url": "https://github.com/Exortal/exo-switch/releases/tag/v2.0.3", "body": "" },
+            { "tag_name": format!("v{APP_VERSION}"), "name": "Other title", "html_url": format!("https://github.com/Exortal/exo-switch/releases/tag/v{APP_VERSION}"), "body": "" },
             { "tag_name": "v10.0.0", "draft": true },
             { "tag_name": "v11.0.0-rc.1", "prerelease": true }
         ]);
@@ -314,15 +305,12 @@ mod tests {
             ("9.0.0", "2027-01-01")
         );
         assert_eq!(list[0].url, "");
+        assert_eq!(list[1].version, APP_VERSION);
         assert_eq!(
-            (list[1].version.as_str(), list[1].url.as_str()),
-            (BUILD_NAME, "")
+            list[1].url,
+            format!("https://github.com/Exortal/exo-switch/releases/tag/v{APP_VERSION}")
         );
-        assert_eq!(
-            list[2].url,
-            "https://github.com/Exortal/exo-switch/releases/tag/v2.0.3"
-        );
-        assert_ne!(list[2].title, "Other title");
+        assert_ne!(list[1].title, "Other title");
         assert_eq!(list.len(), bundled().len() + 1);
     }
 }

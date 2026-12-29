@@ -32,6 +32,7 @@ mod privacy;
 mod probe;
 mod providers;
 mod proxy;
+mod reply;
 #[cfg(test)]
 mod routing_fixture;
 mod session_filter;
