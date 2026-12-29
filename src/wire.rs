@@ -298,6 +298,8 @@ async fn emit(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, bytes: Vec<u8>) 
     !bytes.is_empty() && tx.send(Ok(Bytes::from(bytes))).await.is_err()
 }
 
+pub(crate) const MAX_SSE_LINE: usize = 16 << 20;
+
 /// A Responses event stream re-framed for the client, line by line as it
 /// arrives, so a long answer still streams.
 fn reframe(body: Body, inbound: Inbound) -> Body {
@@ -315,7 +317,7 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
                 }
             };
             for part in chunk.split_inclusive(|b| *b == b'\n') {
-                if carry.len() + part.len() > 16 * 1024 * 1024 {
+                if carry.len() + part.len() > MAX_SSE_LINE {
                     let _ = tx
                         .send(Err(std::io::Error::other("oversized upstream SSE line")))
                         .await;

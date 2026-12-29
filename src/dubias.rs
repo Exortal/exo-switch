@@ -666,14 +666,12 @@ async fn ask_as(
     };
     let code = res.status().as_u16();
     if !res.status().is_success() {
-        let text = tokio::time::timeout(
-            Duration::from_secs(20),
-            crate::probe::bounded_text(res, 64 * 1024),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        let text =
+            tokio::time::timeout(Duration::from_secs(20), crate::reply::text(res, 64 * 1024))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
         let said = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|v| error_text(&v))

@@ -370,11 +370,15 @@ fn complete_response(content_type: &str, bytes: &[u8]) -> bool {
     if !content_type.contains("text/event-stream") {
         return serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
             (value.is_object() || value.is_array())
-                && value["error"].is_null()
-                && !matches!(
-                    value["status"].as_str(),
-                    Some("failed" | "incomplete" | "cancelled")
-                )
+                && !crate::proxy::streams::failed(&value)
+                && value["status"] != "incomplete"
+                && value.as_array().is_none_or(|items| {
+                    items.iter().any(|v| {
+                        v["candidates"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|item| item["finishReason"].is_string()))
+                    })
+                })
         });
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -398,7 +402,7 @@ fn complete_response(content_type: &str, bytes: &[u8]) -> bool {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return false;
         };
-        if !value["error"].is_null() || !value["response"]["error"].is_null() {
+        if crate::proxy::streams::failed(&value) {
             return false;
         }
         match value["type"].as_str() {
@@ -664,6 +668,18 @@ mod tests {
         ));
         assert!(!complete_response("application/json", b"{"));
         assert!(complete_response("application/json", br#"{"output":[]}"#));
+        assert!(!complete_response(
+            "application/json",
+            br#"[{"candidates":[]},{"error":{}}]"#
+        ));
+        assert!(!complete_response(
+            "application/json",
+            br#"[{"candidates":[{"content":{}}]}]"#
+        ));
+        assert!(complete_response(
+            "application/json",
+            br#"[{"candidates":[{"finishReason":"STOP"}]}]"#
+        ));
     }
 
     #[test]

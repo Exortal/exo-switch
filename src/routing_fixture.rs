@@ -399,6 +399,18 @@ async fn exercise() {
 async fn check_cut_streams_are_not_whole() {
     let mock = Router::new().fallback(|OriginalUri(uri): OriginalUri, body: Bytes| async move {
         let v: Value = serde_json::from_slice(&body).unwrap();
+        if v["model"] == "failed" {
+            let failure = json!({"type":"error","error":{"message":"fixture failed"}});
+            return if v["stream"] == true {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("event: error\ndata: {failure}\n\n"),
+                )
+                    .into_response()
+            } else {
+                Json(failure).into_response()
+            };
+        }
         let first = if uri.path().ends_with("/responses") {
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n"
         } else {
@@ -452,6 +464,38 @@ async fn check_cut_streams_are_not_whole() {
             failed + 1,
             "{sub} {model}: a cut stream was counted as a success"
         );
+    }
+    // Headers alone do not make an inference successful. Run both native
+    // Responses and the Chat-to-Responses adapter through the real proxy.
+    for pid in ["r", "c"] {
+        for streaming in [true, false] {
+            let before = state.failed_requests.load(Ordering::Relaxed);
+            let res = wire::serve(
+                state.clone(),
+                Some(pid.into()),
+                "responses".into(),
+                Method::POST,
+                "/v1/responses".parse().unwrap(),
+                HeaderMap::new(),
+                Bytes::from(json!({"model":"failed","stream":streaming,"input":"hi"}).to_string()),
+            )
+            .await;
+            assert_eq!(
+                res.status(),
+                if streaming {
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_GATEWAY
+                }
+            );
+            let payload = to_bytes(res.into_body(), 1 << 18).await.unwrap();
+            assert!(!String::from_utf8_lossy(&payload).contains("response.completed"));
+            assert_eq!(state.failed_requests.load(Ordering::Relaxed), before + 1);
+            assert_ne!(
+                state.probe_states.lock().unwrap()[pid].model_results["failed"].state,
+                "ok"
+            );
+        }
     }
     server.abort();
 }

@@ -232,7 +232,7 @@ pub async fn search(words: &str) -> Result<Value, String> {
         .send()
         .await;
     let answer = sent.and_then(|a| a.error_for_status()).map_err(problem)?;
-    let text = crate::probe::bounded_text(answer, 2 << 20)
+    let text = crate::reply::text(answer, 2 << 20)
         .await
         .map_err(|_| "The skills.sh response was incomplete or too large.")?;
     let answer: Value =

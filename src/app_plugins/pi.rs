@@ -173,7 +173,9 @@ pub async fn catalog() -> Result<Vec<Plugin>, String> {
             .send()
             .await
             .and_then(|a| a.error_for_status());
-        let page: Value = answer.map_err(problem)?.json().await.map_err(problem)?;
+        let page = crate::reply::json(answer.map_err(problem)?, 4 << 20)
+            .await
+            .ok_or("Exo couldn't read the npm catalog page.")?;
         let more = found(&page);
         let last = more.len() < PAGE;
         all.extend(

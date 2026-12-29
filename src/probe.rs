@@ -69,26 +69,6 @@ fn is_cancelled(state: &AppState, pid: &str, run_id: u64) -> bool {
     false
 }
 
-// These are diagnostic requests, not inference streaming. Limit even a
-// chunked, compressed answer before allocating an unbounded body.
-pub(crate) async fn bounded_text(
-    mut resp: reqwest::Response,
-    limit: usize,
-) -> Result<String, &'static str> {
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| "Incomplete provider reply.")?
-    {
-        if body.len().saturating_add(chunk.len()) > limit {
-            return Err("The provider reply exceeded the size limit.");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    String::from_utf8(body).map_err(|_| "The provider reply is not UTF-8.")
-}
-
 fn diagnostic(code: u16) -> &'static str {
     match code {
         401 | 403 => "Check credentials and model access.",
@@ -365,7 +345,7 @@ async fn invoke_relay_request(
                     }
                     Ok(acc)
                 } else {
-                    bounded_text(resp, 4 << 20).await
+                    crate::reply::text(resp, 4 << 20).await
                 };
                 RelayRes {
                     ok: ok && body.is_ok(),

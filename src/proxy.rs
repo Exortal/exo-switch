@@ -1,4 +1,5 @@
 mod protocol;
+pub(crate) mod streams;
 
 use crate::anti_luna::{
     blocked, blocked_protocol_model, extract_model_from_value, luna_block_response, scan_sse_lines,
@@ -10,10 +11,9 @@ use crate::config::{
     ProviderEntry, ProxyConfig,
 };
 use crate::features::{
-    anthropic_json_to_responses_json, chat_json_to_responses_json, extract_tokens_from_sse_line,
-    extract_usage_tokens_full, load_usage_stats, pick_failover_candidates,
-    responses_to_anthropic_messages, responses_to_chat_completions, save_usage_stats,
-    AnthropicToResponsesSse, ChatToResponsesSse, CircuitBreaker, DailyTokenBucket,
+    anthropic_json_to_responses_json, chat_json_to_responses_json, extract_usage_tokens_full,
+    load_usage_stats, pick_failover_candidates, responses_to_anthropic_messages,
+    responses_to_chat_completions, save_usage_stats, CircuitBreaker, DailyTokenBucket,
     PersistedUsageStats, TokenUsage,
 };
 use crate::wire::gemini;
@@ -930,17 +930,26 @@ impl AppState {
 
     /// Feeds real-time proxy 200 OK / failure outcomes back into `probe_states` so
     /// dead failover providers are immediately excluded and live working models stay marked healthy.
-    pub fn record_live_model_health(
+    fn record_live_model_health(
         &self,
         pid: &str,
         model: &str,
-        ok: bool,
         code: u16,
         latency_ms: u64,
         served: &str,
-        detail: &str,
         force_provider_down: bool,
     ) {
+        if code == 499 {
+            // A client leaving early says nothing about the provider.
+            return;
+        }
+        let ok = code == 200;
+        let detail = if ok {
+            self.circuit_breaker.record_success(pid);
+            String::new()
+        } else {
+            format!("Live proxy failure (HTTP {code})")
+        };
         let model_clean = model.trim();
         let now_str = Local::now().format("%H:%M:%S").to_string();
         let updated_probe: Option<ProviderProbeState> = if let Ok(mut map) =
@@ -1042,27 +1051,6 @@ impl AppState {
 
     pub fn finish_request(&self, rec_id: Option<u64>, status: u16, actual_model: &str) {
         self.finish_request_usage(rec_id, status, actual_model, TokenUsage::default());
-    }
-
-    pub fn finish_request_with_tokens(
-        &self,
-        rec_id: Option<u64>,
-        status: u16,
-        actual_model: &str,
-        in_tok: u64,
-        out_tok: u64,
-    ) {
-        self.finish_request_usage(
-            rec_id,
-            status,
-            actual_model,
-            TokenUsage {
-                input: in_tok,
-                output: out_tok,
-                cached: 0,
-                ..Default::default()
-            },
-        );
     }
 
     pub fn finish_request_usage(
@@ -2012,29 +2000,6 @@ fn retry_delay(attempt: usize) -> Duration {
     safe_secs(base * (0.75 + now_secs().fract().abs() * 0.5))
 }
 
-/// Cuts a stream into lines as bytes, so a character that is split between two
-/// chunks stays whole.
-#[derive(Default)]
-struct Lines(Vec<u8>);
-
-impl Lines {
-    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.0.extend_from_slice(chunk);
-        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else {
-            return Vec::new();
-        };
-        let rest = self.0.split_off(end + 1);
-        let whole = std::mem::replace(&mut self.0, rest);
-        String::from_utf8_lossy(&whole)
-            .lines()
-            .map(String::from)
-            .collect()
-    }
-    fn rest(&mut self) -> String {
-        String::from_utf8_lossy(&std::mem::take(&mut self.0)).into_owned()
-    }
-}
-
 fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::with_capacity(req_headers.len() + 4);
     let mut has_ua = false;
@@ -2274,29 +2239,6 @@ impl ReasoningLoopGuard {
             format!("Stopped runaway upstream reasoning loop ({} empty items in 30 seconds). Retry manually.", trigger.count)}});
         Some(Bytes::from(format!("\n\nevent: error\ndata: {error}\n\n")))
     }
-}
-
-fn feed_sse_token_buffer(buf: &mut String, chunk_txt: &str, acc: &mut TokenUsage) {
-    buf.push_str(chunk_txt);
-    while let Some(pos) = buf.find('\n') {
-        {
-            let line = &buf[..pos];
-            extract_tokens_from_sse_line(line, acc);
-        }
-        buf.drain(..=pos);
-    }
-    // Guard against unbounded growth on malformed streams with no newlines
-    if buf.len() > 512 * 1024 {
-        extract_tokens_from_sse_line(buf, acc);
-        buf.clear();
-    }
-}
-
-fn flush_sse_token_buffer(buf: &mut String, acc: &mut TokenUsage) {
-    if !buf.trim().is_empty() {
-        extract_tokens_from_sse_line(buf, acc);
-    }
-    buf.clear();
 }
 
 const FIRST_SIGN: Duration = Duration::from_secs(3);
@@ -3207,8 +3149,8 @@ async fn forward_routed(
                             state.protocols.remember(&plan);
                         }
                         let seat = StreamSeat::take(&slot);
-                        state.circuit_breaker.record_success(cand_pid);
-                        state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
+                        let latency = req_started.elapsed().as_millis() as u64;
+                        state.mark_ttft(rec_id, latency);
 
                         if blocked(&hdr_model, &cfg_snap.blocked_models) {
                             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
@@ -3221,142 +3163,46 @@ async fn forward_routed(
                             );
                         }
 
-                        state.record_live_model_health(
-                            cand_pid,
-                            &sent_model,
-                            true,
-                            200,
-                            req_started.elapsed().as_millis() as u64,
-                            &hdr_model,
-                            "",
-                            false,
-                        );
+                        // Do not mark the model healthy until the final event.
+                        let stream_model = sent_model.clone();
                         let mut stream = upstream_resp.bytes_stream();
 
-                        if bridge_mode == BridgeMode::Anthropic {
+                        if let Some(mut bridge) = streams::Bridge::new(bridge_mode, &sent_model) {
                             let mut shapes = CallShapes::of(&base_body);
-                            // Streaming translation: Anthropic /v1/messages SSE -> Responses API SSE
-                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+                            let (tx, rx) = mpsc::channel(32);
                             let state_bg = state.clone();
-                            let sent_m_bg = sent_model.clone();
                             let pid_bg = cand_pid.clone();
                             let cfg_snap = cfg_snap.clone();
                             tokio::spawn(async move {
                                 let _seat = seat;
-                                let mut conv = AnthropicToResponsesSse::new(&sent_m_bg);
-                                let mut lines = Lines::default();
-                                let mut cut = false;
-                                'abridge: while let Some(chunk_res) = stream.next().await {
-                                    match chunk_res {
-                                        Ok(chunk) => {
-                                            for line in lines.push(&chunk) {
-                                                let out_bytes = conv.push_line(&line);
-                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
-                                                    state_bg
-                                                        .luna_blocks
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    trace_line(&format!(
-                                                        "LUNA_BLOCKED    | pid={:<11} | dir=anth_stream    | model={}",
-                                                        pid_bg, conv.model
-                                                    ));
-                                                    let ev = json!({
-                                                        "type": "error",
-                                                        "error": {
-                                                            "message": format!("Blocked model '{}' by policy", conv.model),
-                                                            "type": "luna_blocked"
-                                                        }
-                                                    });
-                                                    let _ = tx
-                                                        .send(Ok(Bytes::from(format!(
-                                                            "event: error\ndata: {}\n\n",
-                                                            ev
-                                                        ))))
-                                                        .await;
-                                                    state_bg.finish_request(
-                                                        rec_id,
-                                                        502,
-                                                        &conv.model,
-                                                    );
-                                                    return;
-                                                }
-                                                if !out_bytes.is_empty()
-                                                    && tx
-                                                        .send(Ok(Bytes::from(out_bytes)))
-                                                        .await
-                                                        .is_err()
-                                                {
-                                                    state_bg.finish_request_usage(
-                                                        rec_id,
-                                                        200,
-                                                        &conv.model,
-                                                        TokenUsage {
-                                                            input: conv.input_tokens,
-                                                            output: conv.output_tokens,
-                                                            cached: conv.cached_tokens,
-                                                            written: conv.written_tokens,
-                                                        },
-                                                    );
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {
-                                            cut = true;
-                                            break 'abridge;
-                                        }
-                                    }
+                                let status =
+                                    bridge.forward(stream, &tx, &cfg_snap.blocked_models).await;
+                                if blocked(bridge.model(), &cfg_snap.blocked_models) {
+                                    state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
+                                    trace_line(&format!(
+                                        "LUNA_BLOCKED    | pid={pid_bg:<11} | dir=bridge_stream | model={}",
+                                        bridge.model()
+                                    ));
                                 }
-                                let last = conv.push_line(&lines.rest());
-                                if !cut
-                                    && !last.is_empty()
-                                    && tx.send(Ok(last.into())).await.is_err()
-                                {
-                                    state_bg.finish_request_usage(
-                                        rec_id,
-                                        200,
-                                        &conv.model,
-                                        TokenUsage {
-                                            input: conv.input_tokens,
-                                            output: conv.output_tokens,
-                                            cached: conv.cached_tokens,
-                                            written: conv.written_tokens,
-                                        },
-                                    );
-                                    return;
-                                }
-                                let tail = if cut {
-                                    conv.fail(
-                                        "Upstream stream interrupted or blocked by model policy",
-                                    )
-                                } else {
-                                    conv.finish()
-                                };
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                                }
+                                state_bg.record_live_model_health(
+                                    &pid_bg,
+                                    &stream_model,
+                                    status,
+                                    latency,
+                                    bridge.model(),
+                                    false,
+                                );
                                 state_bg.finish_request_usage(
                                     rec_id,
-                                    if cut { 502 } else { 200 },
-                                    &conv.model,
-                                    TokenUsage {
-                                        input: conv.input_tokens,
-                                        output: conv.output_tokens,
-                                        cached: conv.cached_tokens,
-                                        written: conv.written_tokens,
-                                    },
+                                    status,
+                                    bridge.model(),
+                                    bridge.usage(),
                                 );
                             });
-
                             return Response::builder()
                                 .status(StatusCode::OK)
-                                .header(
-                                    axum::http::header::CONTENT_TYPE,
-                                    HeaderValue::from_static("text/event-stream"),
-                                )
-                                .header(
-                                    axum::http::header::CACHE_CONTROL,
-                                    HeaderValue::from_static("no-cache"),
-                                )
+                                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                                .header(axum::http::header::CACHE_CONTROL, "no-cache")
                                 .body(Body::from_stream(ReceiverStream::new(rx).map(
                                     move |part| part.map(|events| shapes.restore_events(events)),
                                 )))
@@ -3365,250 +3211,16 @@ async fn forward_routed(
                                 });
                         }
 
-                        if bridge_mode == BridgeMode::Chat {
-                            let mut shapes = CallShapes::of(&base_body);
-                            // Streaming translation: Chat Completions SSE -> Responses API SSE
-                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-                            let state_bg = state.clone();
-                            let sent_m_bg = sent_model.clone();
-                            let pid_bg = cand_pid.clone();
-                            let cfg_snap = cfg_snap.clone();
-                            tokio::spawn(async move {
-                                let _seat = seat;
-                                let mut conv = ChatToResponsesSse::new(&sent_m_bg);
-                                let mut lines = Lines::default();
-                                let mut cut = false;
-                                'bridge: while let Some(chunk_res) = stream.next().await {
-                                    match chunk_res {
-                                        Ok(chunk) => {
-                                            for line in lines.push(&chunk) {
-                                                let out_bytes = conv.push_line(&line);
-                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
-                                                    state_bg
-                                                        .luna_blocks
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    trace_line(&format!(
-                                                        "LUNA_BLOCKED    | pid={:<11} | dir=bridge_stream  | model={}",
-                                                        pid_bg, conv.model
-                                                    ));
-                                                    let ev = json!({
-                                                        "type": "error",
-                                                        "error": {
-                                                            "message": format!("Blocked model '{}' by policy", conv.model),
-                                                            "type": "luna_blocked"
-                                                        }
-                                                    });
-                                                    let _ = tx
-                                                        .send(Ok(Bytes::from(format!(
-                                                            "event: error\ndata: {}\n\n",
-                                                            ev
-                                                        ))))
-                                                        .await;
-                                                    state_bg.finish_request(
-                                                        rec_id,
-                                                        502,
-                                                        &conv.model,
-                                                    );
-                                                    return;
-                                                }
-                                                if !out_bytes.is_empty()
-                                                    && tx
-                                                        .send(Ok(Bytes::from(out_bytes)))
-                                                        .await
-                                                        .is_err()
-                                                {
-                                                    state_bg.finish_request_with_tokens(
-                                                        rec_id,
-                                                        200,
-                                                        &conv.model,
-                                                        conv.input_tokens,
-                                                        conv.output_tokens,
-                                                    );
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {
-                                            cut = true;
-                                            break 'bridge;
-                                        }
-                                    }
-                                }
-                                let last = conv.push_line(&lines.rest());
-                                if !cut
-                                    && !last.is_empty()
-                                    && tx.send(Ok(last.into())).await.is_err()
-                                {
-                                    state_bg.finish_request_with_tokens(
-                                        rec_id,
-                                        200,
-                                        &conv.model,
-                                        conv.input_tokens,
-                                        conv.output_tokens,
-                                    );
-                                    return;
-                                }
-                                let tail = if cut {
-                                    conv.fail(
-                                        "Upstream stream interrupted or blocked by model policy",
-                                    )
-                                } else {
-                                    conv.finish()
-                                };
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                                }
-                                state_bg.finish_request_with_tokens(
-                                    rec_id,
-                                    if cut { 502 } else { 200 },
-                                    &conv.model,
-                                    conv.input_tokens,
-                                    conv.output_tokens,
-                                );
-                            });
-
-                            return Response::builder()
-                                .status(StatusCode::OK)
-                                .header(
-                                    axum::http::header::CONTENT_TYPE,
-                                    HeaderValue::from_static("text/event-stream"),
-                                )
-                                .header(
-                                    axum::http::header::CACHE_CONTROL,
-                                    HeaderValue::from_static("no-cache"),
-                                )
-                                .body(Body::from_stream(ReceiverStream::new(rx).map(
-                                    move |part| part.map(|events| shapes.restore_events(events)),
-                                )))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                });
-                        }
-
-                        if bridge_mode == BridgeMode::Gemini {
-                            let mut shapes = CallShapes::of(&base_body);
-                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-                            let state_bg = state.clone();
-                            let sent_m_bg = sent_model.clone();
-                            let pid_bg = cand_pid.clone();
-                            let cfg_snap = cfg_snap.clone();
-                            tokio::spawn(async move {
-                                let _seat = seat;
-                                let mut conv = gemini::FromGemini::new(&sent_m_bg);
-                                let mut lines = Lines::default();
-                                let mut cut = false;
-                                while let Some(chunk_res) = stream.next().await {
-                                    match chunk_res {
-                                        Ok(chunk) => {
-                                            for line in lines.push(&chunk) {
-                                                let out_bytes = conv.push_line(&line);
-                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
-                                                    state_bg
-                                                        .luna_blocks
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    trace_line(&format!("LUNA_BLOCKED    | pid={pid_bg} | dir=gemini_stream | model={}", conv.model));
-                                                    cut = true;
-                                                    break;
-                                                }
-                                                if !out_bytes.is_empty()
-                                                    && tx
-                                                        .send(Ok(Bytes::from(out_bytes)))
-                                                        .await
-                                                        .is_err()
-                                                {
-                                                    state_bg.finish_request_usage(
-                                                        rec_id,
-                                                        200,
-                                                        &conv.model,
-                                                        TokenUsage {
-                                                            input: conv.usage.0,
-                                                            output: conv.usage.1,
-                                                            cached: conv.usage.2,
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {
-                                            cut = true;
-                                            break;
-                                        }
-                                    }
-                                    if cut {
-                                        break;
-                                    }
-                                }
-                                let last = conv.push_line(&lines.rest());
-                                if !cut
-                                    && !last.is_empty()
-                                    && tx.send(Ok(last.into())).await.is_err()
-                                {
-                                    state_bg.finish_request_usage(
-                                        rec_id,
-                                        200,
-                                        &conv.model,
-                                        TokenUsage {
-                                            input: conv.usage.0,
-                                            output: conv.usage.1,
-                                            cached: conv.usage.2,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    return;
-                                }
-                                let tail = if cut {
-                                    conv.fail(
-                                        "Upstream stream interrupted or blocked by model policy",
-                                    )
-                                } else {
-                                    conv.finish()
-                                };
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                                }
-                                state_bg.finish_request_usage(
-                                    rec_id,
-                                    if cut { 502 } else { 200 },
-                                    &conv.model,
-                                    TokenUsage {
-                                        input: conv.usage.0,
-                                        output: conv.usage.1,
-                                        cached: conv.usage.2,
-                                        ..Default::default()
-                                    },
-                                );
-                            });
-                            return Response::builder()
-                                .status(StatusCode::OK)
-                                .header(
-                                    axum::http::header::CONTENT_TYPE,
-                                    HeaderValue::from_static("text/event-stream"),
-                                )
-                                .header(
-                                    axum::http::header::CACHE_CONTROL,
-                                    HeaderValue::from_static("no-cache"),
-                                )
-                                .body(Body::from_stream(ReceiverStream::new(rx).map(
-                                    move |part| part.map(|events| shapes.restore_events(events)),
-                                )))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                });
-                        }
-
-                        // Native Responses SSE streaming path
+                        // Native SSE, including Responses used as a translation pivot.
                         let mut runaway = (clean_sub
                             .trim_end_matches('/')
                             .eq_ignore_ascii_case("responses"))
                         .then(ReasoningLoopGuard::default);
                         let mut buffered: Vec<Bytes> = Vec::with_capacity(12);
                         let mut carry = String::new();
-                        let mut tok_buf = String::new();
+                        let mut meter = streams::Meter::default();
                         let mut total_peek = 0usize;
                         let mut detected_model = hdr_model;
-                        let mut stream_tok = TokenUsage::default();
                         let mut broke_early = false;
                         let mut peek_err: Option<String> = None;
                         let mut saw_visible_delta = false;
@@ -3640,7 +3252,7 @@ async fn forward_routed(
                                     total_peek += chunk.len();
                                     let txt = String::from_utf8_lossy(&chunk);
                                     peek_accum.push_str(&txt);
-                                    feed_sse_token_buffer(&mut tok_buf, &txt, &mut stream_tok);
+                                    meter.push(&chunk);
                                     let scan = if carry.is_empty() {
                                         scan_sse_lines(&txt, &cfg_snap.blocked_models)
                                     } else {
@@ -3741,7 +3353,7 @@ async fn forward_routed(
                                     0,
                                 );
                             }
-                            state.finish_request_usage(rec_id, 502, &detected_model, stream_tok);
+                            state.finish_request_usage(rec_id, 502, &detected_model, meter.usage);
                             return (
                                 StatusCode::OK,
                                 [
@@ -3868,20 +3480,18 @@ async fn forward_routed(
                         tokio::spawn(async move {
                             let _seat = seat;
                             let mut late_carry = carry;
-                            let mut tok_carry = tok_buf;
                             let mut final_model = detected_model;
                             let mut final_status: u16 = 200;
-                            let mut tok_acc = stream_tok;
+                            let mut disconnected = false;
 
                             // Peeked chunks have already passed the same guard.
                             for b in buffered {
                                 if tx.send(Ok(b)).await.is_err() {
-                                    flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
                                     state_bg.finish_request_usage(
                                         rec_id,
-                                        200,
+                                        meter.status(true),
                                         &final_model,
-                                        tok_acc,
+                                        meter.usage,
                                     );
                                     return;
                                 }
@@ -3896,7 +3506,17 @@ async fn forward_routed(
                             let mut stream =
                                 cut.chain(stream.map(|c| c.map_err(std::io::Error::other)));
 
-                            while let Some(chunk_res) = stream.next().await {
+                            loop {
+                                let chunk_res = tokio::select! {
+                                    _ = tx.closed() => {
+                                        disconnected = true;
+                                        break;
+                                    },
+                                    item = stream.next() => match item {
+                                        Some(result) => result,
+                                        None => break,
+                                    }
+                                };
                                 match chunk_res {
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
@@ -3916,7 +3536,7 @@ async fn forward_routed(
                                             let _ = tx.send(Ok(end)).await;
                                             break;
                                         }
-                                        feed_sse_token_buffer(&mut tok_carry, &txt, &mut tok_acc);
+                                        meter.push(&chunk);
                                         if final_model.is_empty() && txt.contains("\"model\"") {
                                             if let Some(c) = mre.captures(&txt) {
                                                 if let Some(m) = c.get(1) {
@@ -3958,6 +3578,7 @@ async fn forward_routed(
                                             break;
                                         }
                                         if tx.send(Ok(chunk)).await.is_err() {
+                                            disconnected = true;
                                             break;
                                         }
                                     }
@@ -3971,7 +3592,17 @@ async fn forward_routed(
                                 }
                             }
 
-                            flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
+                            if final_status == 200 {
+                                final_status = meter.status(disconnected);
+                                if !disconnected && meter.missing_end() {
+                                    let _ = tx
+                                        .send(Err(std::io::Error::new(
+                                            std::io::ErrorKind::UnexpectedEof,
+                                            "Provider stream ended before completion",
+                                        )))
+                                        .await;
+                                }
+                            }
                             if !late_carry.trim().is_empty() {
                                 late_carry.push('\n');
                                 let scan = scan_sse_lines(&late_carry, &cfg_snap.blocked_models);
@@ -3982,11 +3613,19 @@ async fn forward_routed(
                                 }
                             }
 
+                            state_bg.record_live_model_health(
+                                &pid_bg,
+                                &stream_model,
+                                final_status,
+                                latency,
+                                &final_model,
+                                false,
+                            );
                             state_bg.finish_request_usage(
                                 rec_id,
                                 final_status,
                                 &final_model,
-                                tok_acc,
+                                meter.usage,
                             );
                         });
 
@@ -3999,9 +3638,26 @@ async fn forward_routed(
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
 
-                    let resp_bytes = match upstream_resp.bytes().await {
+                    let limit = if status_u16 == 200 {
+                        crate::reply::MAX_ANSWER
+                    } else {
+                        1 << 20
+                    };
+                    let resp_bytes = match crate::reply::bytes(upstream_resp, limit).await {
                         Ok(b) => b,
-                        Err(_) => {
+                        Err(crate::reply::Error::TooLarge) if status_u16 != 200 => {
+                            // Keep the status for authentication, cooldown and queue decisions.
+                            Bytes::from_static(
+                                br#"{"error":{"message":"Oversized upstream error."}}"#,
+                            )
+                        }
+                        Err(crate::reply::Error::TooLarge) => {
+                            state.finish_request(rec_id, 502, &sent_model);
+                            return (StatusCode::BAD_GATEWAY, Json(json!({
+                                "error":{"message":"Provider response exceeds 64 MiB. Try a streaming request.","type":"proxy_error"}
+                            }))).into_response();
+                        }
+                        Err(crate::reply::Error::Interrupted) => {
                             // Cut off halfway: an empty "OK" would look like a finished answer.
                             provider_failed = true;
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -4020,7 +3676,6 @@ async fn forward_routed(
                         if !used_fallback {
                             state.protocols.remember(&plan);
                         }
-                        state.circuit_breaker.record_success(cand_pid);
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
 
                         if blocked(&hdr_model, &cfg_snap.blocked_models) {
@@ -4078,6 +3733,19 @@ async fn forward_routed(
                                     StatusCode::BAD_GATEWAY,
                                 );
                             }
+                            if track_inference && streams::failed(&val) {
+                                // Do not wrap an in-band error as a successful empty answer.
+                                state.record_live_model_health(
+                                    cand_pid,
+                                    &sent_model,
+                                    502,
+                                    req_started.elapsed().as_millis() as u64,
+                                    &actual_model,
+                                    false,
+                                );
+                                state.finish_request_usage(rec_id, 502, &actual_model, tok_acc);
+                                return (StatusCode::BAD_GATEWAY, Json(val)).into_response();
+                            }
                             match bridge_mode {
                                 BridgeMode::Chat => {
                                     let mut wrapped =
@@ -4111,11 +3779,9 @@ async fn forward_routed(
                             state.record_live_model_health(
                                 cand_pid,
                                 &sent_model,
-                                true,
                                 200,
                                 req_started.elapsed().as_millis() as u64,
                                 &actual_model,
-                                "",
                                 false,
                             );
                         }
@@ -4393,11 +4059,9 @@ async fn forward_routed(
                 state.record_live_model_health(
                     cand_pid,
                     &sent_model,
-                    false,
                     err_code,
                     req_started.elapsed().as_millis() as u64,
                     "",
-                    &format!("Live proxy failure (HTTP {})", err_code),
                     is_failover,
                 );
             }

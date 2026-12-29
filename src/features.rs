@@ -625,8 +625,25 @@ impl TokenUsage {
     }
 }
 
-/// Extracts input, output, and cached tokens from OpenAI Responses, Chat Completions, or Anthropic JSON.
+/// Input, output and cache counts across all four wire formats.
 pub fn extract_usage_tokens_full(val: &Value) -> TokenUsage {
+    if val.get("usageMetadata").is_some() {
+        let (input, output, cached) = crate::wire::gemini::usage_of(val);
+        return TokenUsage {
+            input,
+            output,
+            cached,
+            written: 0,
+        };
+    }
+    if let Some(items) = val.as_array() {
+        // Native streamGenerateContent without alt=sse is a JSON array.
+        let mut usage = TokenUsage::default();
+        for item in items.iter().filter(|v| v.is_object()) {
+            usage.merge_max(extract_usage_tokens_full(item));
+        }
+        return usage;
+    }
     let usage = val
         .get("usage")
         .or_else(|| val.get("response").and_then(|r| r.get("usage")))
@@ -658,9 +675,9 @@ pub fn extract_usage_tokens_full(val: &Value) -> TokenUsage {
     // Anthropic leaves the cached parts out of `input_tokens`; everyone else counts them in.
     let part = |name: &str| u.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
     let written = part("cache_creation_input_tokens");
-    let left_out = part("cache_read_input_tokens") + written;
+    let left_out = part("cache_read_input_tokens").saturating_add(written);
     TokenUsage {
-        input: input + left_out,
+        input: input.saturating_add(left_out),
         output,
         cached,
         written,
@@ -669,7 +686,7 @@ pub fn extract_usage_tokens_full(val: &Value) -> TokenUsage {
 
 /// Rock-solid token extractor for a complete reassembled SSE line (handles both JSON and fallback regex).
 pub fn extract_tokens_from_sse_line(line: &str, acc: &mut TokenUsage) {
-    if !line.contains("tokens") {
+    if !line.contains("tokens") && !line.contains("usageMetadata") {
         return;
     }
     let trimmed = line.trim();
@@ -814,7 +831,7 @@ pub struct ChatToResponsesSse {
     pub full_text: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    cached_tokens: u64,
+    pub cached_tokens: u64,
     pub tool_calls: HashMap<usize, (String, String, String)>,
     /// The provider's number for a call, and ours. Some give every call the same one.
     call_slots: HashMap<u64, usize>,
@@ -2130,9 +2147,7 @@ pub async fn verify_model_identity(
         };
     }
 
-    let body = crate::probe::bounded_text(resp, 1 << 20)
-        .await
-        .unwrap_or_default();
+    let body = crate::reply::text(resp, 1 << 20).await.unwrap_or_default();
     let val: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let reported = extract_model_from_value(&val)
         .filter(|s| !s.is_empty())

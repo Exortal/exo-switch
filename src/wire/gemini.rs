@@ -822,7 +822,7 @@ fn call_item(part: &Value, status: &str) -> (String, Value) {
 
 /// Usage as Gemini reports it: input, output and cached tokens. The prompt
 /// count already includes cache hits, and the total counts the reasoning.
-fn usage_of(answer: &Value) -> (u64, u64, u64) {
+pub(crate) fn usage_of(answer: &Value) -> (u64, u64, u64) {
     let usage = answer.get("usageMetadata");
     let input = num(usage.and_then(|u| u.get("promptTokenCount"))).unwrap_or(0);
     let cached = num(usage.and_then(|u| u.get("cachedContentTokenCount"))).unwrap_or(0);

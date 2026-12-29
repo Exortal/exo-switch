@@ -90,17 +90,15 @@ async fn resolve(client: &reqwest::Client, host: &str) -> Option<(IpAddr, bool)>
         return Some((*ip, true));
     }
     // A VPN or proxy app answered with a placeholder: ask a public resolver.
-    let v: Value = client
+    let resp = client
         .get("https://cloudflare-dns.com/dns-query")
         .query(&[("name", host), ("type", "A")])
         .header("Accept", "application/dns-json")
         .timeout(TIMEOUT)
         .send()
         .await
-        .ok()?
-        .json()
-        .await
         .ok()?;
+    let v = crate::reply::json(resp, 256 << 10).await?;
     v.get("Answer")?
         .as_array()?
         .iter()
@@ -118,7 +116,7 @@ async fn cloudflare_site(client: &reqwest::Client, host: &str) -> Option<String>
         .send()
         .await
         .ok()?;
-    parse_trace(&resp.text().await.ok()?)
+    parse_trace(&crate::reply::text(resp, 64 << 10).await.ok()?)
 }
 
 fn parse_trace(body: &str) -> Option<String> {
@@ -169,10 +167,8 @@ async fn locate(client: &reqwest::Client, ip: Option<IpAddr>) -> Option<Place> {
         let Ok(resp) = client.get(url).timeout(TIMEOUT).send().await else {
             continue;
         };
-        if let Some(p) = resp
-            .json::<Value>()
+        if let Some(p) = crate::reply::json(resp, 256 << 10)
             .await
-            .ok()
             .as_ref()
             .and_then(parse_place)
         {

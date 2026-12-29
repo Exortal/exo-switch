@@ -2119,7 +2119,7 @@ pub async fn try_compact_escalation(
     if !resp.status().is_success() {
         return None;
     }
-    let compact_json: Value = resp.json().await.ok()?;
+    let compact_json = crate::reply::json(resp, crate::reply::MAX_ANSWER).await?;
     let output = compact_json
         .get("output")
         .and_then(Value::as_array)?
