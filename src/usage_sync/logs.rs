@@ -405,6 +405,7 @@ pub fn proxy(path: &Path) -> Vec<RawParsedEvent> {
         if let Ok(rec) = serde_json::from_str::<ProxyEventRecord>(&line) {
             events.push(RawParsedEvent {
                 ts: rec.ts,
+                id: rec.event_id,
                 source_id: PROXY,
                 provider: rec.provider,
                 model: rec.model,

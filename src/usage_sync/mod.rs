@@ -45,6 +45,9 @@ use std::time::UNIX_EPOCH;
 /// Disk-serialized proxy event (append-only JSONL).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProxyEventRecord {
+    // Stable across rotation and copies, unrelated to a user's session or prompt.
+    #[serde(default)]
+    event_id: u64,
     ts: i64,
     source: String,
     provider: String,
@@ -258,6 +261,7 @@ pub fn append_proxy_event(
     let fresh = usage.input - cached;
     let model = model.trim();
     let ev = ProxyEventRecord {
+        event_id: uuid::Uuid::new_v4().as_u128() as u64,
         ts: Local::now().timestamp(),
         source: "Exo Proxy".to_string(),
         provider: provider.to_string(),

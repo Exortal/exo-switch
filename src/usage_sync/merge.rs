@@ -14,6 +14,7 @@ pub fn without_repeats(events: Vec<CompactEvent>, models: &StringInterner) -> Ve
     let (proxy, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|e| e.source_id == PROXY);
     let (imported, own): (Vec<_>, Vec<_>) = rest.into_iter().partition(|e| e.imported);
 
+    let proxy = one_per_id(proxy);
     let own = one_per_id(own);
     let mut left = Days::new(&own);
 
@@ -89,41 +90,58 @@ fn input(e: &CompactEvent) -> u64 {
 }
 
 /// Requests that can each stand for one line in another log.
+struct Candidate {
+    index: usize,
+    time: i64,
+    input: u64,
+    legacy: bool,
+}
+
 #[derive(Default)]
 struct Requests {
-    by_output: HashMap<(String, u64), Vec<(usize, i64, u64)>>,
+    by_output: HashMap<(String, u64), Vec<Candidate>>,
     used: HashSet<usize>,
 }
 
 impl Requests {
-    fn add(&mut self, i: usize, e: &CompactEvent, models: &StringInterner) {
+    fn add(&mut self, index: usize, e: &CompactEvent, models: &StringInterner) {
         if e.output_tokens > 0 || input(e) > 0 {
             self.by_output
                 .entry((bare(models.resolve(e.model_id)), e.output_tokens))
                 .or_default()
-                .push((i, e.ts, input(e)));
+                .push(Candidate {
+                    index,
+                    time: e.ts,
+                    input: input(e),
+                    // Early Exo logs could report zero fresh input on a cache
+                    // hit. Do not apply that heuristic to new or harness logs.
+                    legacy: e.source_id == PROXY && e.id == 0 && e.fresh_input == 0,
+                });
         }
     }
 
-    /// Finds the closest unused request with the same numbers, and uses it up.
+    /// Prefer an exact token match and consume each candidate at most once.
     fn take(&mut self, e: &CompactEvent, models: &StringInterner) -> bool {
-        let Some(same_output) = self
+        let Some(candidates) = self
             .by_output
             .get(&(bare(models.resolve(e.model_id)), e.output_tokens))
         else {
             return false;
         };
-        let best = same_output
+        let best = candidates
             .iter()
-            .filter(|(i, ts, read)| {
-                let apart = ts.abs_diff(e.ts);
-                let old_line = e.output_tokens > 0 && *read < input(e) && apart <= OLD_LINE_SECONDS;
-                !self.used.contains(i)
-                    && (*read == input(e) && apart <= SAME_REQUEST_SECONDS || old_line)
+            .filter(|c| {
+                let apart = c.time.abs_diff(e.ts);
+                let old_line = c.legacy
+                    && e.output_tokens > 0
+                    && c.input < input(e)
+                    && apart <= OLD_LINE_SECONDS;
+                !self.used.contains(&c.index)
+                    && (c.input == input(e) && apart <= SAME_REQUEST_SECONDS || old_line)
             })
-            .min_by_key(|(_, ts, read)| (*read != input(e), ts.abs_diff(e.ts)));
-        let Some(&(i, ..)) = best else { return false };
-        self.used.insert(i)
+            .min_by_key(|c| (c.input != input(e), c.time.abs_diff(e.ts)));
+        let Some(best) = best else { return false };
+        self.used.insert(best.index)
     }
 }
 

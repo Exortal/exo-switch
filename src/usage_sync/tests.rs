@@ -674,6 +674,28 @@ fn cached_tokens_are_part_of_the_input_in_every_format() {
 }
 
 #[test]
+fn independent_requests_survive_equal_outputs_and_copied_proxy_records() {
+    run(
+        "independent_requests_survive_equal_outputs_and_copied_proxy_records",
+        || {
+            let home = home();
+            let t = now();
+            let mut first = through_exo(t, "claude-opus-5-6", [0, 10, 50]);
+            first["event_id"] = json!(1);
+            let mut other = first.clone();
+            other["event_id"] = json!(2);
+            put(&home, EXO_LOG, &[first.clone(), other, first]);
+            put(
+                &home,
+                ".claude/projects/a/one.jsonl",
+                &[claude("another", t, [10, 100, 20, 50])],
+            );
+            assert_eq!(totals(&all()["summary"]), [3, 30, 120, 150]);
+        },
+    );
+}
+
+#[test]
 fn unrelated_models_with_identical_token_counts_are_distinct() {
     run(
         "unrelated_models_with_identical_token_counts_are_distinct",
