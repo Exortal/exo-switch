@@ -592,6 +592,20 @@ impl AppState {
         res
     }
 
+    /// Persist a draft under the same writer lock as in-memory changes. A failed
+    /// write must not publish the draft or trigger work based on unsaved settings.
+    pub fn persist_config<R>(
+        &self,
+        change: impl FnOnce(&mut ProxyConfig) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut current = self.cfg.write().unwrap();
+        let mut draft = (**current).clone();
+        let result = change(&mut draft)?;
+        crate::config::save_config(&draft)?;
+        *current = Arc::new(draft);
+        Ok(result)
+    }
+
     pub fn emit_event(&self, kind: &str, payload: Value) {
         if self.events_tx.receiver_count() == 0 {
             return;

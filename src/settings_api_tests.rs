@@ -158,11 +158,49 @@ fn a_failed_save_is_shown_until_saving_works_again() {
         std::fs::remove_file(config::config_path()).unwrap();
         // A folder in its place can't be written.
         std::fs::create_dir_all(config::config_path().join("inside")).unwrap();
-        choose("b");
+        assert_eq!(choose("b").status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.config_snapshot().default_provider, "a");
+        let change = serde_json::from_value(json!({"auto_failover":true})).unwrap();
+        assert_eq!(
+            wait(api_settings(State(state.clone()), Json(change))).0["ok"],
+            false
+        );
+        assert!(!state.config_snapshot().auto_failover);
+        assert_eq!(
+            import(
+                &state,
+                json!({"providers":{"c":{"name":"C","base_url":"https://c.example/v1"}}}),
+                false
+            )["ok"],
+            false
+        );
+        assert!(state.config_snapshot().providers.contains_key("a"));
         let notice = config::settings_notice().expect("the failed save is reported");
         assert!(notice.contains("save"), "{notice}");
         std::fs::remove_dir_all(config::config_path()).unwrap();
         choose("b");
         assert_eq!(config::settings_notice(), None);
     });
+}
+
+#[test]
+fn restoring_a_backup_recovers_routing_and_display_policy() {
+    run(
+        "restoring_a_backup_recovers_routing_and_display_policy",
+        || {
+            let state = exo();
+            let body = json!({"providers":{"a":{"name":"A","base_url":"https://a.example/v1"}},"max_retries":5,
+            "aggregated_models":["exo/a/m","exo/missing/m"],"blocked_models":["paused"],"hide_mascot":true,
+            "session_filter_mode":"off","notify_luna":false,"wire_via_proxy":false,"show_balances":false});
+            assert_eq!(import(&state, body, false)["imported"], 1);
+            let cfg = state.config_snapshot();
+            assert_eq!(cfg.max_retries, 5);
+            assert_eq!(cfg.aggregated_models, ["exo/a/m"]);
+            assert_eq!(cfg.blocked_models, ["paused"]);
+            assert_eq!(cfg.session_filter_mode, "off");
+            assert!(
+                cfg.hide_mascot && !cfg.notify_luna && !cfg.wire_via_proxy && !cfg.show_balances
+            );
+        },
+    );
 }

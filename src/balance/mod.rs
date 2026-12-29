@@ -9,7 +9,7 @@ mod read;
 mod tests;
 
 use crate::auth_import::{ANTHROPIC, CODEX};
-use crate::config::{normalize_base_url, save_config, ProviderEntry, ProxyConfig};
+use crate::config::{normalize_base_url, ProviderEntry, ProxyConfig};
 use crate::proxy::{apply_provider_headers, last_any_ua, AppState};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -416,14 +416,23 @@ pub async fn one(State(state): State<Arc<AppState>>, Path(pid): Path<String>) ->
     };
     let report = check(&state, &pid, &entry, true).await;
     if report.ok && !may_ask(&state.config_snapshot(), &pid, &entry) {
-        state.update_config(|cfg| {
-            // It may have been removed while it was asked.
-            if cfg.providers.contains_key(&pid) {
-                cfg.balance_providers.insert(pid.clone());
-                // A failure is logged and shown on the page.
-                let _ = save_config(cfg);
+        if let Err(message) = state.persist_config(|cfg| {
+            if !cfg
+                .providers
+                .get(&pid)
+                .is_some_and(|p| p.base_url == entry.base_url)
+            {
+                return Err("The provider changed while checking its balance.".to_string());
             }
-        });
+            cfg.balance_providers.insert(pid.clone());
+            Ok(())
+        }) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok":false,"message":message})),
+            )
+                .into_response();
+        }
     }
     Json(state.balances.put(&pid, &entry, report)).into_response()
 }

@@ -51,7 +51,7 @@ use crate::anti_luna::is_luna_model;
 use crate::config::{
     base_local_url, codex_backup_path, codex_config_path, is_auto_start_enabled, load_config,
     normalize_base_url, read_trace_tail, resolve_provider_display_name, resolved_update_repo,
-    save_config, set_auto_start, set_user_env_var, slugify_provider_id, ProviderEntry, ProxyConfig,
+    save_config, set_auto_start, slugify_provider_id, ProviderEntry, ProxyConfig,
 };
 use crate::features::{
     clear_env_conflicts, scan_env_conflicts, speedtest_provider_mirrors, verify_model_identity,
@@ -877,7 +877,7 @@ async fn api_settings(
         }
     }
     let hide_mascot = req.hide_mascot;
-    state.update_config(|cfg| {
+    if let Err(message) = state.persist_config(|cfg| {
         if let Some(v) = req.cooldown_seconds {
             cfg.cooldown_seconds = v.clamp(5, 600);
         }
@@ -1006,8 +1006,10 @@ async fn api_settings(
         if let Some(repo) = req.update_repo {
             cfg.update_repo = repo.trim().to_string();
         }
-        let _ = save_config(cfg);
-    });
+        Ok(())
+    }) {
+        return Json(json!({"ok":false,"message":message}));
+    }
     if hide_mascot == Some(true) {
         // Close an overlay that was already visible when the setting changed.
         overlay::dismiss();
@@ -1118,12 +1120,13 @@ async fn api_onboarding_seen(
 }
 
 async fn api_restore_presets(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let count = state.update_config(|cfg| {
+    match state.persist_config(|cfg| {
         merge_builtin_providers(cfg);
-        let _ = save_config(cfg);
-        cfg.providers.len()
-    });
-    Json(json!({ "ok": true, "count": count }))
+        Ok(cfg.providers.len())
+    }) {
+        Ok(count) => Json(json!({ "ok": true, "count": count })),
+        Err(message) => Json(json!({"ok":false, "message":message})),
+    }
 }
 
 async fn api_breakers_reset(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1273,6 +1276,15 @@ fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Opti
     Some(out)
 }
 
+fn save_error(message: String) -> Response {
+    let status = if message == "Provider not found" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(json!({"ok":false,"message":message}))).into_response()
+}
+
 async fn api_save_provider(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SaveProviderReq>,
@@ -1327,11 +1339,11 @@ async fn api_save_provider(
     let taken =
         format!("You already have a provider named {name}. Edit that one, or choose another name.");
 
-    let env_sync = state.update_config(|cfg| {
+    let saved = state.persist_config(|cfg| {
         let prev = cfg.providers.get(&pid).cloned();
         // Saving over it would lose its keys.
         if is_new && prev.is_some() {
-            return None;
+            return Err(taken.clone());
         }
         let env_key = req
             .env_key
@@ -1403,9 +1415,6 @@ async fn api_save_provider(
             .or_else(|| prev.as_ref().map(|p| p.decacher_mode.clone()))
             .unwrap_or_default();
 
-        let primary_key = keys.first().cloned().unwrap_or_default();
-        let env_pair = (env_key.clone(), primary_key, stealth_mode);
-
         cfg.providers.insert(
             pid.clone(),
             ProviderEntry {
@@ -1444,19 +1453,17 @@ async fn api_save_provider(
         if cfg.default_provider.is_empty() {
             cfg.default_provider = pid.clone();
         }
-        let _ = save_config(cfg);
-        Some(env_pair)
+        Ok(())
     });
-    let Some(env_sync) = env_sync else {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "ok": false, "message": taken })),
-        )
-            .into_response();
-    };
-
-    if !env_sync.0.trim().is_empty() && !env_sync.1.trim().is_empty() {
-        set_user_env_var(&env_sync.0, &env_sync.1);
+    if let Err(message) = saved {
+        if message == taken {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"ok":false,"message":message})),
+            )
+                .into_response();
+        }
+        return save_error(message);
     }
 
     {
@@ -1532,9 +1539,9 @@ async fn api_delete_provider(
     State(state): State<Arc<AppState>>,
     Path(pid): Path<String>,
 ) -> Response {
-    let removed = state.update_config(|cfg| {
+    let saved = state.persist_config(|cfg| {
         if cfg.providers.remove(&pid).is_none() {
-            return false;
+            return Err("Provider not found".to_string());
         }
         // Imported OAuth/API credentials are session-only. Drop them when the
         // corresponding provider is removed rather than retaining secrets in
@@ -1545,15 +1552,10 @@ async fn api_delete_provider(
         if cfg.default_provider == pid {
             cfg.default_provider = cfg.providers.keys().next().cloned().unwrap_or_default();
         }
-        let _ = save_config(cfg);
-        true
+        Ok(())
     });
-    if !removed {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "message": "Not found" })),
-        )
-            .into_response();
+    if let Err(message) = saved {
+        return save_error(message);
     }
     if let Ok(mut m) = state.probe_states.lock() {
         m.remove(&pid);
@@ -1562,20 +1564,15 @@ async fn api_delete_provider(
 }
 
 async fn api_set_default(State(state): State<Arc<AppState>>, Path(pid): Path<String>) -> Response {
-    let found = state.update_config(|cfg| {
+    let saved = state.persist_config(|cfg| {
         if !cfg.providers.contains_key(&pid) {
-            return false;
+            return Err("Provider not found".to_string());
         }
         cfg.default_provider = pid.clone();
-        let _ = save_config(cfg);
-        true
+        Ok(())
     });
-    if !found {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "message": "Provider not found" })),
-        )
-            .into_response();
+    if let Err(message) = saved {
+        return save_error(message);
     }
     (
         StatusCode::OK,
@@ -1631,8 +1628,11 @@ async fn api_speedtest(
         if let Some(best) = results.iter().find(|r| r.ok) {
             if !best.is_primary {
                 let best_url = best.url.clone();
-                state.update_config(|cfg| {
+                if let Err(message) = state.persist_config(|cfg| {
                     if let Some(p) = cfg.providers.get_mut(&pid) {
+                        if p.base_url != entry.base_url || !p.mirror_urls.contains(&best_url) {
+                            return Err("Provider changed during speed test. Try again.".into());
+                        }
                         let old_primary = normalize_base_url(&p.base_url);
                         p.base_url = best_url.clone();
                         p.mirror_urls.retain(|u| normalize_base_url(u) != best_url);
@@ -1644,9 +1644,13 @@ async fn api_speedtest(
                         {
                             p.mirror_urls.push(old_primary);
                         }
-                        let _ = save_config(cfg);
+                        Ok(())
+                    } else {
+                        Err("Provider not found".into())
                     }
-                });
+                }) {
+                    return save_error(message);
+                }
                 promoted = Some(best_url);
             }
         }
@@ -1761,10 +1765,12 @@ async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportRe
     if imported == 0 {
         return refused("This file has no providers with an address.".to_string());
     }
-    state.update_config(|cfg| {
+    if let Err(message) = state.persist_config(|cfg| {
         merge_import(cfg, file, &has, req.merge);
-        let _ = save_config(cfg);
-    });
+        Ok(())
+    }) {
+        return refused(message);
+    }
     Json(json!({ "ok": true, "imported": imported }))
 }
 
@@ -1800,6 +1806,79 @@ fn merge_import(
         cfg.providers.insert(pid, entry);
     }
     let has = |name: &str| has.contains(name);
+    if has("cooldown_seconds") {
+        cfg.cooldown_seconds = file.cooldown_seconds.clamp(5, 600);
+    }
+    if has("turn_limit_max") {
+        cfg.turn_limit_max = file.turn_limit_max.min(500);
+    }
+    if has("turn_limit_keep_recent") {
+        cfg.turn_limit_keep_recent = file.turn_limit_keep_recent.min(200);
+    }
+    if has("max_retries") {
+        cfg.max_retries = file.max_retries.clamp(1, 50);
+    }
+    if has("session_rotate_after") {
+        cfg.session_rotate_after = file.session_rotate_after.min(1000);
+    }
+    if has("wire_via_proxy") {
+        cfg.wire_via_proxy = file.wire_via_proxy;
+    }
+    if has("restart_codex_on_switch") {
+        cfg.restart_codex_on_switch = file.restart_codex_on_switch;
+    }
+    if has("session_compact_fallback") {
+        cfg.session_compact_fallback = file.session_compact_fallback;
+    }
+    if has("session_filter_mode") {
+        cfg.session_filter_mode = file.session_filter_mode;
+    }
+    if has("blocked_models") {
+        cfg.blocked_models = file.blocked_models;
+    }
+    if has("aggregated_models") {
+        cfg.aggregated_models = file.aggregated_models;
+    }
+    if has("hide_mascot") {
+        cfg.hide_mascot = file.hide_mascot;
+    }
+    if has("notify_luna") {
+        cfg.notify_luna = file.notify_luna;
+    }
+    if has("show_balances") {
+        cfg.show_balances = file.show_balances;
+    }
+    if has("exa_overlay") {
+        cfg.exa_overlay = file.exa_overlay;
+    }
+    if has("model_upgrader_enabled") {
+        cfg.model_upgrader_enabled = file.model_upgrader_enabled;
+    }
+    if has("auto_check") {
+        cfg.auto_check = file.auto_check;
+    }
+    if has("dubias") {
+        cfg.dubias = file.dubias;
+    }
+    if has("balance_providers") {
+        cfg.balance_providers = file.balance_providers;
+    }
+    if has("model_upgrade_rules") {
+        cfg.model_upgrade_rules = upgrader::sanitize_rules(file.model_upgrade_rules, cfg);
+    }
+    cfg.aggregated_models.retain(|id| {
+        aggregation::parse(id).is_some_and(|(pid, _)| cfg.providers.contains_key(pid))
+    });
+    cfg.auto_check.minutes = cfg.auto_check.minutes.clamp(5, 24 * 60);
+    cfg.auto_check
+        .providers
+        .retain(|pid| cfg.providers.contains_key(pid));
+    cfg.balance_providers
+        .retain(|pid| cfg.providers.contains_key(pid));
+    cfg.dubias = cfg
+        .dubias
+        .clone()
+        .tidy(|pid| cfg.providers.contains_key(pid));
     if has("auto_failover") {
         cfg.auto_failover = file.auto_failover;
     }

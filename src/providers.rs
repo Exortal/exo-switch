@@ -1,4 +1,4 @@
-use crate::config::{get_user_env_var, set_user_env_var, ProviderEntry, ProxyConfig};
+use crate::config::{get_user_env_var, ProviderEntry, ProxyConfig};
 use std::collections::BTreeMap;
 
 pub struct BuiltinProvider {
@@ -211,13 +211,10 @@ pub fn builtin_order_index(pid: &str) -> usize {
 }
 
 /// Seeds built-in providers without overwriting user customizations,
-/// and syncs Windows User env vars with default/configured keys.
+/// and reads existing keys without changing the user environment.
 pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
     for bp in BUILTIN_PROVIDERS {
         let env_val = get_user_env_var(bp.env_key);
-        if env_val.is_empty() && !bp.default_key.is_empty() {
-            set_user_env_var(bp.env_key, bp.default_key);
-        }
         let resolved_key = if !env_val.is_empty() {
             env_val
         } else {

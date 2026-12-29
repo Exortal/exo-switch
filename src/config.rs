@@ -679,10 +679,7 @@ fn read_config() -> ProxyConfig {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             ("Your settings file was missing.".to_string(), true)
         }
-        Err(e) => (
-            format!("Exo couldn't read {}: {e}.", path.display()),
-            backup.is_some(),
-        ),
+        Err(e) => (format!("Exo couldn't read {}: {e}.", path.display()), false),
         Ok(_) => match set_aside(&path) {
             Ok(aside) => (
                 format!(
@@ -696,7 +693,7 @@ fn read_config() -> ProxyConfig {
                     "Your settings file {} is damaged and couldn't be moved: {e}.",
                     path.display()
                 ),
-                backup.is_some(),
+                false,
             ),
         },
     };
@@ -772,19 +769,9 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
                 std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
             }
             Err(e) => {
-                // On Windows, AV or concurrent readers can briefly hold rename locks;
-                // fall back to direct overwrite only when retrying rename still fails.
-                #[cfg(windows)]
-                {
-                    let res = fs::write(path, content);
-                    let _ = fs::remove_file(&tmp);
-                    return res.map_err(|e2| format!("replace file failed: {e} / {e2}"));
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!("replace file failed: {e}"));
-                }
+                // Never fall back to a truncating overwrite of a file in use.
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("replace file failed: {e}"));
             }
         }
     }
@@ -796,9 +783,7 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
 pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
     let saved = write_config(cfg);
     let problem = saved.as_ref().err().map(|e| {
-        format!(
-            "Exo couldn't save your settings, so the last change will be lost when it closes. {e}"
-        )
+        format!("Exo couldn't save your settings, so the last change was not applied. {e}")
     });
     if let Some(problem) = &problem {
         trace_line(&format!("SETTINGS        | {problem}"));
@@ -1438,7 +1423,7 @@ mod damaged_settings_tests {
                     unlock(&config_path());
                     assert!(settings_notice().is_some());
                     assert_eq!(cfg.providers.contains_key("mine"), has_backup);
-                    assert_eq!(save_config(&cfg).is_ok(), has_backup);
+                    assert!(save_config(&cfg).is_err());
                     assert!(fs::read_to_string(config_path())
                         .unwrap()
                         .contains("fixture-only"));

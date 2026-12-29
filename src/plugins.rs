@@ -492,14 +492,14 @@ pub async fn api_toggle(
         return Json(json!({"ok":false,"message":"Invalid plugin slug."}));
     }
     let enabled = req.enabled;
-    let result = state.update_config(|cfg| {
+    let result = state.persist_config(|cfg| {
         cfg.plugins.disabled.retain(|s| s != &slug);
         if !enabled {
             cfg.plugins.disabled.push(slug.clone());
             cfg.plugins.disabled.sort();
             cfg.plugins.disabled.dedup();
         }
-        crate::config::save_config(cfg)
+        Ok(())
     });
     match result {
         Ok(()) => Json(json!({"ok":true,"slug":slug,"enabled":enabled})),
