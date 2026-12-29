@@ -158,6 +158,7 @@ mod tests {
             decacher_mode: mode.into(),
             stealth_pin_key: true,
             stealth_skip_probes: true,
+            stealth_protocol_retry: false,
         }
     }
 

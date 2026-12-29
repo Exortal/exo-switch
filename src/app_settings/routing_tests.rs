@@ -67,6 +67,37 @@ async fn provider(
         )
             .into_response();
     }
+    if headers.keys().any(|k| k.as_str().starts_with("x-exo-")) {
+        return (StatusCode::BAD_REQUEST, "internal header forwarded").into_response();
+    }
+    if key == "key-responses-only" && !path.ends_with("/responses") {
+        return (StatusCode::NOT_FOUND, "unsupported endpoint").into_response();
+    }
+    if key == "key-responses-only" && path.ends_with("/responses") {
+        assert!(bearer.is_some());
+        assert!(header("x-goog-api-key").is_none());
+        assert!(header("x-api-key").is_none());
+        assert!(header("anthropic-version").is_none());
+    }
+    if key == "key-late" {
+        tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+        return (StatusCode::FORBIDDEN, "account denied").into_response();
+    }
+    if let Some(code) = key
+        .strip_prefix("http-")
+        .and_then(|s| s.parse::<StatusCode>().ok())
+    {
+        return (code, "provider unavailable").into_response();
+    }
+    if key == "chat-stream" {
+        assert!(path.ends_with("/chat/completions") && body["stream"] == true);
+        assert!(header("anthropic-version").is_none() && header("x-api-key").is_none());
+        assert!(header("x-goog-api-key").is_none());
+        return ([("content-type","text/event-stream")],
+           concat!("data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ready\"}}]}\n\n",
+                   "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                   "data: [DONE]\n\n")).into_response();
+    }
     if key == "key-down" {
         return (StatusCode::SERVICE_UNAVAILABLE, "down").into_response();
     }
@@ -1221,4 +1252,376 @@ fn a_forced_event_stream_keeps_its_seat_and_uses_the_selected_translator() {
             })
         },
     );
+}
+
+#[test]
+fn automatic_protocol_negotiation_is_scoped_bounded_and_optional() {
+    run(
+        "automatic_protocol_negotiation_is_scoped_bounded_and_optional",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.state.update_config(|cfg| {
+                    cfg.auto_failover = false;
+                    let main = cfg.providers.get_mut("main").unwrap();
+                    main.protocol = "auto".into();
+                    main.keys = vec!["key-responses-only".into()];
+                });
+                let (status, _, calls) = exo.ask("messages", "m").await;
+                assert_eq!((status, calls.len()), (404, 1));
+                exo.state.update_config(|cfg| {
+                    cfg.providers
+                        .get_mut("main")
+                        .unwrap()
+                        .stealth_protocol_retry = true
+                });
+                for (model, len) in [("m", 2), ("m", 1), ("m2", 2)] {
+                    let (status, body, calls) = exo.ask("messages", model).await;
+                    assert_eq!((status, calls.len()), (200, len), "{body} {calls:?}");
+                    assert_eq!(calls.last().unwrap().path, "/main/v1/responses");
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&body).unwrap()["type"],
+                        "message"
+                    );
+                }
+                exo.state.update_config(|cfg| {
+                    cfg.providers
+                        .get_mut("main")
+                        .unwrap()
+                        .stealth_protocol_retry = false
+                });
+                assert_eq!(exo.ask("messages", "m").await.0, 404);
+                exo.state.update_config(|cfg| {
+                    let main = cfg.providers.get_mut("main").unwrap();
+                    main.stealth_mode = false;
+                    main.keys = vec!["http-404".into()];
+                });
+                let (status, _, calls) = exo.ask("messages", "m").await;
+                assert_eq!(status, 404);
+                assert_eq!(calls.len(), 3);
+                assert_eq!(
+                    calls
+                        .iter()
+                        .map(|call| &call.path)
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    3
+                );
+            })
+        },
+    );
+}
+
+#[test]
+fn failover_changes_protocol_without_changing_client_or_leaking_auth() {
+    run(
+        "failover_changes_protocol_without_changing_client_or_leaking_auth",
+        || {
+            block_on(async {
+                for code in [401, 403, 408, 425, 429, 503] {
+                    let exo = Exo::start().await;
+                    exo.state.update_config(|cfg| {
+                        cfg.failover_queue = vec!["chat".into()];
+                        let main = cfg.providers.get_mut("main").unwrap();
+                        main.protocol = "anthropic".into();
+                        main.keys = vec![format!("http-{code}")];
+                        cfg.providers.get_mut("chat").unwrap().keys = vec!["chat-stream".into()];
+                        cfg.external_cache_enabled = true;
+                    });
+                    let answer = exo.http.post(format!("{}/p/main/v1/messages",exo.base))
+                    .header("x-api-key","local-client")
+                    .header("anthropic-version","2023-06-01")
+                    .header("x-exo-inbound-client","responses")
+                    .header("x-exo-failover-from","forged")
+                    .header("x-exo-probe-native","1")
+                    .json(&json!({"model":"m","messages":[{"role":"user","content":"hello"}],"max_tokens":200,"stream":true})).send().await.unwrap();
+                    let status = answer.status();
+                    let text = answer.text().await.unwrap();
+                    assert_eq!(status, 200, "{code}: {text}");
+                    assert!(
+                        text.contains("message_start")
+                            && text.contains("ready")
+                            && text.contains("message_stop"),
+                        "{code}: {text}"
+                    );
+                    let calls = exo.calls.lock().unwrap();
+                    assert_eq!(calls.first().unwrap().path, "/main/v1/messages");
+                    assert_eq!(calls.last().unwrap().path, "/chat/v1/chat/completions");
+                    let record = exo.state.activity.lock().unwrap().front().unwrap().clone();
+                    assert!(record.failover_used && record.translated && record.pid == "chat");
+                    assert_eq!(
+                        exo.state
+                            .external_cache_writes
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        0
+                    );
+                }
+            })
+        },
+    );
+}
+
+#[test]
+fn a_slow_failure_does_not_commit_successful_sse_headers() {
+    run(
+        "a_slow_failure_does_not_commit_successful_sse_headers",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.state.update_config(|cfg| {
+                    cfg.auto_failover = false;
+                    cfg.providers.get_mut("main").unwrap().keys = vec!["key-late".into()];
+                });
+                let answer = exo
+                    .http
+                    .post(format!("{}/p/main/v1/responses", exo.base))
+                    .json(&json!({"model":"m","stream":true,"input":"hello"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status(), 403);
+                assert!(!answer.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .contains("event-stream"));
+            })
+        },
+    );
+}
+
+#[test]
+fn gemini_stream_and_json_array_clients_survive_cross_protocol_failover() {
+    run(
+        "gemini_stream_and_json_array_clients_survive_cross_protocol_failover",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.state.update_config(|cfg| {
+                    cfg.failover_queue = vec!["chat".into()];
+                    let main = cfg.providers.get_mut("main").unwrap();
+                    main.protocol = "gemini".into();
+                    main.keys = vec!["http-401".into()];
+                    cfg.providers.get_mut("chat").unwrap().keys = vec!["chat-stream".into()];
+                });
+                for suffix in ["?alt=sse&key=local-client", "?key=local-client"] {
+                    let answer = exo
+                        .http
+                        .post(format!(
+                            "{}/p/main/v1beta/models/m:streamGenerateContent{suffix}",
+                            exo.base
+                        ))
+                        .header("x-goog-api-key", "local-client")
+                        .json(&json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}))
+                        .send()
+                        .await
+                        .unwrap();
+                    let ct = answer.headers()["content-type"]
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let body = answer.text().await.unwrap();
+                    assert!(body.contains("ready"), "{ct} {body}");
+                    if suffix.contains("alt=sse") {
+                        assert!(ct.starts_with("text/event-stream") && body.contains("data:"));
+                    } else {
+                        assert!(ct.starts_with("application/json"));
+                        assert!(serde_json::from_str::<Value>(&body).unwrap().is_array());
+                    }
+                }
+            })
+        },
+    );
+}
+
+#[test]
+fn the_codex_watcher_and_plugin_route_choose_the_protocol_before_cache_lookup() {
+    run(
+        "the_codex_watcher_and_plugin_route_choose_the_protocol_before_cache_lookup",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let root = crate::config::data_dir().join("plugins");
+                let plugin = root.join("select-route");
+                std::fs::create_dir_all(&plugin).unwrap();
+                std::fs::write(
+                    plugin.join("exo-plugin.json"),
+                    r#"{
+                "slug":"select-route","name":"Select route","capabilities":["provider.route"],
+                "routes":[{"model_regex":"^via/([^/]+)/(.+)$","path_prefix":"messages",
+                    "provider_capture":1,"model_capture":2},
+                    {"model_regex":"^m$","path_prefix":"responses","provider":"down"}]
+            }"#,
+                )
+                .unwrap();
+                *exo.state.plugins.lock().unwrap() = crate::plugins::Catalog::load_from(&root);
+                exo.state.update_config(|cfg| {
+                    cfg.auto_failover = false;
+                    cfg.plugins.enabled = true;
+                    cfg.external_cache_enabled = true;
+                    cfg.privacy_filter_enabled = false;
+                });
+                let select = |provider: &str| {
+                    let file = crate::config::codex_config_path();
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, format!(
+                    "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"{}/p/{provider}/v1\"\n", exo.base
+                )).unwrap();
+                    exo.state.codex_watcher.lock().unwrap().invalidate();
+                };
+                let send = |agent: &str, path: &str, model: &str| {
+                    exo.http.post(format!("{}{path}", exo.base))
+                    .header("user-agent", agent)
+                    .json(&json!({"model":model, "messages":[{"role":"user","content":"hi"}], "max_tokens":20})).send()
+                };
+                for (provider, agent, url, model, expected, endpoint, hit) in [
+                    (
+                        "chat",
+                        "other",
+                        "/v1/messages",
+                        "m",
+                        "main",
+                        "responses",
+                        false,
+                    ),
+                    (
+                        "chat",
+                        "codex",
+                        "/v1/messages",
+                        "m",
+                        "chat",
+                        "chat/completions",
+                        false,
+                    ),
+                    (
+                        "claude",
+                        "codex",
+                        "/v1/messages",
+                        "m",
+                        "claude",
+                        "messages",
+                        false,
+                    ),
+                    (
+                        "chat",
+                        "codex",
+                        "/v1/messages",
+                        "m",
+                        "chat",
+                        "chat/completions",
+                        true,
+                    ),
+                    (
+                        "claude",
+                        "codex",
+                        "/p/main/v1/messages",
+                        "m",
+                        "main",
+                        "responses",
+                        false,
+                    ),
+                    (
+                        "claude",
+                        "codex",
+                        "/v1/messages",
+                        "via/chat/m",
+                        "chat",
+                        "chat/completions",
+                        false,
+                    ),
+                    (
+                        "main",
+                        "codex",
+                        "/v1/messages",
+                        "via/chat/m",
+                        "chat",
+                        "chat/completions",
+                        true,
+                    ),
+                ] {
+                    select(provider);
+                    exo.calls.lock().unwrap().clear();
+                    let writes = || {
+                        exo.state
+                            .external_cache_writes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    };
+                    let before = writes();
+                    let resp = send(agent, url, model).await.unwrap();
+                    assert_eq!(resp.status(), 200, "{provider} {agent} {url} {model}");
+                    assert_eq!(
+                        resp.headers()["x-exo-cache"],
+                        if hit { "HIT" } else { "MISS" }
+                    );
+                    let answer: Value = resp.json().await.unwrap();
+                    assert_eq!(answer["type"], "message");
+                    assert_eq!(
+                        answer["content"][0]["text"],
+                        format!("answer from key-{expected}")
+                    );
+                    let calls = exo.calls.lock().unwrap().clone();
+                    if hit {
+                        assert!(calls.is_empty());
+                    } else {
+                        assert_eq!(calls.len(), 1);
+                        assert_eq!(calls[0].model, "m");
+                        assert_eq!(calls[0].path, format!("/{expected}/v1/{endpoint}"));
+                        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                            while writes() == before {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    assert_eq!(exo.state.config_snapshot().default_provider, "main");
+                }
+                exo.calls.lock().unwrap().clear();
+                let missing = send("other", "/v1/messages", "via/missing/m")
+                    .await
+                    .unwrap();
+                assert!(missing.status().is_client_error());
+                assert!(exo.calls.lock().unwrap().is_empty());
+            })
+        },
+    )
+}
+
+#[test]
+fn a_native_gemini_relay_uses_bearer_auth_after_negotiating_responses() {
+    run(
+        "a_native_gemini_relay_uses_bearer_auth_after_negotiating_responses",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                exo.state.update_config(|cfg| {
+                    let main = cfg.providers.get_mut("main").unwrap();
+                    main.protocol = "auto".into();
+                    main.stealth_protocol_retry = true;
+                    main.base_url.push_str("beta");
+                    main.keys = vec!["key-responses-only".into()];
+                    cfg.auto_failover = false;
+                });
+                let res = exo
+                    .http
+                    .post(format!(
+                        "{}/v1beta/models/m:generateContent?key=local",
+                        exo.base
+                    ))
+                    .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), 200);
+                let answer: Value = res.json().await.unwrap();
+                assert_eq!(
+                    answer["candidates"][0]["content"]["parts"][0]["text"],
+                    "answer from key-responses-only"
+                );
+                let calls = exo.calls.lock().unwrap().clone();
+                assert_eq!(calls.len(), 2);
+                assert!(calls[0].path.ends_with(":generateContent"));
+                assert!(calls[1].path.ends_with("/responses"));
+            })
+        },
+    )
 }

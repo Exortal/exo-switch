@@ -567,6 +567,7 @@ fn upsert_provider(
                 decacher_mode: String::new(),
                 stealth_pin_key: true,
                 stealth_skip_probes: true,
+                stealth_protocol_retry: false,
             },
         );
         summary.imported_providers += 1;
@@ -1617,6 +1618,7 @@ mod tests {
                     decacher_mode: String::new(),
                     stealth_pin_key: true,
                     stealth_skip_probes: true,
+                    stealth_protocol_retry: false,
                 },
             );
         }

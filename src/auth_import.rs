@@ -236,6 +236,7 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
                     decacher_mode: String::new(),
                     stealth_pin_key: true,
                     stealth_skip_probes: true,
+                    stealth_protocol_retry: false,
                 });
             if !compatible(pid, entry) {
                 return Err("Session provider conflicts with an existing provider. No credentials were imported.");

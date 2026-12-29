@@ -1303,6 +1303,8 @@ struct SaveProviderReq {
     stealth_pin_key: Option<bool>,
     #[serde(default)]
     stealth_skip_probes: Option<bool>,
+    #[serde(default)]
+    stealth_protocol_retry: Option<bool>,
 }
 
 fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Option<Vec<String>> {
@@ -1512,6 +1514,10 @@ async fn api_save_provider(
                     .stealth_pin_key
                     .or_else(|| prev.as_ref().map(|p| p.stealth_pin_key))
                     .unwrap_or(true),
+                stealth_protocol_retry: req
+                    .stealth_protocol_retry
+                    .or_else(|| prev.as_ref().map(|p| p.stealth_protocol_retry))
+                    .unwrap_or(false),
                 stealth_skip_probes: req
                     .stealth_skip_probes
                     .or_else(|| prev.as_ref().map(|p| p.stealth_skip_probes))
@@ -1890,6 +1896,7 @@ fn merge_import(
         let same = before
             .get(&pid)
             .filter(|old| normalize_base_url(&old.base_url) == entry.base_url);
+        entry.stealth_protocol_retry = same.is_some_and(|old| old.stealth_protocol_retry);
         if let Some(old) = same {
             if entry.keys.is_empty() {
                 entry.keys = old.keys.clone();

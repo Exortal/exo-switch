@@ -116,7 +116,8 @@ pub async fn forward(
     let guarded_path = is_inference_path(&clean_sub)
         || clean_sub == "responses/compact"
         || clean_sub == "responses/input_tokens"
-        || clean_sub.ends_with("count_tokens");
+        || clean_sub.ends_with("count_tokens")
+        || crate::wire::gemini::is_count_tokens(&clean_sub);
     if method != Method::POST || !guarded_path {
         return proxy_forward(state, explicit_pid, subpath, method, uri, headers, body).await;
     }

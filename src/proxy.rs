@@ -1,3 +1,5 @@
+mod protocol;
+
 use crate::anti_luna::{
     blocked, blocked_protocol_model, extract_model_from_value, luna_block_response, scan_sse_lines,
     strip_blocked_models,
@@ -267,16 +269,6 @@ fn apply_anthropic_compat_headers(
     }
 }
 
-fn should_bridge_responses_error(status_u16: u16, err_lower: &str) -> bool {
-    matches!(status_u16, 404 | 405 | 501)
-        || (status_u16 == 400
-            && (err_lower.contains("not supported")
-                || err_lower.contains("unsupported")
-                || err_lower.contains("chat/completions")
-                || err_lower.contains("/messages")
-                || err_lower.contains("invalid url")
-                || err_lower.contains("unknown endpoint")))
-}
 use crate::probe::{ModelProbeResult, ProviderProbeState};
 use crate::usage_sync::{append_proxy_event, clear_proxy_events_log, UsageSyncStore};
 use crate::wiring::CodexSyncWatcher;
@@ -445,6 +437,7 @@ pub struct AppState {
     pub(crate) session_client: reqwest::Client,
     pub(crate) balances: crate::balance::Store,
     pub circuit_breaker: CircuitBreaker,
+    protocols: protocol::Learned,
     pub slots: Mutex<HashMap<String, Vec<Arc<KeySlot>>>>,
     pub pacers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<f64>>>>,
     pub activity: Mutex<VecDeque<ActivityRecord>>,
@@ -544,6 +537,7 @@ impl AppState {
             session_client,
             balances: Default::default(),
             circuit_breaker: CircuitBreaker::default(),
+            protocols: protocol::Learned::default(),
             slots: Mutex::new(HashMap::new()),
             pacers: Mutex::new(HashMap::new()),
             activity: Mutex::new(VecDeque::with_capacity(100)),
@@ -1391,7 +1385,7 @@ pub fn is_inference_path(clean_sub: &str) -> bool {
     matches!(
         clean_sub.trim_matches('/').to_lowercase().as_str(),
         "responses" | "chat/completions" | "completions" | "messages"
-    ) || is_gemini_path(clean_sub)
+    ) || (is_gemini_path(clean_sub) && !gemini::is_count_tokens(clean_sub))
 }
 
 #[derive(Deserialize, Default)]
@@ -2041,28 +2035,6 @@ impl Lines {
     }
 }
 
-fn remember_format(pid: &str, model: &str, sub: &str, mode: BridgeMode) {
-    if mode != BridgeMode::None && sub.eq_ignore_ascii_case("responses") {
-        if let Ok(mut s) = spoken().lock() {
-            s.insert(format!("{pid} {model}"), mode);
-        }
-    }
-}
-fn forget_format(pid: &str, model: &str, status: u16) {
-    if matches!(status, 400 | 404 | 405 | 415 | 422 | 501) {
-        if let Ok(mut s) = spoken().lock() {
-            s.remove(&format!("{pid} {model}"));
-        }
-    }
-}
-
-/// Which format a provider turned out to speak for a model, so that the wrong
-/// one is not tried first on every request.
-fn spoken() -> &'static Mutex<HashMap<String, BridgeMode>> {
-    static S: OnceLock<Mutex<HashMap<String, BridgeMode>>> = OnceLock::new();
-    S.get_or_init(Default::default)
-}
-
 fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::with_capacity(req_headers.len() + 4);
     let mut has_ua = false;
@@ -2078,15 +2050,12 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
             client_had_x_api_key = true;
             continue; // Preserve the auth scheme, never the client's credential.
         }
-        if matches!(
-            kl.as_str(),
-            "x-goog-api-key"
-                | "cookie"
-                | "chatgpt-account-id"
-                | "x-exo-session"
-                | "x-exo-editor"
-                | "x-exo-export"
-        ) || REQ_STRIP_HEADERS.contains(&kl.as_str())
+        if kl.starts_with("x-exo-")
+            || matches!(
+                kl.as_str(),
+                "x-goog-api-key" | "cookie" | "chatgpt-account-id"
+            )
+            || REQ_STRIP_HEADERS.contains(&kl.as_str())
         {
             continue;
         }
@@ -2330,59 +2299,11 @@ fn flush_sse_token_buffer(buf: &mut String, acc: &mut TokenUsage) {
     buf.clear();
 }
 
-/// How long a tool waits before it hears something, and how often after that.
 const FIRST_SIGN: Duration = Duration::from_secs(3);
 const NEXT_SIGN: Duration = Duration::from_secs(5);
 
-/// An error, in the way a stream of this format reports one.
-fn stream_error(sub: &str, status: u16, body: &[u8]) -> String {
-    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let err = v.get("error").unwrap_or(&v);
-    let message = err
-        .get("message")
-        .and_then(Value::as_str)
-        .or(err.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| {
-            let t: String = String::from_utf8_lossy(body).chars().take(300).collect();
-            if t.trim().is_empty() || t.trim_start().starts_with('<') {
-                "The provider sent no details.".into()
-            } else {
-                t
-            }
-        });
-    let message = format!("HTTP {status}: {message}");
-    let code = err
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or(match status {
-            429 => "rate_limit_exceeded",
-            503 | 529 => "server_is_overloaded",
-            400..=499 => "invalid_request_error",
-            _ => "server_error",
-        });
-    if is_gemini_path(sub) {
-        format!(
-            "data: {}\n\n",
-            json!({"error":{"code":status,"message":message}})
-        )
-    } else if sub.starts_with("messages") {
-        let ev = json!({ "type": "error", "error": { "type": if status == 429 { "rate_limit_error" } else { "api_error" }, "message": message } });
-        format!("event: error\ndata: {ev}\n\n")
-    } else if sub.starts_with("responses") {
-        let ev = json!({ "type": "response.failed", "response": { "id": format!("resp_{}", uuid::Uuid::new_v4().simple()), "object": "response", "status": "failed", "error": { "code": code, "message": message }, "output": [] } });
-        format!("event: response.failed\ndata: {ev}\n\n")
-    } else {
-        format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({ "error": { "message": message, "type": code, "code": code } })
-        )
-    }
-}
-
-/// Answers a tool. When a provider stays silent for a few seconds, the stream is
-/// opened anyway and kept alive with comment lines, so the tool does not give up
-/// while Exo waits or retries.
+/// A request can still fail, negotiate a protocol or use a queued backup
+/// until we have upstream headers. Do not manufacture HTTP 200 before then.
 pub async fn proxy_forward(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
@@ -2392,23 +2313,7 @@ pub async fn proxy_forward(
     headers: HeaderMap,
     body_bytes: Bytes,
 ) -> Response {
-    let sub = subpath.trim_start_matches('/').to_ascii_lowercase();
-    if method != Method::POST
-        || !is_inference_path(&sub)
-        || !extract_request_meta(&body_bytes, uri.query(), &sub).1
-    {
-        return forward(
-            state,
-            explicit_pid,
-            subpath,
-            method,
-            uri,
-            headers,
-            body_bytes,
-        )
-        .await;
-    }
-    let mut work = Box::pin(forward(
+    let res = forward(
         state,
         explicit_pid,
         subpath,
@@ -2416,63 +2321,21 @@ pub async fn proxy_forward(
         uri,
         headers,
         body_bytes,
-    ));
-    if let Ok(res) = tokio::time::timeout(FIRST_SIGN, &mut work).await {
-        let streams = res.status() == StatusCode::OK
-            && res
-                .headers()
-                .get(axum::http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|c| c.contains("event-stream"));
-        if !streams {
-            return res;
-        }
-        let (parts, body) = res.into_parts();
-        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-        tokio::spawn(async move { keep_alive(body, &tx).await });
-        return Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)));
+    )
+    .await;
+    if res.status() != StatusCode::OK
+        || !res
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.to_ascii_lowercase().contains("text/event-stream"))
+    {
+        return res;
     }
+    let (parts, body) = res.into_parts();
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    tokio::spawn(async move {
-        let sign = || Ok(Bytes::from_static(b": exo is waiting for the provider\n\n"));
-        if tx.send(sign()).await.is_err() {
-            return;
-        }
-        let res = loop {
-            tokio::select! {
-                r = &mut work => break r,
-                _ = tx.closed() => return,
-                _ = tokio::time::sleep(NEXT_SIGN) => {
-                    if tx.send(sign()).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        };
-        let status = res.status().as_u16();
-        if status == 200 {
-            keep_alive(res.into_body(), &tx).await;
-        } else {
-            let body = axum::body::to_bytes(res.into_body(), 1 << 20)
-                .await
-                .unwrap_or_default();
-            let _ = tx
-                .send(Ok(Bytes::from(stream_error(&sub, status, &body))))
-                .await;
-        }
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(
-            axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/event-stream"),
-        )
-        .header(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-cache"),
-        )
-        .body(Body::from_stream(ReceiverStream::new(rx)))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    tokio::spawn(async move { keep_alive(body, &tx).await });
+    Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
 }
 
 /// Passes a stream on unchanged, with a comment line whenever it goes quiet
@@ -2509,6 +2372,12 @@ async fn keep_alive(body: Body, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>
     }
 }
 
+#[derive(Default)]
+struct OutputRoute {
+    cache: Option<(String, String)>,
+    translate: Option<crate::wire::Inbound>,
+}
+
 async fn forward(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
@@ -2518,7 +2387,7 @@ async fn forward(
     headers: HeaderMap,
     body_bytes: Bytes,
 ) -> Response {
-    let mut pending = None;
+    let mut pending = OutputRoute::default();
     let response = forward_routed(
         state.clone(),
         explicit_pid,
@@ -2530,7 +2399,11 @@ async fn forward(
         &mut pending,
     )
     .await;
-    match pending {
+    let response = match pending.translate {
+        Some(inbound) => crate::wire::answer(response, &inbound).await,
+        None => response,
+    };
+    match pending.cache {
         Some(key) => crate::external_cache::capture(state, key, response).await,
         None => response,
     }
@@ -2545,7 +2418,7 @@ async fn forward_routed(
     uri: Uri,
     headers: HeaderMap,
     mut body_bytes: Bytes,
-    pending: &mut Option<(String, String)>,
+    pending: &mut OutputRoute,
 ) -> Response {
     if !state.enabled.load(Ordering::Relaxed) {
         return (
@@ -2564,6 +2437,7 @@ async fn forward_routed(
     let cfg_snap = state.config_snapshot();
 
     let clean_sub = subpath.trim_start_matches('/');
+    let incoming = crate::wire::inbound(clean_sub, &method, uri.query());
     let is_post = method == Method::POST;
     let track_inference = is_post && is_inference_path(clean_sub);
     let (mut req_model_any, is_stream) =
@@ -2585,14 +2459,12 @@ async fn forward_routed(
     // Picked in Exo with the model, so it counts more than what the app asks for.
     let thinking =
         crate::aggregation::thinking(&req_model_any).filter(|_| qualified && track_inference);
+    let qualified_id = qualified.then(|| req_model_any.clone());
     let synced_pid = if qualified {
         if let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) {
             let pid = pid.to_owned();
             if !is_gemini_path(clean_sub) {
                 body_bytes = rewrite_request_model(&body_bytes, model);
-            }
-            if let Some(level) = thinking {
-                body_bytes = crate::thinking::set(&body_bytes, clean_sub, model, level);
             }
             req_model_any = model.to_owned();
             Some(pid)
@@ -2672,12 +2544,19 @@ async fn forward_routed(
         && (!is_post
             || !match (primary_pid.as_str(), clean_sub.trim_end_matches('/')) {
                 (crate::auth_import::CODEX, path) => is_stream && path == "responses",
-                (crate::auth_import::ANTHROPIC, "messages" | "messages/count_tokens") => true,
-                (_, "responses" | "chat/completions") => true,
-                _ => false,
+                (crate::auth_import::ANTHROPIC, path) => {
+                    matches!(path, "messages" | "messages/count_tokens")
+                }
+                (_, "responses") => true,
+                _ => incoming.is_some(),
             })
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Session imports are for inference only. Codex OAuth requires streaming Responses."}}))).into_response();
+        let message = "Use streaming Responses for Codex OAuth or native Messages for Anthropic OAuth. Imports cannot access other endpoints.";
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"message":message}})),
+        )
+            .into_response();
     }
     if primary_base.is_empty() || (session.is_none() && primary_entry.relay_key().is_none()) {
         return (
@@ -2692,7 +2571,7 @@ async fn forward_routed(
             .into_response();
     }
 
-    let mut selected_model = if track_inference {
+    let mut selected_model = if track_inference || gemini::is_count_tokens(clean_sub) {
         req_model_any.clone()
     } else {
         String::new()
@@ -2702,7 +2581,7 @@ async fn forward_routed(
     }
 
     if blocked(&req_model_any, &cfg_snap.blocked_models) {
-        if !crate::anti_luna::is_luna_model(&req_model_any) {
+        if pinned || !crate::anti_luna::is_luna_model(&req_model_any) {
             // An operator's explicit deny list is not a request to silently
             // substitute a different (possibly more expensive) model.
             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
@@ -2787,7 +2666,7 @@ async fn forward_routed(
         if let Some(key) = crate::external_cache::cache_key(
             &cfg_snap,
             &primary_pid,
-            &selected_model,
+            qualified_id.as_deref().unwrap_or(&selected_model),
             clean_sub,
             &uri,
             &headers,
@@ -2796,7 +2675,7 @@ async fn forward_routed(
             if let Some(hit) = crate::external_cache::lookup(&state, &cfg_snap, &key).await {
                 return hit;
             }
-            *pending = Some((key, cfg_snap.external_cache_dir.clone()));
+            pending.cache = Some((key, cfg_snap.external_cache_dir.clone()));
         }
     }
 
@@ -2849,16 +2728,63 @@ async fn forward_routed(
         Bytes::from_static(br#"{"error":{"message":"Upstream unavailable","type":"proxy_error"}}"#);
     let mut last_ct = "application/json".to_string();
 
-    for (cand_idx, cand_pid) in candidates.iter().enumerate() {
+    // Keep the original protected client request for each candidate. A failed
+    // provider's transformations, credentials and plugin choices never become
+    // the input to another provider.
+    let mut queue: VecDeque<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (index, id, None))
+        .collect();
+    'routes: while let Some((cand_idx, cand_pid, retry)) = queue.pop_front() {
         let Some(entry) = cfg_snap.providers.get(cand_pid) else {
             continue;
         };
-        if track_inference
-            && (is_gemini_path(clean_sub) || matches!(clean_sub, "messages" | "chat/completions"))
-            && !crate::wire::passthrough_path(clean_sub, entry)
-        {
-            continue;
-        }
+        let can_translate = track_inference
+            && (incoming.is_some() || clean_sub.trim_end_matches('/') == "responses");
+        let mut plan = retry.unwrap_or_else(|| {
+            state.protocols.plan(
+                cand_pid,
+                entry,
+                &selected_model,
+                incoming.as_ref(),
+                is_stream,
+                can_translate,
+            )
+        });
+        let inbound = incoming.as_ref().filter(|_| plan.translate());
+        let translated;
+        let translated_headers;
+        let translated_uri;
+        let (shaped_raw, clean_sub, headers, uri) = if let Some(source) = inbound {
+            let Some(body) = source.to_responses(&shaped_raw, &selected_model) else {
+                if cand_idx > 0 {
+                    continue;
+                }
+                state.finish_request(rec_id, 400, "");
+                pending.translate = Some(source.clone());
+                let message = "Unsupported or invalid request for this cross-protocol bridge. Use a matching native provider for vendor-specific input.";
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":message}})),
+                )
+                    .into_response();
+            };
+            translated = body;
+            translated_headers = protocol::translated_headers(&headers);
+            translated_uri = Uri::from_static("/v1/responses");
+            (
+                &translated,
+                "responses",
+                &translated_headers,
+                &translated_uri,
+            )
+        } else {
+            (&shaped_raw, clean_sub, &headers, &uri)
+        };
+        let is_stream = is_stream
+            || matches!(inbound,Some(crate::wire::Inbound::Gemini{call,..}) if call.stream);
+        pending.translate = inbound.cloned();
         let base_url = normalize_base_url(&entry.base_url);
         let local = [String::new()];
         let keys = match session.as_deref() {
@@ -2871,7 +2797,10 @@ async fn forward_routed(
             },
         };
         let provider_name = resolve_provider_display_name(cand_pid, Some(entry));
-        let is_failover = cand_idx > 0 || cand_pid != &primary_pid;
+        let is_failover = cand_pid != &primary_pid;
+        if plan.translate() {
+            state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+        }
         if is_failover {
             trace_line(&format!(
                 "FAILOVER_ROUTE  | from={:<10} -> to={:<10} | model={}",
@@ -2900,6 +2829,11 @@ async fn forward_routed(
         } else {
             (selected_model.clone(), shaped_raw.clone())
         };
+        if let Some(level) = thinking {
+            // Apply after translating the client: a small Anthropic output
+            // budget cannot express every level the destination accepts.
+            req_body = crate::thinking::set(&req_body, clean_sub, &sent_model, level);
+        }
         let note_format = crate::agents_md::WireFormat::from_subpath(clean_sub);
         let decache_mode = crate::decache::effective_mode(&cfg_snap, entry);
         let decache = (decache_mode != crate::decache::Mode::Off).then(crate::decache::Fresh::new);
@@ -2939,7 +2873,7 @@ async fn forward_routed(
         let sf_session_key = if track_inference && sf_mode != crate::session_filter::FilterMode::Off
         {
             crate::session_filter::extract_session_key(
-                &headers,
+                headers,
                 pre_decacher_body.as_ref().unwrap_or(&base_body),
                 cand_pid,
             )
@@ -3009,69 +2943,35 @@ async fn forward_routed(
             }
         }
 
-        let is_gemini_provider = crate::wire::native_path("models", entry);
-        let mut bridge_mode = if track_inference
-            && clean_sub
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case("responses")
-        {
-            let base_l = base_url.to_ascii_lowercase();
-            match entry.protocol.as_str() {
-                "gemini" => BridgeMode::Gemini,
-                "anthropic" => BridgeMode::Anthropic,
-                "chat_completions" => BridgeMode::Chat,
-                "responses" => BridgeMode::None,
-                // Preserve v2.0.2 auto-bridging for known native non-Responses endpoints
-                // even when Stealth Mode is ON; only speculative probing/bridging stays disabled.
-                _ if is_gemini_provider => BridgeMode::Gemini,
-                _ if crate::wire::native_path("messages", entry)
-                    || base_l.contains("anthropic.com")
-                    || base_l.contains("routixai") =>
-                {
-                    BridgeMode::Anthropic
+        // A /v1beta relay may have negotiated an OpenAI endpoint. Only
+        // native Google requests use x-goog-api-key and Google's query list.
+        let is_gemini_provider = plan.gemini()
+            || (!can_translate
+                && (crate::wire::native_path("models", entry)
+                    || is_gemini_path(clean_sub)
+                    || uri.path().contains("/v1beta/")));
+        let bridge_mode = plan.bridge();
+        if bridge_mode != BridgeMode::None {
+            let bridged = match bridge_mode {
+                BridgeMode::Anthropic => responses_to_anthropic_messages(&base_body),
+                BridgeMode::Chat => responses_to_chat_completions(&base_body),
+                BridgeMode::Gemini => gemini::from_responses(&base_body, &sent_model),
+                BridgeMode::None => unreachable!(),
+            };
+            let Some(body) = bridged else {
+                if cand_idx > 0 {
+                    continue;
                 }
-                _ if base_l.contains("deepseek.com") => BridgeMode::Chat,
-                _ if entry.stealth_mode => BridgeMode::None,
-                _ => spoken()
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied())
-                    .unwrap_or(BridgeMode::None),
-            }
-        } else {
-            BridgeMode::None
-        };
-
-        match bridge_mode {
-            BridgeMode::Anthropic => {
-                if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
-                    req_body = bridged;
-                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
-                } else {
-                    bridge_mode = BridgeMode::None;
-                }
-            }
-            BridgeMode::Chat => {
-                if let Some(bridged) = responses_to_chat_completions(&base_body) {
-                    req_body = bridged;
-                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
-                } else {
-                    bridge_mode = BridgeMode::None;
-                }
-            }
-            BridgeMode::Gemini => {
-                let Some(body) = gemini::from_responses(&base_body, &sent_model) else {
-                    state.finish_request(rec_id, 400, &sent_model);
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"error":{"message":"Cannot translate request to Gemini."}})),
-                    )
-                        .into_response();
-                };
-                req_body = body;
-                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
-            }
-            BridgeMode::None => {}
+                state.finish_request(rec_id, 400, &sent_model);
+                let message = "This request cannot be translated to the selected protocol.";
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":message}})),
+                )
+                    .into_response();
+            };
+            req_body = body;
+            state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
         }
         if thinking.is_some() || bridge_mode == BridgeMode::Chat {
             req_body = crate::thinking::fit(cand_pid, &sent_model, req_body);
@@ -3167,10 +3067,7 @@ async fn forward_routed(
             if let Some(q) = uri.query() {
                 if !q.is_empty() && bridge_mode != BridgeMode::Gemini {
                     // A Gemini SDK may put its local proxy credential in ?key=.
-                    if is_gemini_provider
-                        || is_gemini_path(eff_sub)
-                        || uri.path().contains("/v1beta/")
-                    {
+                    if is_gemini_provider {
                         if let Ok(mut url) = reqwest::Url::parse(&target_url) {
                             let mut input = url.clone();
                             input.set_query(Some(q));
@@ -3199,7 +3096,7 @@ async fn forward_routed(
                 }
             }
 
-            let mut up_headers = build_upstream_headers(&headers, &slot.key);
+            let mut up_headers = build_upstream_headers(headers, &slot.key);
             if session.is_some() {
                 if !cfg_snap
                     .sessions
@@ -3208,15 +3105,16 @@ async fn forward_routed(
                     break;
                 }
             } else {
-                apply_anthropic_compat_headers(
-                    &mut up_headers,
-                    &slot.key,
-                    eff_sub,
-                    &base_url,
-                    &sent_model,
-                );
-                if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/")
-                {
+                if !can_translate || eff_sub.trim_end_matches('/') == "messages" {
+                    apply_anthropic_compat_headers(
+                        &mut up_headers,
+                        &slot.key,
+                        eff_sub,
+                        &base_url,
+                        &sent_model,
+                    );
+                }
+                if is_gemini_provider {
                     up_headers.remove("x-api-key");
                     up_headers.remove(reqwest::header::AUTHORIZATION);
                     if !slot.key.is_empty() {
@@ -3245,7 +3143,7 @@ async fn forward_routed(
             }
 
             if is_failover || used_fallback {
-                *pending = None;
+                pending.cache = None;
             }
             if let Some(id) = rec_id {
                 crate::live::note_route(cand_pid, &sent_model);
@@ -3305,7 +3203,9 @@ async fn forward_routed(
                             || (is_stream && upstream_resp.headers().get("content-type").is_none()))
                     {
                         // 200 OK streaming
-                        remember_format(cand_pid, &sent_model, clean_sub, bridge_mode);
+                        if !used_fallback {
+                            state.protocols.remember(&plan);
+                        }
                         let seat = StreamSeat::take(&slot);
                         state.circuit_breaker.record_success(cand_pid);
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
@@ -3714,22 +3614,18 @@ async fn forward_routed(
                         let mut saw_visible_delta = false;
                         let mut peek_accum = String::new();
                         let mut peek_runaway: Option<Bytes> = None;
-                        let mut peek_deadline: Option<tokio::time::Instant> = None;
+                        let mut peek_deadline = tokio::time::Instant::now() + FIRST_SIGN;
 
                         loop {
-                            let next_chunk = if let Some(dl) = peek_deadline {
-                                match tokio::time::timeout_at(dl, stream.next()).await {
+                            let next_chunk =
+                                match tokio::time::timeout_at(peek_deadline, stream.next()).await {
                                     Ok(item) => item,
                                     Err(_) => {
-                                        // Upstream is actively thinking (e.g. silent reasoning phase);
-                                        // flush buffered events immediately so TTFT & headers stay live.
+                                        // Upstream confirmed SSE; allow the idle keepalive to start.
                                         broke_early = true;
                                         break;
                                     }
-                                }
-                            } else {
-                                stream.next().await
-                            };
+                                };
                             let Some(chunk_res) = next_chunk else {
                                 break;
                             };
@@ -3737,10 +3633,10 @@ async fn forward_routed(
                                 Ok(chunk) => {
                                     // Once chunk 1 arrives, wait at most 2s for fast SSE errors / EOF
                                     // so long silent reasoning models never stall waiting for output!
-                                    peek_deadline.get_or_insert_with(|| {
-                                        tokio::time::Instant::now()
-                                            + std::time::Duration::from_secs(2)
-                                    });
+                                    if total_peek == 0 {
+                                        peek_deadline =
+                                            tokio::time::Instant::now() + Duration::from_secs(2);
+                                    }
                                     total_peek += chunk.len();
                                     let txt = String::from_utf8_lossy(&chunk);
                                     peek_accum.push_str(&txt);
@@ -4121,7 +4017,9 @@ async fn forward_routed(
                     };
 
                     if status_u16 == 200 {
-                        remember_format(cand_pid, &sent_model, clean_sub, bridge_mode);
+                        if !used_fallback {
+                            state.protocols.remember(&plan);
+                        }
                         state.circuit_breaker.record_success(cand_pid);
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
 
@@ -4231,7 +4129,6 @@ async fn forward_routed(
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
 
-                    forget_format(cand_pid, &sent_model, status_u16);
                     last_status =
                         StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
                     last_body = resp_bytes.clone();
@@ -4266,56 +4163,12 @@ async fn forward_routed(
                         }
                     }
 
-                    if !entry.stealth_mode
-                        && track_inference
-                        && clean_sub.eq_ignore_ascii_case("responses")
-                        && !entry.protocol.eq_ignore_ascii_case("responses")
-                        && should_bridge_responses_error(status_u16, &err_lower)
-                    {
-                        let is_claude = sent_model.to_ascii_lowercase().contains("claude");
-                        if bridge_mode == BridgeMode::None {
-                            if is_claude && err_lower.contains("/messages") {
-                                if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
-                                    bridge_mode = BridgeMode::Anthropic;
-                                    req_body = bridged;
-                                    state.mark_route_flags(
-                                        rec_id,
-                                        cand_pid,
-                                        &provider_name,
-                                        is_failover,
-                                        true,
-                                    );
-                                    continue;
-                                }
-                            }
-                            if let Some(bridged) = responses_to_chat_completions(&base_body) {
-                                bridge_mode = BridgeMode::Chat;
-                                req_body = bridged;
-                                state.mark_route_flags(
-                                    rec_id,
-                                    cand_pid,
-                                    &provider_name,
-                                    is_failover,
-                                    true,
-                                );
-                                continue;
-                            }
-                        } else if bridge_mode == BridgeMode::Chat && is_claude {
-                            if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
-                                bridge_mode = BridgeMode::Anthropic;
-                                req_body = bridged;
-                                state.mark_route_flags(
-                                    rec_id,
-                                    cand_pid,
-                                    &provider_name,
-                                    is_failover,
-                                    true,
-                                );
-                                continue;
-                            }
-                        }
+                    if !used_fallback && state.protocols.retry(&mut plan, status_u16, &err_lower) {
+                        // No output was committed. Only retry a different endpoint on
+                        // this provider. The bounded plan never repeats a format.
+                        queue.push_front((cand_idx, cand_pid, Some(plan)));
+                        continue 'routes;
                     }
-
                     if track_inference
                         && status_u16 == 400
                         && !stripped_compat
@@ -4492,9 +4345,9 @@ async fn forward_routed(
                         continue;
                     }
 
-                    if is_failover {
-                        provider_failed = true;
-                        break;
+                    if backup_waiting && protocol::unsupported(status_u16, &err_lower) {
+                        // An endpoint mismatch says nothing about a provider's health.
+                        continue 'routes;
                     }
                     state.finish_request(rec_id, status_u16, "");
                     return (

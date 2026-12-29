@@ -262,6 +262,10 @@ pub struct ProviderEntry {
     pub stealth_pin_key: bool,
     #[serde(default = "default_true")]
     pub stealth_skip_probes: bool,
+    /// In Auto mode, permit a different endpoint on the same provider after
+    /// an explicit endpoint rejection. Strict passthrough is the default.
+    #[serde(default)]
+    pub stealth_protocol_retry: bool,
 }
 
 fn default_accent() -> String {

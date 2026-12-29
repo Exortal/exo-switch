@@ -899,7 +899,7 @@
                 <span class="tag t-codex" id="detCodexBadge" style="display:none">Codex Active</span>
                 <span class="tag t-muted" id="detDefBadge" style="display:none">Default /v1</span>
                 <span class="tag t-muted" id="detProtoBadge" style="display:none">Auto</span>
-                <span class="tag t-codex" id="detStealthBadge" style="display:none" title="Stealth Mode: no cross-protocol bridging, pinned primary key, no activation probes">Stealth</span>
+                <span class="tag t-codex" id="detStealthBadge" style="display:none" title="Stealth Protection is enabled. See this provider’s key, retry and probe settings.">Stealth</span>
               </div>
               <div class="det-meta">
                 <button class="meta-btn" id="detUrl" onclick="copyText(this.textContent)" title="Copy upstream URL">-</button>
@@ -1836,6 +1836,7 @@
         </label>
         <label class="look-row">Pin the first configured key in Stealth mode<input id="fStealthPin" type="checkbox"></label>
         <label class="look-row">Skip activation probes in Stealth mode<input id="fStealthProbes" type="checkbox"></label>
+        <label class="look-row">Auto: try another protocol on this provider if the endpoint is unsupported, even in Stealth mode<input id="fProtocolRetry" type="checkbox"></label>
         <div style="font-size:11.5px;opacity:.75;margin-top:4px;line-height:1.4">On by default. In Auto mode, keep the incoming protocol; pin the first key, limit retries and skip synthetic activation probes. Selecting an explicit protocol opts into that adapter. Stealth does not redact prompts; enable Privacy Guard separately.</div>
       </div>
       <div class="field">
@@ -3996,6 +3997,7 @@ function openDrawer() {
   ['fId','fName','fSub','fUrl','fEnv','fDefModel','fFallback','fMirrors','fHeaders','fUserAgent','fAgentsMd'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('fProtocol').value = 'auto';
   byId('fStealthPin').checked = byId('fStealthProbes').checked = true;
+  byId('fProtocolRetry').checked = false;
   document.getElementById('fStealth').checked = true;
   document.getElementById('fSessionFilter').value = '';
   document.getElementById('fDecacherMode').value = '';
@@ -4022,6 +4024,7 @@ async function editSelected() {
   document.getElementById('fProtocol').value = p.protocol || 'auto';
   byId('fStealthPin').checked = p.stealth_pin_key !== false;
   byId('fStealthProbes').checked = p.stealth_skip_probes !== false;
+  byId('fProtocolRetry').checked = !!p.stealth_protocol_retry;
   document.getElementById('fStealth').checked = p.stealth_mode !== false;
   document.getElementById('fSessionFilter').value = p.session_filter_mode || '';
   document.getElementById('fDecacherMode').value = p.decacher_mode || '';
@@ -4061,6 +4064,7 @@ async function saveProvider() {
     user_agent: byId('fUserAgent').value.trim(),
     stealth_pin_key: byId("fStealthPin").checked,
     stealth_skip_probes: byId("fStealthProbes").checked,
+    stealth_protocol_retry: byId("fProtocolRetry").checked,
     stealth_mode: !!document.getElementById('fStealth').checked,
     session_filter_mode: document.getElementById('fSessionFilter').value || '',
     decacher_mode: document.getElementById('fDecacherMode').value || '',

@@ -1,11 +1,8 @@
-//! The wire formats Exo Switch speaks besides OpenAI Responses: Anthropic's
-//! Messages API and Gemini's `generateContent`, in both directions.
+//! The client wire formats Exo Switch speaks besides OpenAI Responses.
 //!
-//! Responses is what everything is carried as inside the proxy. Failover,
-//! retries, notes, metering and the live console are written against it once.
-//! So a request in another format is translated on its way in ([`serve`]) and
-//! its answer on the way back out, and a provider that only speaks Gemini is
-//! bridged on the way upstream (see `BridgeMode::Gemini` in the proxy).
+//! Decode incoming requests once here. After routing, each upstream candidate
+//! either keeps the native wire or converts via Responses. Only the successful
+//! candidate's translator frames the response for the original client.
 
 pub mod anthropic;
 mod chat;
@@ -112,6 +109,18 @@ pub enum Inbound {
         call: gemini::GeminiCall,
         sse: bool,
     },
+}
+
+impl Inbound {
+    /// Translate after choosing the actual upstream, never before resolving
+    /// a route, selecting a backup, or applying privacy protection.
+    pub(crate) fn to_responses(&self, body: &Bytes, model: &str) -> Option<Bytes> {
+        match self {
+            Self::Chat => chat::to_responses(body),
+            Self::Messages => anthropic::to_responses(body),
+            Self::Gemini { call, .. } => gemini::to_responses(body, model, call.stream),
+        }
+    }
 }
 
 /// Anthropic's `POST …/v1/messages`, with or without the version in front.
@@ -332,7 +341,7 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
 }
 
 /// A Responses answer, as the client that asked for it expects to read it.
-async fn answer(inner: Response, inbound: &Inbound) -> Response {
+pub(crate) async fn answer(inner: Response, inbound: &Inbound) -> Response {
     let (parts, body) = inner.into_parts();
     let status = parts.status.as_u16();
     let streaming = parts
@@ -513,91 +522,38 @@ pub async fn serve(
             return axum::Json(crate::aggregation::claude_model_list(&cfg, &ids)).into_response();
         }
     }
-    if !is_google_list && incoming.is_none() && !count {
-        return crate::live::forward(state, explicit_pid, subpath, method, uri, headers, body)
-            .await;
-    }
-    let model = match &incoming {
-        Some(Inbound::Gemini { call, .. }) => Some(call.model.clone()),
-        None if gemini::is_count_tokens(&path) => path
-            .split_once("models/")
-            .and_then(|(_, model)| model.rsplit_once(':'))
-            .map(|(name, _)| name.to_owned()),
-        _ => serde_json::from_slice::<ModelOnly>(&body)
-            .ok()
-            .and_then(|v| v.model),
-    };
-    let selected = model
-        .as_deref()
-        .and_then(crate::aggregation::parse)
-        .map(|(pid, _)| pid.to_owned())
-        .or_else(|| explicit_pid.clone())
-        .or_else(|| {
-            if !crate::wiring::is_codex_request(&headers) {
-                return None;
-            }
-            state
-                .codex_watcher
-                .lock()
+    if is_google_list || count {
+        let model = if gemini::is_count_tokens(&path) {
+            path.split_once("models/")
+                .and_then(|(_, tail)| tail.rsplit_once(':'))
+                .map(|(id, _)| id.to_owned())
+        } else {
+            serde_json::from_slice::<ModelOnly>(&body)
                 .ok()
-                .and_then(|mut w| w.read_codex_provider(&cfg).0)
-        });
-    let route_pid = selected.clone().or_else(|| explicit_pid.clone());
-    let provider = resolve_active_provider(&cfg, route_pid.as_deref()).map(|(_, e, _)| e);
-    let native = provider.is_some_and(|e| passthrough_path(&path, e));
-    if is_google_list && explicit_pid.is_none() && !cfg.aggregated_models.is_empty() {
-        let ids = crate::aggregation::selected(&cfg)
-            .cloned()
-            .collect::<Vec<_>>();
-        return axum::Json(model_listing(&ids)).into_response();
+                .and_then(|v| v.model)
+        };
+        let selected = model
+            .as_deref()
+            .and_then(crate::aggregation::parse)
+            .map(|(pid, _)| pid.to_owned())
+            .or_else(|| explicit_pid.clone());
+        let native = resolve_active_provider(&cfg, selected.as_deref())
+            .is_some_and(|(_, e, _)| passthrough_path(&path, e));
+        if is_google_list && explicit_pid.is_none() && !cfg.aggregated_models.is_empty() {
+            let ids = crate::aggregation::selected(&cfg)
+                .cloned()
+                .collect::<Vec<_>>();
+            return axum::Json(model_listing(&ids)).into_response();
+        }
+        if !native {
+            if is_google_list {
+                return model_list(&state, selected.as_deref());
+            }
+            // Never substitute a byte estimate for the native tokenizer.
+            return (StatusCode::NOT_IMPLEMENTED, axum::Json(json!({"error":{"message":"Token counts require a provider using the matching native protocol."}}))).into_response();
+        }
     }
-    if native {
-        return crate::live::forward(state, route_pid, subpath, method, uri, headers, body).await;
-    }
-    if is_google_list {
-        return model_list(&state, selected.as_deref());
-    }
-    if count {
-        // Do not substitute a byte estimate for the native tokenizer.
-        return (StatusCode::NOT_IMPLEMENTED, axum::Json(json!({"error":{"message":"Token counts require a provider using the matching native protocol."}}))).into_response();
-    }
-    let Some(inbound) = incoming else {
-        unreachable!()
-    };
-    let translated = match &inbound {
-        Inbound::Chat => chat::to_responses(&body),
-        Inbound::Messages => anthropic::to_responses(&body),
-        Inbound::Gemini { call, .. } => gemini::to_responses(&body, &call.model, call.stream),
-    };
-    let Some(translated) = translated else {
-        return error_response(&inbound, 400, "Unsupported or invalid request for this cross-protocol bridge. Use a matching native provider for vendor-specific input.".to_string());
-    };
-
-    // What the client said to Exo Switch is not what the provider wants to hear.
-    let mut headers = headers;
-    for name in ["x-api-key", "anthropic-version", "anthropic-beta"] {
-        headers.remove(name);
-    }
-    let goog: Vec<String> = headers
-        .keys()
-        .filter(|k| k.as_str().starts_with("x-goog-"))
-        .map(|k| k.as_str().to_string())
-        .collect();
-    for name in goog {
-        headers.remove(name);
-    }
-
-    let inner = crate::live::forward(
-        state,
-        route_pid,
-        "responses".to_string(),
-        Method::POST,
-        Uri::from_static("/v1/responses"),
-        headers,
-        translated,
-    )
-    .await;
-    answer(inner, &inbound).await
+    crate::live::forward(state, explicit_pid, subpath, method, uri, headers, body).await
 }
 
 /// Fixtures and readers the translators' tests share.
