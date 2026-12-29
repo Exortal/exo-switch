@@ -17,6 +17,7 @@ mod config;
 mod decache;
 mod dubias;
 mod endpoint;
+use reqwest::Url;
 mod external_cache;
 mod features;
 mod geo;
@@ -75,7 +76,7 @@ use crate::wiring::{
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
@@ -157,18 +158,21 @@ async fn route_default_provider(
 // ---------------------------------------------------------------------------
 // Dashboard UI & SSE Stream
 // ---------------------------------------------------------------------------
-async fn serve_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn serve_dashboard(State(state): State<Arc<AppState>>) -> Response {
+    if state.config_snapshot().mascot_hidden() {
+        guard::page(&DASHBOARD_HTML.replacen("<html ", "<html class=\"no-mascot\" ", 1))
+    } else {
+        guard::page(DASHBOARD_HTML)
+    }
+}
+
+async fn serve_session_js() -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, "no-cache")],
-        Html(if state.config_snapshot().mascot_hidden() {
-            std::borrow::Cow::Owned(DASHBOARD_HTML.replacen(
-                "<html ",
-                "<html class=\"no-mascot\" ",
-                1,
-            ))
-        } else {
-            std::borrow::Cow::Borrowed(DASHBOARD_HTML)
-        }),
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../ui/session.js"),
     )
 }
 
@@ -217,7 +221,7 @@ async fn serve_exa(State(state): State<Arc<AppState>>) -> Response {
     if state.config_snapshot().mascot_hidden() {
         return StatusCode::NO_CONTENT.into_response();
     }
-    ([(header::CACHE_CONTROL, "no-cache")], Html(EXA_HTML)).into_response()
+    guard::page(EXA_HTML)
 }
 
 async fn serve_exa_css() -> impl IntoResponse {
@@ -2780,7 +2784,9 @@ pub(crate) fn launch_app_window() {
         }
     }
 
-    let url = format!("{}/_ui", base_local_url());
+    let Some(url) = endpoint::launcher_url() else {
+        return;
+    };
 
     #[cfg(windows)]
     {
@@ -2916,6 +2922,7 @@ fn app_router(state: Arc<AppState>) -> Router {
         .route("/", get(serve_dashboard))
         .route("/_ui", get(serve_dashboard))
         .route("/_ui/fx.css", get(serve_fx_css))
+        .route("/_ui/session.js", get(serve_session_js))
         .route("/_ui/fx.js", get(serve_fx_js))
         .route("/_ui/presets.json", get(presets::list))
         .route("/_ui/brands.svg", get(serve_brand_icons))
@@ -2956,7 +2963,6 @@ fn app_router(state: Arc<AppState>) -> Router {
         .route("/_api/changelog", get(api_changelog))
         .route("/favicon.ico", get(serve_favicon))
         .route("/icon.png", get(serve_icon_png))
-        .route("/_api/health", get(api_health))
         .route("/_api/update/check", get(api_update_check))
         .route("/_api/update/apply", post(api_update_apply))
         .route("/_api/events", get(api_events))
@@ -3049,6 +3055,8 @@ fn app_router(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
                 .layer(axum::middleware::from_fn(guard::local_editor)),
         )
+        .route_layer(axum::middleware::from_fn(guard::management))
+        .route("/_api/health", get(api_health))
         .route("/p/:provider_id/v1beta/*subpath", any(route_named_provider))
         .route("/p/:provider_id/v1/*subpath", any(route_named_provider))
         .route("/p/:provider_id/b3code/v1/*subpath", any(b3code::route))
@@ -3098,6 +3106,7 @@ async fn main() {
     let reserved = allocate_listener(preferred, previous).expect("allocate proxy listener");
     let active = reserved.local_addr().expect("bound proxy address");
     config::set_active_addr(active);
+    guard::write_launcher(&record, active).expect("publish private dashboard launcher");
     config::atomic_write_file(&record, active.port().to_string().as_bytes())
         .expect("publish proxy port");
     updater::clear_updating_marker();
@@ -3165,6 +3174,9 @@ async fn main() {
         .expect("serve exo-switch");
 
     state.flush_usage_stats();
+    if active.ip().is_loopback() {
+        let _ = std::fs::remove_file(record.with_extension("html"));
+    }
 }
 
 #[cfg(test)]

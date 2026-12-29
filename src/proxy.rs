@@ -2069,7 +2069,12 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
         }
         if matches!(
             kl.as_str(),
-            "x-goog-api-key" | "cookie" | "chatgpt-account-id"
+            "x-goog-api-key"
+                | "cookie"
+                | "chatgpt-account-id"
+                | "x-exo-session"
+                | "x-exo-editor"
+                | "x-exo-export"
         ) || REQ_STRIP_HEADERS.contains(&kl.as_str())
         {
             continue;
@@ -5097,6 +5102,7 @@ mod forwarding_policy_tests {
             "x-goog-api-key",
             "cookie",
             "proxy-authorization",
+            "x-exo-session",
             "chatgpt-account-id",
         ] {
             input.insert(name, HeaderValue::from_static("local-client-only"));

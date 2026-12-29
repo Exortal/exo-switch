@@ -51,6 +51,25 @@ fn dashboard_url() -> Url {
     Url::parse(&format!("http://{}/_ui", backend_addr())).expect("socket address URL")
 }
 
+fn paired_dashboard_url() -> Url {
+    let mut url = dashboard_url();
+    let preferred = endpoint::preferred();
+    if preferred.ip().is_loopback() {
+        if let Ok(launcher) =
+            std::fs::read_to_string(endpoint::record_path(preferred).with_extension("html"))
+        {
+            let prefix = format!("{}#exo=", url.as_str());
+            if let Some((_, tail)) = launcher.split_once(&prefix) {
+                let code = tail.split('"').next().unwrap_or("");
+                if code.len() == 64 && code.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    url.set_fragment(Some(&format!("exo={code}")));
+                }
+            }
+        }
+    }
+    url
+}
+
 fn backend_healthy() -> bool {
     endpoint::healthy(backend_addr())
 }
@@ -217,7 +236,7 @@ fn focus(app: &AppHandle) {
 
 fn create_window(app: &AppHandle, healthy: bool, failed: bool) -> tauri::Result<WebviewWindow> {
     let url = if healthy {
-        WebviewUrl::External(dashboard_url())
+        WebviewUrl::External(paired_dashboard_url())
     } else if failed {
         WebviewUrl::App("index.html#stopped".into())
     } else {
@@ -337,7 +356,7 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
                     }
                     granted.insert(addr);
                 }
-                live = window.navigate(dashboard_url()).is_ok();
+                live = window.navigate(paired_dashboard_url()).is_ok();
                 if live {
                     last_version = Some(ver);
                 }
@@ -399,7 +418,7 @@ fn run_overlay(notice: i64) {
     let built = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![start_backend, set_glass])
         .setup(move |app| {
-            let mut url = dashboard_url();
+            let mut url = paired_dashboard_url();
             let origin = url.origin().ascii_serialization();
             app.add_capability(
                 CapabilityBuilder::new("overlay")
@@ -483,7 +502,9 @@ fn main() {
         Err(e) => {
             eprintln!("exo-switch-ui: {e}");
             if backend_healthy() || start_backend().is_ok() {
-                open_in_browser(&dashboard_url());
+                if let Some(url) = endpoint::launcher_url() {
+                    let _ = open::that_detached(url);
+                }
             }
         }
     }

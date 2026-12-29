@@ -1974,6 +1974,7 @@
   </div>
 </div>
 
+<script src="/_ui/session.js"></script>
 <script src="/_ui/exa.js"></script>
 <script src="/_ui/edge-light.js"></script>
 <script src="/_ui/fx.js"></script>
@@ -3653,7 +3654,7 @@ async function clearEnvConflicts() {
 }
 async function exportConfig(includeKeys) {
   if (includeKeys && !confirm('This backup file will include your API keys in plain text. Keep it private! Continue?')) return;
-  const r = await fetch('/_api/export?include_keys=' + (includeKeys ? '1' : '0'));
+  const r = await fetch('/_api/export?include_keys=' + (includeKeys ? '1' : '0'), {headers:{'X-Exo-Export':'confirmed'}});
   const d = await r.json();
   const blob = new Blob([JSON.stringify(d.config, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -3754,7 +3755,7 @@ async function importRouterFile(input) {
 async function exportCcSwitch(includeKeys) {
   if (includeKeys && !confirm('This CC Switch export file will include your API keys in plain text. Keep it private! Continue?')) return;
   try {
-    const r = await fetch('/_api/cc-switch/export?include_keys=' + (includeKeys ? '1' : '0'));
+    const r = await fetch('/_api/cc-switch/export?include_keys=' + (includeKeys ? '1' : '0'), {headers:{'X-Exo-Export':'confirmed'}});
     if (!r.ok) { toast('CC Switch export failed'); return; }
     const blob = await r.blob();
     const url = URL.createObjectURL(blob);
@@ -4019,7 +4020,7 @@ function scheduleTrafficFlush() {
 }
 
 function connectSSE() {
-  const es = new EventSource('/_api/events');
+  const es = new ExoEvents();
   es.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);

@@ -24,6 +24,7 @@ const server = http.createServer(async (req, res) => {
   const json = obj => { res.writeHead(200, {'Content-Type':'application/json'}); res.end(JSON.stringify(obj)); };
   try {
     if (p.startsWith('/_api/')) {
+      if (req.headers['x-exo-session'] !== 'a'.repeat(64)) { res.writeHead(401); return res.end('{}'); }
       if (p === '/_api/events') { res.writeHead(200, {'Content-Type':'text/event-stream'}); res.write(': fixture\n\n'); return; }
       if (p === '/_api/state') return json(state);
       if (p === '/_api/balances') { balanceReads++; return json({ok:true, checking:false, items:balances}); }
@@ -130,7 +131,7 @@ try {
     const diag = await evaluate("JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText.slice(0,100),toolStatus:document.querySelector('#toolStatus')?.textContent,guide:typeof openGuide,state:typeof S,ready:document.readyState})");
     throw Error('Dashboard did not reach: '+expr+'; '+diag+'; '+problems.join('; '));
   }
-  await send('Runtime.enable'); await send('Page.enable'); await send('Page.navigate',{url:state.local_url});
+  await send('Runtime.enable'); await send('Page.enable'); await send('Page.navigate',{url:state.local_url+'/#exo='+'a'.repeat(64)});
   await until("document.querySelector('#guideBg')?.open");
   assert.equal(images.length,0,'no character art requested on first launch');
   assert.equal(posts.filter(x=>/import|onboarding/.test(x.p)).length,0);

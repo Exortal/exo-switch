@@ -201,7 +201,7 @@ async function build() {
 
 const post = async (address, body) => {
   const answer = await fetch(`http://127.0.0.1:${PORT}/_api/${address}`, { method: 'POST', body: JSON.stringify(body),
-    headers: { 'content-type': 'application/json', 'x-exo-editor': '1', origin: `http://127.0.0.1:${PORT}` } });
+    headers: { 'content-type': 'application/json',  'x-exo-editor': '1', 'x-exo-session': fs.readFileSync(path.join(home, 'ExoProxy', 'demo.html'), 'utf8').split('#exo=')[1].split('"')[0], origin: `http://127.0.0.1:${PORT}` } });
   if (!answer.ok) console.error(`${address}: ${await answer.text()}`);
 };
 
@@ -275,4 +275,4 @@ for (let i = 0; i < 100; i++) {
 await sharedTools();
 await traffic();
 await post('scan-all', {});
-console.log(`The demo is ready: http://127.0.0.1:${PORT}`);
+console.log('Open the paired demo:', path.join(home, 'ExoProxy', 'demo.html'));

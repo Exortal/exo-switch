@@ -12,6 +12,7 @@
 </head>
 <body>
 <div class="exa-pop" id="pop" role="status"></div>
+<script src="/_ui/session.js"></script>
 <script src="/_ui/exa.js"></script>
 <script>
 /* The desktop overlay: shows new notices one by one, then closes itself. */
@@ -54,7 +55,7 @@ pop.addEventListener('pointerenter', () => clearTimeout(timer));
 pop.addEventListener('pointerleave', () => wait(2500));
 
 const from = Number(new URLSearchParams(location.search).get('from')) || 0;
-new EventSource('/_api/events').onmessage = (e) => {
+new ExoEvents().onmessage = (e) => {
   const m = JSON.parse(e.data);
   if (m.kind === 'notice' && m.data.id >= from) add(m.data);
 };

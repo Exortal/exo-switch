@@ -58,6 +58,11 @@ fn serve() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .unwrap();
+        guard::write_launcher(
+            &config::data_dir().join("demo.port"),
+            listener.local_addr().unwrap(),
+        )
+        .unwrap();
         axum::serve(listener, app_router(state).layer(from_fn(live_files)))
             .await
             .unwrap();

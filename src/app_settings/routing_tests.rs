@@ -770,3 +770,85 @@ fn stale_paths_and_compaction_never_reach_a_default() {
         })
     });
 }
+
+#[test]
+fn management_requires_a_local_session_including_streams_and_exports() {
+    run(
+        "management_requires_a_local_session_including_streams_and_exports",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let session = crate::guard::session();
+                let url = |path: &str| format!("{}{}", exo.base, path);
+                let get = |path: &str| exo.http.get(url(path));
+                let paired = |path: &str| get(path).header("x-exo-session", session);
+                assert_eq!(get("/_api/health").send().await.unwrap().status(), 200);
+                let page = get("/_ui").send().await.unwrap();
+                assert!(page.headers()["content-security-policy"]
+                    .to_str()
+                    .unwrap()
+                    .contains("frame-ancestors 'none'"));
+                assert!(!page.text().await.unwrap().contains(session));
+                for path in [
+                    "/_api/state",
+                    "/_api/events",
+                    "/_api/dubias",
+                    "/_api/provider/main",
+                    "/_api/export?include_keys=1",
+                ] {
+                    let denied = get(path).header("x-exo-editor", "1").send().await.unwrap();
+                    assert_eq!(denied.status(), 401, "{path}");
+                    assert_eq!(denied.headers()["cache-control"], "no-store");
+                }
+                assert_eq!(
+                    paired("/_api/export?include_keys=1")
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    403
+                );
+                let export = paired("/_api/export?include_keys=1")
+                    .header("x-exo-export", "confirmed")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(export.headers()["cache-control"], "no-store");
+                assert!(export.text().await.unwrap().contains("key-main"));
+                let toggle = || {
+                    exo.http
+                        .post(url("/_api/toggle"))
+                        .json(&json!({"enabled":false}))
+                };
+                assert_eq!(
+                    toggle()
+                        .header("origin", &exo.base)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    401
+                );
+                assert_eq!(
+                    toggle()
+                        .header("origin", "http://localhost:123")
+                        .header("x-exo-session", session)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    403
+                );
+                assert!(exo.state.enabled.load(std::sync::atomic::Ordering::Relaxed));
+                let ok = toggle()
+                    .header("origin", &exo.base)
+                    .header("x-exo-session", session)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(ok.status(), 200);
+                assert!(!exo.state.enabled.load(std::sync::atomic::Ordering::Relaxed));
+            })
+        },
+    );
+}

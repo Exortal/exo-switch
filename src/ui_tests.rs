@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 const PAGE: &str = include_str!("../ui/index.html");
 const SERVER: &str = include_str!("main.rs");
-const SCRIPTS: [&str; 19] = [
+const SCRIPTS: [&str; 20] = [
+    include_str!("../ui/session.js"),
     include_str!("../ui/exa.js"),
     include_str!("../ui/fx.js"),
     include_str!("../ui/dubias.js"),
