@@ -4099,7 +4099,7 @@ async function saveProvider() {
   if (!d.ok) { toast(d.message || 'Save failed'); return; }
   selectedPid = d.id;
   closeDrawer();
-  toast('Saved provider & started catalog scan');
+  toast(S.settings?.automatic_catalogs ? 'Saved provider and requested its catalog.' : 'Saved provider.');
   fetchState();
 }
 

@@ -1244,6 +1244,67 @@ fn anonymous_loopback_inference_and_catalog_send_no_client_or_placeholder_key() 
 }
 
 #[test]
+fn catalog_consent_never_sends_prompts_or_accepts_results_for_a_replaced_provider() {
+    run(
+        "catalog_consent_never_sends_prompts_or_accepts_results_for_a_replaced_provider",
+        || {
+            block_on(async {
+                let exo = Exo::start().await;
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let seen = calls.clone();
+                let missing = serve(Router::new().fallback(move |method: axum::http::Method| {
+                    seen.lock().unwrap().push(method);
+                    async { StatusCode::NOT_FOUND }
+                }))
+                .await;
+                exo.state.update_config(|cfg| {
+                    let entry = cfg.providers.get_mut("main").unwrap();
+                    entry.stealth_mode = false;
+                    entry.base_url = format!("{missing}/v1");
+                });
+                crate::probe::scan_provider_catalog(exo.state.clone(), "main".into()).await;
+                assert_eq!(calls.lock().unwrap().as_slice(), [axum::http::Method::GET]);
+
+                let started = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                let (arrive, wait) = (started.clone(), release.clone());
+                let old = serve(Router::new().fallback(move || {
+                    let (arrive, wait) = (arrive.clone(), wait.clone());
+                    async move {
+                        arrive.notify_one();
+                        wait.notified().await;
+                        Json(json!({"data":[{"id":"stale"}]}))
+                    }
+                }))
+                .await;
+                exo.state.update_config(|cfg| {
+                    cfg.providers.get_mut("main").unwrap().base_url = format!("{old}/v1")
+                });
+                let before = exo.state.config_snapshot();
+                let task = tokio::spawn(crate::probe::scan_provider_catalog(
+                    exo.state.clone(),
+                    "main".into(),
+                ));
+                tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+                    .await
+                    .unwrap();
+                exo.state.update_config(|cfg| {
+                    cfg.providers.get_mut("main").unwrap().name = "renamed".into()
+                });
+                assert!(exo.state.current_probes("main", &before).is_some());
+                exo.state.update_config(|cfg| {
+                    cfg.providers.get_mut("main").unwrap().keys = vec!["new-account".into()]
+                });
+                release.notify_one();
+                task.await.unwrap();
+                assert!(exo.state.current_probes("main", &before).is_none());
+                assert!(!exo.state.probe_states.lock().unwrap().contains_key("main"));
+            })
+        },
+    );
+}
+
+#[test]
 fn identity_checks_respect_each_wire_and_do_not_invent_a_matching_model() {
     run(
         "identity_checks_respect_each_wire_and_do_not_invent_a_matching_model",

@@ -589,6 +589,50 @@ impl AppState {
         Arc::clone(&self.cfg.read().unwrap())
     }
 
+    // A provider ID survives edits, imports and mirror promotion. A probe
+    // of an old destination or account must not authorize the new one for
+    // automatic failover. Callers hold the configuration lock before probes.
+    fn same_target(before: &ProxyConfig, after: &ProxyConfig, pid: &str) -> bool {
+        let (Some(a), Some(b)) = (before.providers.get(pid), after.providers.get(pid)) else {
+            return false;
+        };
+        a.base_url == b.base_url
+            && a.protocol == b.protocol
+            && a.keys == b.keys
+            && a.extra_headers == b.extra_headers
+            && a.user_agent == b.user_agent
+            && before.sessions.slots(pid, a) == after.sessions.slots(pid, b)
+    }
+
+    fn publish_config(&self, current: &mut Arc<ProxyConfig>, draft: ProxyConfig) {
+        for pid in current
+            .providers
+            .keys()
+            .filter(|pid| !Self::same_target(current, &draft, pid))
+        {
+            self.probe_states.lock().unwrap().remove(pid);
+            self.slots.lock().unwrap().remove(pid);
+            self.pacers.lock().unwrap().remove(pid);
+            self.balances.forget(pid);
+            self.circuit_breaker.forget(pid);
+        }
+        *current = Arc::new(draft);
+    }
+
+    /// Check the snapshot after each await, then take the result lock before
+    /// allowing a new configuration to be published.
+    pub(crate) fn current_probes(
+        &self,
+        pid: &str,
+        snapshot: &ProxyConfig,
+    ) -> Option<std::sync::MutexGuard<'_, HashMap<String, ProviderProbeState>>> {
+        let current = self.cfg.read().unwrap();
+        if !std::ptr::eq(snapshot, &**current) && !Self::same_target(snapshot, &current, pid) {
+            return None;
+        }
+        self.probe_states.lock().ok()
+    }
+
     pub fn update_config<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut ProxyConfig) -> R,
@@ -596,7 +640,7 @@ impl AppState {
         let mut w = self.cfg.write().unwrap();
         let mut next = (**w).clone();
         let res = f(&mut next);
-        *w = Arc::new(next);
+        self.publish_config(&mut w, next);
         res
     }
 
@@ -611,7 +655,7 @@ impl AppState {
         let result = change(&mut draft)?;
         crate::config::save_config(&draft)?;
         self.usage_sync.set_sources(&draft.history_sources);
-        *current = Arc::new(draft);
+        self.publish_config(&mut current, draft);
         Ok(result)
     }
 
@@ -939,8 +983,8 @@ impl AppState {
     /// dead failover providers are immediately excluded and live working models stay marked healthy.
     fn record_live_model_health(
         &self,
-        pid: &str,
-        model: &str,
+        snapshot: &ProxyConfig,
+        (pid, model): (&str, &str),
         code: u16,
         latency_ms: u64,
         served: &str,
@@ -950,6 +994,9 @@ impl AppState {
             // A client leaving early says nothing about the provider.
             return;
         }
+        let Some(mut map) = self.current_probes(pid, snapshot) else {
+            return;
+        };
         let ok = code == 200;
         let detail = if ok {
             self.circuit_breaker.record_success(pid);
@@ -959,9 +1006,7 @@ impl AppState {
         };
         let model_clean = model.trim();
         let now_str = Local::now().format("%H:%M:%S").to_string();
-        let updated_probe: Option<ProviderProbeState> = if let Ok(mut map) =
-            self.probe_states.lock()
-        {
+        let updated_probe: Option<ProviderProbeState> = {
             let pr = map.entry(pid.to_string()).or_default();
             if ok {
                 let mut changed = false;
@@ -1047,10 +1092,8 @@ impl AppState {
                 }
                 Some(pr.clone())
             }
-        } else {
-            None
         };
-
+        drop(map);
         if let Some(st) = updated_probe {
             self.emit_event("probe_update", json!({ "pid": pid, "probe": st }));
         }
@@ -3192,8 +3235,8 @@ async fn forward_routed(
                                     ));
                                 }
                                 state_bg.record_live_model_health(
-                                    &pid_bg,
-                                    &stream_model,
+                                    &cfg_snap,
+                                    (&pid_bg, &stream_model),
                                     status,
                                     latency,
                                     bridge.model(),
@@ -3618,8 +3661,8 @@ async fn forward_routed(
                             }
 
                             state_bg.record_live_model_health(
-                                &pid_bg,
-                                &stream_model,
+                                &cfg_snap,
+                                (&pid_bg, &stream_model),
                                 final_status,
                                 latency,
                                 &final_model,
@@ -3745,8 +3788,8 @@ async fn forward_routed(
                             if track_inference && streams::failed(&val) {
                                 // Do not wrap an in-band error as a successful empty answer.
                                 state.record_live_model_health(
-                                    cand_pid,
-                                    &sent_model,
+                                    &cfg_snap,
+                                    (cand_pid, &sent_model),
                                     502,
                                     req_started.elapsed().as_millis() as u64,
                                     &actual_model,
@@ -3786,8 +3829,8 @@ async fn forward_routed(
 
                         if track_inference {
                             state.record_live_model_health(
-                                cand_pid,
-                                &sent_model,
+                                &cfg_snap,
+                                (cand_pid, &sent_model),
                                 200,
                                 req_started.elapsed().as_millis() as u64,
                                 &actual_model,
@@ -4056,7 +4099,9 @@ async fn forward_routed(
             } else {
                 cfg_snap.circuit_failure_threshold
             };
-            if is_failover || err_code != 429 || candidates.len() > 1 {
+            if (is_failover || err_code != 429 || candidates.len() > 1)
+                && AppState::same_target(&cfg_snap, &state.config_snapshot(), cand_pid)
+            {
                 state.circuit_breaker.record_failure(
                     cand_pid,
                     threshold,
@@ -4066,8 +4111,8 @@ async fn forward_routed(
             }
             if is_failover || matches!(err_code, 401 | 403) {
                 state.record_live_model_health(
-                    cand_pid,
-                    &sent_model,
+                    &cfg_snap,
+                    (cand_pid, &sent_model),
                     err_code,
                     req_started.elapsed().as_millis() as u64,
                     "",

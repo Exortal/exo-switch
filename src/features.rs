@@ -115,6 +115,12 @@ impl CircuitBreaker {
         false
     }
 
+    pub fn forget(&self, pid: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(pid);
+        }
+    }
+
     pub fn reset_all(&self) {
         if let Ok(mut map) = self.entries.lock() {
             map.clear();

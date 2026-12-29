@@ -60,7 +60,6 @@ use crate::features::{
 };
 use crate::probe::{
     probe_one_model, scan_provider_catalog, test_provider_models, test_provider_models_for_harness,
-    ProviderProbeState,
 };
 use crate::providers::{builtin_order_index, merge_builtin_providers};
 use crate::proxy::AppState;
@@ -1543,12 +1542,6 @@ async fn api_save_provider(
         return save_error(message);
     }
 
-    {
-        let mut map = state.probe_states.lock().unwrap();
-        map.entry(pid.clone())
-            .or_insert_with(ProviderProbeState::default);
-    }
-
     if state.config_snapshot().automatic_catalogs {
         let st_clone = state.clone();
         let pid_clone = pid.clone();
@@ -1635,10 +1628,6 @@ async fn api_delete_provider(
     });
     if let Err(message) = saved {
         return save_error(message);
-    }
-    state.balances.forget(&pid);
-    if let Ok(mut m) = state.probe_states.lock() {
-        m.remove(&pid);
     }
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }

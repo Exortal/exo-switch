@@ -2,12 +2,11 @@ use crate::config::{normalize_base_url, ProviderEntry};
 use crate::proxy::{apply_provider_headers, AppState};
 use crate::wiring::read_codex_root_value;
 use chrono::Local;
-use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -79,6 +78,9 @@ fn parse_sorted_models(body: &str) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
 
     if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if crate::proxy::streams::failed(&val) {
+            return raw_list;
+        }
         let items = val
             .get("data")
             .and_then(|v| v.as_array())
@@ -95,19 +97,6 @@ fn parse_sorted_models(body: &str) -> Vec<String> {
                     if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
                         raw_list.push(clean.to_string());
                     }
-                }
-            }
-        }
-    }
-
-    if raw_list.is_empty() {
-        static ID_RE: OnceLock<Regex> = OnceLock::new();
-        let re = ID_RE.get_or_init(|| Regex::new(r#""id"\s*:\s*"([^"]+)""#).unwrap());
-        for caps in re.captures_iter(body) {
-            if let Some(m) = caps.get(1) {
-                let clean = m.as_str().trim();
-                if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
-                    raw_list.push(clean.to_string());
                 }
             }
         }
@@ -662,7 +651,9 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     let now_str = || Local::now().format("%H:%M:%S").to_string();
 
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.state = "scanning".to_string();
         st.status_label = "SCANNING".to_string();
@@ -671,7 +662,9 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     push_probe_state(&state, &pid);
 
     let Some(api_key) = entry.relay_key() else {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.state = "nokey".to_string();
         st.status_label = "NO KEY".to_string();
@@ -698,7 +691,9 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
             models.retain(|id| !crate::anti_luna::blocked(id, &cfg.blocked_models));
             if !models.is_empty() {
                 let count = models.len();
-                let mut map = state.probe_states.lock().unwrap();
+                let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                    return;
+                };
                 let st = map.entry(pid.clone()).or_default();
                 st.state = "online".to_string();
                 st.status_label = "CATALOG OK".to_string();
@@ -716,112 +711,27 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         }
     }
 
-    // Fallback probe on /responses
-    let mut fallback_note = String::new();
-    if !entry.stealth_mode
-        && matches!(
-            m_res.code,
-            200 | 400 | 403 | 404 | 405 | 500 | 502 | 503 | 504
-        )
-    {
-        let pref = if !entry.default_model.is_empty() {
-            entry.default_model.clone()
-        } else {
-            read_codex_root_value("model", "gpt-6.3-astra")
-        };
-        let mut cands = fallback_candidates(&pref);
-        cands.retain(|m| !crate::anti_luna::blocked(m, &cfg.blocked_models));
-        let mut hit: Option<ModelProbeResult> = None;
-        let mut last_probe: Option<ModelProbeResult> = None;
-
-        for cand in cands.iter().take(3) {
-            let pr = test_single_model_raw(&state.client, &entry, api_key, cand).await;
-            let st_s = pr.state.clone();
-            last_probe = Some(pr.clone());
-            if st_s == "ok" || st_s == "mismatch" {
-                hit = Some(pr);
-                break;
-            }
-            if matches!(st_s.as_str(), "auth401" | "netfail" | "ratelimit") {
-                break;
-            }
-        }
-
-        if let Some(h) = hit {
-            let cat_err = if m_res.code > 0 {
-                format!("HTTP {}", m_res.code)
-            } else {
-                "unavailable".to_string()
-            };
-            let mut map = state.probe_states.lock().unwrap();
-            let st = map.entry(pid.clone()).or_default();
-            st.state = if h.state == "mismatch" {
-                "degraded".to_string()
-            } else {
-                "online".to_string()
-            };
-            st.status_label = if h.state == "mismatch" {
-                "SWAP LIVE".to_string()
-            } else {
-                "LIVE".to_string()
-            };
-            st.latency_ms = h.ms;
-            st.models = cands;
-            st.detail = format!(
-                "/models returned {}, but the model responded ({}ms) on '{}'.",
-                cat_err, h.ms, h.model
-            );
-            st.model_results.insert(h.model.clone(), h);
-            st.checked_at = now_str();
-            drop(map);
-            push_probe_state(&state, &pid);
-            return;
-        }
-
-        if let Some(lp) = last_probe {
-            if lp.state == "ratelimit" {
-                let mut map = state.probe_states.lock().unwrap();
-                let st = map.entry(pid.clone()).or_default();
-                st.state = "ratelimit".to_string();
-                st.status_label = "LIMIT 429".to_string();
-                st.latency_ms = lp.ms;
-                st.models = cands;
-                st.detail = format!(
-                    "/models returned HTTP {}, the model test returned 429: {}",
-                    m_res.code, lp.detail
-                );
-                st.model_results.insert(lp.model.clone(), lp);
-                st.checked_at = now_str();
-                drop(map);
-                push_probe_state(&state, &pid);
-                return;
-            }
-            fallback_note = format!(" | model test ({}): {}", lp.model, lp.detail);
-        }
-    }
-
+    // Catalog consent is for GET only, including when a gateway omits
+    // /models. Test All Models has its own explicit fallback candidates.
     let (st_name, lbl, det) = if m_res.ok {
         if is_html {
             (
                 "offline",
                 "HTML 200".to_string(),
-                format!(
-                    "GET /models returned HTML instead of JSON.{}",
-                    fallback_note
-                ),
+                "GET /models returned HTML instead of JSON.".to_owned(),
             )
         } else {
             (
                 "degraded",
                 "0 MODELS".to_string(),
-                format!("GET /models returned 0 models.{}", fallback_note),
+                "No models listed. Use Test All Models for a live test (may use quota).".to_owned(),
             )
         }
     } else if m_res.code == 401 || m_res.code == 403 {
         (
             "auth",
             format!("AUTH {}", m_res.code),
-            format!("Auth {}: {}{}", m_res.code, m_res.error, fallback_note),
+            format!("Auth {}: {}", m_res.code, m_res.error),
         )
     } else if m_res.code == 429 {
         (
@@ -833,21 +743,20 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         (
             "offline",
             format!("HTTP {}", m_res.code),
-            format!(
-                "GET /models HTTP {}: {}{}",
-                m_res.code, m_res.error, fallback_note
-            ),
+            format!("GET /models HTTP {}: {}", m_res.code, m_res.error),
         )
     } else {
         (
             "offline",
             "OFFLINE".to_string(),
-            format!("Network error: {}{}", m_res.error, fallback_note),
+            format!("Network error: {}", m_res.error),
         )
     };
 
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.state = st_name.to_string();
         st.status_label = lbl;
@@ -859,18 +768,34 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     push_probe_state(&state, &pid);
 }
 
+fn record_test(st: &mut ProviderProbeState, model: String, result: ModelProbeResult) {
+    if result.ms > 0 {
+        st.latency_ms = result.ms;
+    }
+    if result.state == "ok" {
+        st.state = "online".into();
+        st.status_label = "LIVE".into();
+        st.detail.clone_from(&result.detail);
+    }
+    st.checked_at = Local::now().format("%H:%M:%S").to_string();
+    st.model_results.insert(model, result);
+}
+
 pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
-    if crate::anti_luna::blocked(&model, &state.config_snapshot().blocked_models) {
+    let cfg = state.config_snapshot();
+    if crate::anti_luna::blocked(&model, &cfg.blocked_models) {
         return;
     }
-    let entry = state.config_snapshot().providers.get(&pid).cloned();
+    let entry = cfg.providers.get(&pid).cloned();
     let Some(entry) = entry else { return };
     let Some(api_key) = entry.relay_key() else {
         return;
     };
 
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.model_results.insert(
             model.clone(),
@@ -890,13 +815,11 @@ pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
 
     let res = test_single_model_raw(&state.client, &entry, api_key, &model).await;
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
-        if res.ms > 0 {
-            st.latency_ms = res.ms;
-        }
-        st.checked_at = Local::now().format("%H:%M:%S").to_string();
-        st.model_results.insert(model, res);
+        record_test(st, model, res);
     }
     push_probe_state(&state, &pid);
 }
@@ -914,6 +837,7 @@ pub async fn test_provider_models_for_harness(
     run_id: u64,
     harness_kind: Option<&str>,
 ) {
+    let _batch = BatchMember(&state, run_id);
     let _permit = state.probe_sem.clone().acquire_owned().await.ok();
 
     if let Ok(mut set) = state.provider_cancel.lock() {
@@ -922,17 +846,17 @@ pub async fn test_provider_models_for_harness(
 
     let cfg = state.config_snapshot();
     let Some(entry) = cfg.providers.get(&pid).cloned() else {
-        finish_batch_member(&state, run_id);
         return;
     };
     if cfg.sessions.slots(&pid, &entry).is_some() {
-        finish_batch_member(&state, run_id);
         return;
     }
 
     let Some(api_key) = entry.relay_key() else {
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
             st.state = "nokey".to_string();
             st.status_label = "NO KEY".to_string();
@@ -941,12 +865,14 @@ pub async fn test_provider_models_for_harness(
             st.checked_at = Local::now().format("%H:%M:%S").to_string();
         }
         push_probe_state(&state, &pid);
-        finish_batch_member(&state, run_id);
+
         return;
     };
 
     let mut models_to_test = {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.testing = true;
         st.test_aborted.clear();
@@ -963,22 +889,29 @@ pub async fn test_provider_models_for_harness(
         let m_res =
             invoke_relay_request(&state.client, &entry, &url, api_key, None, false, 0).await;
         if is_cancelled(&state, &pid, run_id) {
-            mark_provider_done(&state, &pid, "Cancelled");
-            finish_batch_member(&state, run_id);
+            mark_provider_done(&state, &cfg, &pid, "Cancelled");
+
             return;
         }
         if m_res.ok && !m_res.body.trim_start().to_lowercase().starts_with("<html") {
             models_to_test = parse_sorted_models(&m_res.body);
         }
         if models_to_test.is_empty() {
-            if m_res.code == 401 {
-                mark_provider_done(&state, &pid, &format!("Auth 401: {}", m_res.error));
-                finish_batch_member(&state, run_id);
+            if matches!(m_res.code, 401 | 402 | 429)
+                || (m_res.code == 403 && !m_res.unsupported_endpoint)
+            {
+                mark_provider_done(
+                    &state,
+                    &cfg,
+                    &pid,
+                    &format!("HTTP {}: {}", m_res.code, m_res.error),
+                );
+
                 return;
             }
             if m_res.code == 0 {
-                mark_provider_done(&state, &pid, &format!("Offline: {}", m_res.error));
-                finish_batch_member(&state, run_id);
+                mark_provider_done(&state, &cfg, &pid, &format!("Offline: {}", m_res.error));
+
                 return;
             }
             let pref = if !entry.default_model.is_empty() {
@@ -989,8 +922,11 @@ pub async fn test_provider_models_for_harness(
             models_to_test = fallback_candidates(&pref);
         }
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
+            models_to_test.retain(|id| !crate::anti_luna::blocked(id, &cfg.blocked_models));
             st.models = models_to_test.clone();
             st.latency_ms = m_res.ms;
         }
@@ -1007,7 +943,7 @@ pub async fn test_provider_models_for_harness(
             models_to_test = fam_only;
         }
         // Only clear cached results for the subset we are about to re-test
-        if let Ok(mut map) = state.probe_states.lock() {
+        if let Some(mut map) = state.current_probes(&pid, &cfg) {
             let st = map.entry(pid.clone()).or_default();
             for m in &models_to_test {
                 st.model_results.remove(m);
@@ -1026,7 +962,9 @@ pub async fn test_provider_models_for_harness(
             break;
         }
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
             st.model_results.insert(
                 m.clone(),
@@ -1047,13 +985,11 @@ pub async fn test_provider_models_for_harness(
         let res = test_single_model_raw(&state.client, &entry, api_key, m).await;
         let res_state = res.state.clone();
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
-            if res.ms > 0 {
-                st.latency_ms = res.ms;
-            }
-            st.checked_at = Local::now().format("%H:%M:%S").to_string();
-            st.model_results.insert(m.clone(), res);
+            record_test(st, m.clone(), res);
         }
         push_probe_state(&state, &pid);
 
@@ -1080,16 +1016,22 @@ pub async fn test_provider_models_for_harness(
         }
     }
 
-    mark_provider_done(&state, &pid, &aborted);
-    finish_batch_member(&state, run_id);
+    mark_provider_done(&state, &cfg, &pid, &aborted);
 }
 
-fn mark_provider_done(state: &AppState, pid: &str, aborted: &str) {
+fn mark_provider_done(
+    state: &AppState,
+    cfg: &crate::config::ProxyConfig,
+    pid: &str,
+    aborted: &str,
+) {
     if let Ok(mut set) = state.provider_cancel.lock() {
         set.remove(pid);
     }
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(pid, cfg) else {
+            return;
+        };
         let st = map.entry(pid.to_string()).or_default();
         st.testing = false;
         st.test_aborted = aborted.to_string();
@@ -1098,20 +1040,40 @@ fn mark_provider_done(state: &AppState, pid: &str, aborted: &str) {
     push_probe_state(state, pid);
 }
 
-fn finish_batch_member(state: &AppState, run_id: u64) {
-    if run_id == 0 || state.batch_id.load(Ordering::Relaxed) != run_id {
-        return;
-    }
-    let prev = state.batch_remaining.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        state.batch_running.store(false, Ordering::Relaxed);
-        state.emit_event("batch_done", json!({ "run_id": run_id }));
+// Even a cancelled task or an edit during a test must release its batch slot.
+struct BatchMember<'a>(&'a AppState, u64);
+impl Drop for BatchMember<'_> {
+    fn drop(&mut self) {
+        let BatchMember(state, run_id) = *self;
+        if run_id == 0 || state.batch_id.load(Ordering::Relaxed) != run_id {
+            return;
+        }
+        let prev = state.batch_remaining.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            state.batch_running.store(false, Ordering::Relaxed);
+            state.emit_event("batch_done", json!({ "run_id": run_id }));
+        }
     }
 }
 
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn only_list_models_from_actual_catalog_entries() {
+        for unrelated in [
+            r#"{"error":{"id":"not-a-model"},"data":[{"id":"no"}]}"#,
+            r#"{"id":"request-id","data":[]}"#,
+            r#"{"data":[{"id":"truncated"}"#,
+        ] {
+            assert!(parse_sorted_models(unrelated).is_empty());
+        }
+        assert_eq!(
+            parse_sorted_models(r#"{"models":[{"name":"models/test"}]}"#),
+            ["test"]
+        );
+    }
 
     #[test]
     fn distinguish_real_replies_from_empty_or_interrupted_http_200() {
