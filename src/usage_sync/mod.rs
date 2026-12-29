@@ -296,7 +296,9 @@ fn append_record(path: &Path, line: &[u8], limit: u64) -> std::io::Result<()> {
                 // index. Never silently discard an existing user's history.
                 let legacy = path.with_extension("jsonl.legacy");
                 if legacy.try_exists()? {
-                    return Err(std::io::Error::other("Archive the previous legacy usage log first"));
+                    return Err(std::io::Error::other(
+                        "Archive the previous legacy usage log first",
+                    ));
                 }
                 fs::rename(path, legacy)?;
             } else {

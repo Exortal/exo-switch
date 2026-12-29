@@ -2542,7 +2542,7 @@ async fn forward_routed(
     uri: Uri,
     headers: HeaderMap,
     mut body_bytes: Bytes,
-    pending: &mut Option<String>,
+    pending: &mut Option<(String, String)>,
 ) -> Response {
     if !state.enabled.load(Ordering::Relaxed) {
         return (
@@ -2791,10 +2791,10 @@ async fn forward_routed(
             &headers,
             &body_bytes,
         ) {
-            if let Some(hit) = crate::external_cache::lookup(&state, &cfg_snap, &key) {
+            if let Some(hit) = crate::external_cache::lookup(&state, &cfg_snap, &key).await {
                 return hit;
             }
-            *pending = Some(key);
+            *pending = Some((key, cfg_snap.external_cache_dir.clone()));
         }
     }
 

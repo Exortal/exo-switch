@@ -334,8 +334,7 @@ pub struct ProxyConfig {
     /// Opt-in exact-response cache outside the provider process.
     #[serde(default)]
     pub external_cache_enabled: bool,
-    /// Cache directory. Empty uses `~/ExoProxy/external-cache`; relative paths
-    /// are resolved against `~/ExoProxy`.
+    /// Optional bucket name inside ~/ExoProxy/external-cache. Never a path.
     #[serde(default)]
     pub external_cache_dir: String,
     #[serde(default = "default_external_cache_ttl")]

@@ -5,10 +5,13 @@ requests. It saves upstream cost when the same provider route, request body and
 relevant headers are sent again within the configured TTL. It is not a
 semantic cache and does not extend a provider's native prompt cache.
 
-Enable it in **Settings → Caching → External Cache**. Leave the directory blank to
-use `~/ExoProxy/external-cache`; a relative directory is resolved from
-`~/ExoProxy`, and an absolute path is honored for a separate drive or shared
-local folder.
+Enable **Keep answers on this computer** in **Settings → Caching**. Leave
+**Cache name** blank to use `~/ExoProxy/external-cache`, or name a private
+subfolder there (up to 64 ASCII letters, digits, hyphens or underscores).
+Absolute paths, traversal, reserved device names, links and junctions are not
+supported. Old path settings stop cache access until changed; old entries
+outside this folder are not moved or deleted. A previous single-component
+folder name now refers to a subfolder under the new root.
 
 ## What is cached
 
@@ -56,11 +59,10 @@ are still delivered normally.
 | `GET /_api/cache/status` | Directory, entry count, bytes, TTL/entry limits and hit/miss/write counters. |
 | `POST /_api/cache/clear` | Remove generated cache files without deleting unrelated files in the directory. |
 
-`GET /_api/cache/status` is local read-only. `POST /_api/cache/clear` requires
-`X-Exo-Editor: 1`; the dashboard uses both behind the **Refresh status** and
-**Clear cache** buttons. Clearing removes entries with a recognized metadata
-record and a 64-digit hexadecimal key. It leaves unrelated files, orphaned
-bodies and unrecognized metadata alone. Use a private, dedicated directory.
+Both routes require the paired dashboard session. Clearing removes entries
+from the selected folder with a recognized metadata record and a 64-digit
+hexadecimal key. It leaves unrelated files, orphaned bodies and unrecognized
+metadata alone. Keep each folder private.
 
 ## Limitations
 

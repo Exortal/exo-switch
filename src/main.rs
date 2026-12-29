@@ -1021,6 +1021,7 @@ async fn api_settings(
             cfg.external_cache_enabled = v;
         }
         if let Some(dir) = req.external_cache_dir {
+            external_cache::validate_namespace(&dir)?;
             cfg.external_cache_dir = dir.trim().to_string();
         }
         if let Some(v) = req.external_cache_ttl_seconds {
