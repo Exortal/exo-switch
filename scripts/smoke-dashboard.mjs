@@ -405,6 +405,13 @@ try {
   assert.deepEqual(await evaluate("Batch.ids()"), ['mock']);
   await evaluate("(async()=>{Batch.leave();openDrawer();await Presets.open();[...document.querySelectorAll('#presetList button')].find(b=>b.textContent==='Local sub2api').click()})()");
   assert.equal(await evaluate("byId('fUrl').value"),'http://127.0.0.1:8080/v1');
+  assert.deepEqual(await evaluate(`(() => {
+    KeyList.load(['synthetic-key']);
+    Presets.apply(Presets.all.find(p=>p.id==='ollama'));
+    const key = byId('fKeys').value;
+    Presets.apply(Presets.all.find(p=>p.id==='gemini'));
+    return [key,byId('fUrl').value,byId('fProtocol').value];
+  })()`), ['', 'https://generativelanguage.googleapis.com/v1beta','gemini']);
   await evaluate("[...document.querySelectorAll('#presetList button')].find(b=>b.textContent==='Local web2api').click()");
   assert.equal(await evaluate("byId('fUrl').value"),'http://127.0.0.1:8081/v1');
   assert.equal(await evaluate("byId('fProtocol').value"),'chat_completions');

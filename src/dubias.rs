@@ -401,6 +401,7 @@ enum Api {
     Responses,
     Chat,
     Messages,
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
@@ -412,7 +413,7 @@ struct Usage {
 }
 
 impl Usage {
-    /// Takes whichever counts this piece holds; the three API styles name them differently.
+    /// Takes whichever counts this piece holds; the four API styles name them differently.
     fn read(&mut self, u: &Value) {
         let n = |v: &Value| v.as_u64().filter(|n| *n > 0);
         self.input = n(&u["input_tokens"])
@@ -471,6 +472,7 @@ fn styles(pid: &str, entry: &ProviderEntry, model: &str) -> Vec<Api> {
         "responses" => vec![Api::Responses],
         "chat_completions" => vec![Api::Chat],
         "anthropic" => vec![Api::Messages],
+        _ if crate::wire::native_path("models", entry) => vec![Api::Gemini],
         _ if base.contains("anthropic.com") || base.contains("routixai") => {
             vec![Api::Messages, Api::Chat, Api::Responses]
         }
@@ -601,6 +603,11 @@ async fn ask_as(
     let base = normalize_base_url(&entry.base_url);
     let messages = json!([{ "role": "user", "content": prompt }]);
     let (path, mut body) = match api {
+        Api::Gemini => (
+            "",
+            json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],
+                "generationConfig":{"maxOutputTokens":max}}),
+        ),
         Api::Responses => (
             "responses",
             json!({ "model": model, "input": messages, "stream": true, "store": false }),
@@ -633,17 +640,22 @@ async fn ask_as(
                 body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
                 body["output_config"] = json!({ "effort": effort });
             }
-            Api::Messages => {}
+            Api::Gemini if !effort.is_empty() => {
+                let mut config = crate::wire::gemini::thinking_config(model, effort);
+                config["thinkingConfig"]["includeThoughts"] = json!(true);
+                body["generationConfig"]["thinkingConfig"] = config["thinkingConfig"].take();
+            }
+            Api::Messages | Api::Gemini => {}
         }
     }
-    let headers = crate::probe::relay_headers(entry, &format!("{base}/{path}"), key, true);
+    let url = if api == Api::Gemini {
+        crate::wire::gemini::generate_url(&base, model, true)
+    } else {
+        format!("{base}/{path}")
+    };
+    let headers = crate::probe::relay_headers(entry, &url, key, true);
     let began = Instant::now();
-    let send = state
-        .client
-        .post(format!("{base}/{path}"))
-        .headers(headers)
-        .json(&body)
-        .send();
+    let send = state.client.post(url).headers(headers).json(&body).send();
     let res = tokio::select! {
         _ = stop.changed() => return Err(Fail::Stopped),
         r = tokio::time::timeout(FIRST_BYTE, send) => match r {
@@ -654,11 +666,14 @@ async fn ask_as(
     };
     let code = res.status().as_u16();
     if !res.status().is_success() {
-        let text = tokio::time::timeout(Duration::from_secs(20), res.text())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let text = tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::probe::bounded_text(res, 64 * 1024),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
         let said = serde_json::from_str::<Value>(&text)
             .ok()
             .and_then(|v| error_text(&v))
@@ -700,13 +715,20 @@ async fn ask_as(
         if out.first_ms == 0 {
             out.first_ms = began.elapsed().as_millis().max(1) as u64;
         }
-        if !sse && whole.len() < 8 << 20 {
+        const MAX_REPLY: usize = 8 << 20;
+        if !sse {
+            if whole.len().saturating_add(chunk.len()) > MAX_REPLY {
+                return Err(Fail::Final("The comparison reply exceeded 8 MiB.".into()));
+            }
             whole.extend_from_slice(&chunk);
         }
         // Lines are cut as bytes, so a character split across chunks stays whole.
         let before = out.text.len() + out.thinking.len();
         for &b in chunk.iter() {
             if b != b'\n' {
+                if line.len() >= MAX_REPLY {
+                    return Err(Fail::Final("The comparison event exceeded 8 MiB.".into()));
+                }
                 line.push(b);
                 continue;
             }
@@ -714,7 +736,11 @@ async fn ask_as(
             line.clear();
             if let Some(data) = text.trim_end().strip_prefix("data:") {
                 sse = true;
+                whole.clear();
                 event(api, data.trim(), &mut out).map_err(Fail::Style)?;
+                if out.text.len().saturating_add(out.thinking.len()) > MAX_REPLY {
+                    return Err(Fail::Final("The comparison reply exceeded 8 MiB.".into()));
+                }
             }
         }
         if out.text.len() + out.thinking.len() > before {
@@ -735,13 +761,17 @@ async fn ask_as(
         if let Some(e) = error_text(&v) {
             return Err(Fail::Style(e));
         }
-        out.reported = v["model"].as_str().unwrap_or_default().to_string();
-        out.text = whole_text(&v);
-        out.thinking = v["choices"][0]["message"]["reasoning_content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        out.usage.read(&v["usage"]);
+        if api == Api::Gemini {
+            gemini_piece(&v, &mut out);
+        } else {
+            out.reported = v["model"].as_str().unwrap_or_default().to_string();
+            out.text = whole_text(&v);
+            out.thinking = v["choices"][0]["message"]["reasoning_content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            out.usage.read(&v["usage"]);
+        }
         on_text(&out);
     }
     if out.text.trim().is_empty() {
@@ -784,6 +814,28 @@ fn whole_text(v: &Value) -> String {
     join(&v["content"])
 }
 
+fn gemini_piece(v: &Value, out: &mut Reply) {
+    if let Some(model) = v["modelVersion"].as_str() {
+        out.reported = model.to_owned();
+    }
+    let first = &v["candidates"][0];
+    for part in first["content"]["parts"].as_array().into_iter().flatten() {
+        if let Some(text) = part["text"].as_str() {
+            if part["thought"] == true {
+                out.thinking.push_str(text);
+            } else {
+                out.text.push_str(text);
+            }
+        }
+    }
+    let usage = &v["usageMetadata"];
+    let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
+    out.usage.input = out.usage.input.max(tokens("promptTokenCount"));
+    out.usage.output = out.usage.output.max(tokens("candidatesTokenCount"));
+    out.usage.thinking = out.usage.thinking.max(tokens("thoughtsTokenCount"));
+    out.done |= first["finishReason"].is_string();
+}
+
 /// Reads one stream event into the reply.
 fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
     if data == "[DONE]" {
@@ -806,6 +858,7 @@ fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
             .map(String::from)
     };
     match api {
+        Api::Gemini => gemini_piece(&v, out),
         Api::Responses => {
             if let Some(m) = name(&v["response"]) {
                 out.reported = m;
@@ -1906,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_all_three_streams() {
+    fn reads_all_four_streams() {
         let run = |api, lines: &[&str]| {
             let mut r = Reply::default();
             lines.iter().for_each(|l| event(api, l, &mut r).unwrap());
@@ -1945,6 +1998,23 @@ mod tests {
                 ]
             ),
             want
+        );
+        let mut gemini = Reply::default();
+        for part in [
+            r#"{"modelVersion":"m","candidates":[{"content":{"parts":[{"text":"note","thought":true},{"text":"1, "}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"2"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":2}}"#,
+        ] {
+            event(Api::Gemini, part, &mut gemini).unwrap();
+        }
+        assert_eq!((gemini.text, gemini.reported, gemini.done), want);
+        assert_eq!(gemini.thinking, "note");
+        assert_eq!(
+            gemini.usage,
+            Usage {
+                input: 10,
+                output: 4,
+                thinking: 2
+            }
         );
         let mut r = Reply::default();
         for l in [

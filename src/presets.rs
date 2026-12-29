@@ -55,6 +55,38 @@ pub mod tests {
     }
 
     #[test]
+    fn native_and_compatibility_paths_match_the_service() {
+        let list = all();
+        for (id, base, protocol) in [
+            (
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini",
+            ),
+            (
+                "deepseek",
+                "https://api.deepseek.com/v1",
+                "chat_completions",
+            ),
+            (
+                "deepinfra",
+                "https://api.deepinfra.com/v1/openai",
+                "responses",
+            ),
+            (
+                "vercel",
+                "https://ai-gateway.vercel.sh/codex/v1",
+                "responses",
+            ),
+            ("llamacpp", "http://127.0.0.1:9931/v1", "responses"),
+        ] {
+            let item = list.iter().find(|p| p.id == id).unwrap();
+            assert_eq!(item.base_url, base);
+            assert_eq!(item.protocol, protocol);
+        }
+    }
+
+    #[test]
     fn every_preset_is_complete_and_safe() {
         for p in all() {
             let local = p.group == "On this PC";
@@ -74,7 +106,8 @@ pub mod tests {
             assert!(
                 ["Model makers", "Coding plans", "Hosts", "On this PC"].contains(&p.group.as_str())
             );
-            assert!(["responses", "chat_completions", "anthropic"].contains(&p.protocol.as_str()));
+            assert!(["responses", "chat_completions", "anthropic", "gemini"]
+                .contains(&p.protocol.as_str()));
             assert_eq!(p.model.trim(), p.model, "{}", p.id);
             // Its own variable, so saving can't replace a key another program uses.
             assert!(p.env_key.starts_with("EXO_"), "{}", p.id);

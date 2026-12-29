@@ -69,42 +69,35 @@ fn is_cancelled(state: &AppState, pid: &str, run_id: u64) -> bool {
     false
 }
 
-fn extract_error_snippet(body: &str, fallback: &str) -> String {
-    let trimmed = body.trim();
-    if !trimmed.is_empty() {
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(m) = v
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-            {
-                return collapse_ws(m);
-            }
-            if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
-                return collapse_ws(m);
-            }
+// These are diagnostic requests, not inference streaming. Limit even a
+// chunked, compressed answer before allocating an unbounded body.
+pub(crate) async fn bounded_text(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<String, &'static str> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "Incomplete provider reply.")?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err("The provider reply exceeded the size limit.");
         }
-        static TAG_RE: OnceLock<Regex> = OnceLock::new();
-        let re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
-        let flat = collapse_ws(&re.replace_all(trimmed, " "));
-        if !flat.is_empty() {
-            // Safe UTF-8 char-boundary truncation (prevents panic on CJK/multibyte error bodies)
-            if flat.chars().count() > 180 {
-                let prefix: String = flat.chars().take(180).collect();
-                return format!("{}...", prefix);
-            }
-            return flat;
-        }
+        body.extend_from_slice(&chunk);
     }
-    if !fallback.trim().is_empty() {
-        fallback.trim().to_string()
-    } else {
-        "Unknown error".to_string()
-    }
+    String::from_utf8(body).map_err(|_| "The provider reply is not UTF-8.")
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+fn diagnostic(code: u16) -> &'static str {
+    match code {
+        401 | 403 => "Check credentials and model access.",
+        402 => "Check the account balance.",
+        404 | 405 | 415 => "Check the provider address, protocol and model.",
+        429 => "Try again after the rate limit resets.",
+        500..=599 => "The provider is unavailable.",
+        _ => "The provider rejected the request.",
+    }
 }
 
 fn parse_sorted_models(body: &str) -> Vec<String> {
@@ -344,12 +337,17 @@ async fn invoke_relay_request(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let ok = resp.status().is_success();
-                let body = if stream_mode && ok {
+                let body = if !ok {
+                    // Providers sometimes echo submitted credentials in errors.
+                    // Expose an actionable status, never the upstream error body.
+                    Err(diagnostic(code))
+                } else if stream_mode {
                     let mut acc = String::new();
                     let mut stream = resp.bytes_stream();
                     while let Some(chunk_res) = stream.next().await {
                         if let Ok(chunk) = chunk_res {
-                            acc.push_str(&String::from_utf8_lossy(&chunk));
+                            let end = chunk.len().min(32768usize.saturating_sub(acc.len()));
+                            acc.push_str(&String::from_utf8_lossy(&chunk[..end]));
                             if acc.contains("response.output_text.delta")
                                 || acc.contains("response.completed")
                                 || acc.contains("response.done")
@@ -365,20 +363,16 @@ async fn invoke_relay_request(
                             break;
                         }
                     }
-                    acc
+                    Ok(acc)
                 } else {
-                    resp.text().await.unwrap_or_default()
+                    bounded_text(resp, 4 << 20).await
                 };
                 RelayRes {
-                    ok,
+                    ok: ok && body.is_ok(),
                     code,
-                    body,
+                    error: body.as_ref().err().copied().unwrap_or("").into(),
+                    body: body.unwrap_or_default(),
                     ms: t0.elapsed().as_millis() as u64,
-                    error: if ok {
-                        String::new()
-                    } else {
-                        format!("HTTP {}", code)
-                    },
                 }
             }
             Err(e) => RelayRes {
@@ -386,7 +380,7 @@ async fn invoke_relay_request(
                 code: 0,
                 body: String::new(),
                 ms: t0.elapsed().as_millis() as u64,
-                error: e.to_string(),
+                error: e.without_url().to_string(),
             },
         };
 
@@ -595,16 +589,11 @@ pub async fn test_single_model_raw(
                 || trimmed.contains("\"type\": \"error\"")
                 || trimmed.contains("\"status\":\"failed\"")
             {
-                api_err =
-                    extract_error_snippet(trimmed, "Stream returned response.failed/error event.");
+                api_err = "Stream returned a failure event.".into();
             } else if trimmed.starts_with('{') {
                 if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(e) = v.get("error").filter(|x| !x.is_null()) {
-                        api_err = e
-                            .get("message")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| e.to_string());
+                    if !v["error"].is_null() {
+                        api_err = "The provider returned an API error.".into();
                     }
                     if let Some(sm) = v
                         .get("model")
@@ -660,21 +649,14 @@ pub async fn test_single_model_raw(
     } else if r.code == 401 {
         state = "auth401".to_string();
         tag = "401".to_string();
-        detail = format!("Auth 401: {}", extract_error_snippet(&r.body, &r.error));
+        detail = format!("Auth 401: {}", r.error);
     } else if r.code == 429 {
         state = "ratelimit".to_string();
         tag = "429".to_string();
-        detail = format!(
-            "Rate limit 429: {}",
-            extract_error_snippet(&r.body, &r.error)
-        );
+        detail = format!("Rate limit 429: {}", r.error);
     } else if r.code > 0 {
         tag = r.code.to_string();
-        detail = format!(
-            "HTTP {}: {}",
-            r.code,
-            extract_error_snippet(&r.body, &r.error)
-        );
+        detail = format!("HTTP {}: {}", r.code, r.error);
     } else {
         state = "netfail".to_string();
         tag = "NET".to_string();
@@ -772,7 +754,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
                 st.latency_ms = m_res.ms;
                 st.models = models;
                 st.detail = format!(
-                    "Catalog fetched: {} models listed in {}ms. Run 'Test All Models' to verify each on /responses.",
+                    "Catalog fetched: {} models listed in {}ms. Run 'Test All Models' to verify each model.",
                     count, m_res.ms
                 );
                 st.checked_at = now_str();
@@ -835,7 +817,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
             st.latency_ms = h.ms;
             st.models = cands;
             st.detail = format!(
-                "/models returned {}, but Codex POST /responses is LIVE ({}ms) on '{}'.",
+                "/models returned {}, but the model responded ({}ms) on '{}'.",
                 cat_err, h.ms, h.model
             );
             st.model_results.insert(h.model.clone(), h);
@@ -854,7 +836,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
                 st.latency_ms = lp.ms;
                 st.models = cands;
                 st.detail = format!(
-                    "/models returned HTTP {}, POST /responses returned 429: {}",
+                    "/models returned HTTP {}, the model test returned 429: {}",
                     m_res.code, lp.detail
                 );
                 st.model_results.insert(lp.model.clone(), lp);
@@ -863,7 +845,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
                 push_probe_state(&state, &pid);
                 return;
             }
-            fallback_note = format!(" | /responses ({}): {}", lp.model, lp.detail);
+            fallback_note = format!(" | model test ({}): {}", lp.model, lp.detail);
         }
     }
 
@@ -888,21 +870,13 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         (
             "auth",
             format!("AUTH {}", m_res.code),
-            format!(
-                "Auth {}: {}{}",
-                m_res.code,
-                extract_error_snippet(&m_res.body, &m_res.error),
-                fallback_note
-            ),
+            format!("Auth {}: {}{}", m_res.code, m_res.error, fallback_note),
         )
     } else if m_res.code == 429 {
         (
             "ratelimit",
             "LIMIT 429".to_string(),
-            format!(
-                "Rate limited (429): {}",
-                extract_error_snippet(&m_res.body, &m_res.error)
-            ),
+            format!("Rate limited (429): {}", m_res.error),
         )
     } else if m_res.code > 0 {
         (
@@ -910,9 +884,7 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
             format!("HTTP {}", m_res.code),
             format!(
                 "GET /models HTTP {}: {}{}",
-                m_res.code,
-                extract_error_snippet(&m_res.body, &m_res.error),
-                fallback_note
+                m_res.code, m_res.error, fallback_note
             ),
         )
     } else {
@@ -959,7 +931,7 @@ pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
                 ms: 0,
                 served: String::new(),
                 mismatch: false,
-                detail: format!("Probing {} on POST /v1/responses...", model),
+                detail: format!("Testing {}...", model),
             },
         );
     }
@@ -1059,14 +1031,7 @@ pub async fn test_provider_models_for_harness(
         }
         if models_to_test.is_empty() {
             if m_res.code == 401 {
-                mark_provider_done(
-                    &state,
-                    &pid,
-                    &format!(
-                        "Auth 401: {}",
-                        extract_error_snippet(&m_res.body, &m_res.error)
-                    ),
-                );
+                mark_provider_done(&state, &pid, &format!("Auth 401: {}", m_res.error));
                 finish_batch_member(&state, run_id);
                 return;
             }

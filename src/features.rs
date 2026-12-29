@@ -11,7 +11,7 @@ use crate::config::{
     ProviderEntry, ProxyConfig,
 };
 use crate::probe::ProviderProbeState;
-use crate::proxy::{apply_provider_headers, ModelUsageRecord};
+use crate::proxy::ModelUsageRecord;
 use crate::wire::signatures;
 use bytes::Bytes;
 use regex::Regex;
@@ -2043,36 +2043,34 @@ pub async fn verify_model_identity(
     };
 
     let base = normalize_base_url(&entry.base_url);
-    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-    let mut hdrs = reqwest::header::HeaderMap::new();
-    if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_any_ua()) {
-        hdrs.insert(reqwest::header::USER_AGENT, uv);
-    }
-    if !key.is_empty() {
-        if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key)) {
-            hdrs.insert(reqwest::header::AUTHORIZATION, v);
-        }
-    }
-    hdrs.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    apply_provider_headers(&mut hdrs, entry, &base);
-
-    let chat_payload = json!({
-        "model": model,
-        "messages": [
-            { "role": "user", "content": "Reply with exactly: OK" }
-        ],
-        "max_tokens": 16,
-        "temperature": 0
-    });
-
+    let question = "Reply with exactly: OK";
+    let messages = json!([{"role":"user","content":question}]);
+    let response_body =
+        json!({"model":model,"input":question,"max_output_tokens":16,"store":false});
+    let (url, payload) = if crate::wire::native_path("models", entry) {
+        (
+            crate::wire::gemini::generate_url(&base, model, false),
+            json!({"contents":[{"parts":[{"text":question}]}],"generationConfig":{"maxOutputTokens":16}}),
+        )
+    } else if crate::wire::native_path("messages", entry) {
+        (
+            format!("{base}/messages"),
+            json!({"model":model,"messages":messages,"max_tokens":16}),
+        )
+    } else if entry.protocol == "responses" {
+        (format!("{base}/responses"), response_body.clone())
+    } else {
+        (
+            format!("{base}/chat/completions"),
+            json!({"model":model,"messages":messages,"max_tokens":16}),
+        )
+    };
+    let hdrs = crate::probe::relay_headers(entry, &url, key, false);
     let mut t0 = Instant::now();
     let mut resp = match client
         .post(&url)
         .headers(hdrs.clone())
-        .json(&chat_payload)
+        .json(&payload)
         .timeout(Duration::from_secs(18))
         .send()
         .await
@@ -2085,7 +2083,7 @@ pub async fn verify_model_identity(
                 reported_model: String::new(),
                 fingerprint: String::new(),
                 ttft_ms: t0.elapsed().as_millis() as u64,
-                detail: format!("Request failed: {}", e),
+                detail: format!("Request failed: {}", e.without_url()),
             };
         }
     };
@@ -2093,18 +2091,17 @@ pub async fn verify_model_identity(
     let mut status = resp.status();
 
     // Auto-fallback to /responses for Responses-only Codex/Astra relays
-    if matches!(status.as_u16(), 400 | 404 | 405) {
-        let resp_url = format!("{}/responses", base.trim_end_matches('/'));
-        let resp_payload = json!({
-            "model": model,
-            "input": "Reply with exactly: OK",
-            "max_output_tokens": 16
-        });
+    if entry.protocol == "auto"
+        && !entry.stealth_mode
+        && url.ends_with("/chat/completions")
+        && matches!(status.as_u16(), 404 | 405 | 415)
+    {
+        let resp_url = format!("{base}/responses");
         t0 = Instant::now();
         if let Ok(r2) = client
             .post(&resp_url)
             .headers(hdrs)
-            .json(&resp_payload)
+            .json(&response_body)
             .timeout(Duration::from_secs(18))
             .send()
             .await
@@ -2122,7 +2119,6 @@ pub async fn verify_model_identity(
         .unwrap_or("")
         .to_string();
 
-    let body = resp.bytes().await.unwrap_or_default();
     if !status.is_success() {
         return IdentityCheckResult {
             verdict: "error".into(),
@@ -2134,7 +2130,10 @@ pub async fn verify_model_identity(
         };
     }
 
-    let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let body = crate::probe::bounded_text(resp, 1 << 20)
+        .await
+        .unwrap_or_default();
+    let val: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let reported = extract_model_from_value(&val)
         .filter(|s| !s.is_empty())
         .unwrap_or(hdr_model);
@@ -2143,6 +2142,17 @@ pub async fn verify_model_identity(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    if !val.is_object() || !val["error"].is_null() || reported.trim().is_empty() {
+        return IdentityCheckResult {
+            verdict: "unverified".into(),
+            requested_model: model.into(),
+            reported_model: String::new(),
+            fingerprint: String::new(),
+            ttft_ms,
+            detail: "No usable model identity was reported.".into(),
+        };
+    }
 
     if is_luna_model(&reported) {
         return IdentityCheckResult {
@@ -2160,7 +2170,7 @@ pub async fn verify_model_identity(
 
     let req_norm = norm_model_id(model);
     let rep_norm = norm_model_id(&reported);
-    if !rep_norm.is_empty() && rep_norm != req_norm && !rep_norm.starts_with(&req_norm) {
+    if rep_norm != req_norm && !rep_norm.starts_with(&format!("{req_norm}-")) {
         return IdentityCheckResult {
             verdict: "mismatch".into(),
             requested_model: model.into(),
@@ -2177,15 +2187,11 @@ pub async fn verify_model_identity(
     IdentityCheckResult {
         verdict: "verified".into(),
         requested_model: model.into(),
-        reported_model: if reported.is_empty() {
-            model.into()
-        } else {
-            reported
-        },
+        reported_model: reported,
         fingerprint: fp.clone(),
         ttft_ms,
         detail: format!(
-            "Identity matches ({}ms){}",
+            "Reported model matches ({}ms){}",
             ttft_ms,
             if fp.is_empty() {
                 String::new()

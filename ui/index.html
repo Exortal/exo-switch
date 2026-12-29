@@ -920,7 +920,7 @@
               <button class="btn" id="btnSpeedtest" onclick="Speed.run(selectedPid)" title="Time the primary address and mirrors">Speed test</button>
               <button class="btn" onclick="editSelected()">Edit</button>
               <details class="menu"><summary class="btn">More</summary><div class="menu-pop">
-                <button class="btn" id="btnVerifyId" onclick="verifyIdentitySelected()" title="Check which model really answers">Verify model identity</button>
+                <button class="btn" id="btnVerifyId" onclick="verifyIdentitySelected()" title="Compare the provider’s reported model name. This is not proof of identity.">Check reported model</button>
                 <button class="btn" onclick="setDefaultSelected()">Set as default</button>
                 <button class="btn btn-danger" onclick="deleteSelected()">Remove provider</button>
               </div></details>
@@ -2901,7 +2901,7 @@ async function verifyIdentitySelected() {
     const d = await r.json();
     const ok = d.verdict === 'verified';
     const col = ok ? 'var(--green)' : (d.verdict === 'mismatch' ? 'var(--amber)' : 'var(--red)');
-    const lbl = ok ? 'VERIFIED' : (d.verdict || 'ERROR').toUpperCase();
+    const lbl = ok ? 'NAME MATCH' : (d.verdict || 'ERROR').toUpperCase();
     showToolResult(
       `<span><strong style="color:${col}">[${esc(lbl)}]</strong> ${esc(d.requested_model)} &rarr; ${esc(d.reported_model || '-')}`
       + (d.ttft_ms ? ` · ${d.ttft_ms}ms` : '') + (d.fingerprint ? ` · fp:${esc(d.fingerprint)}` : '')
