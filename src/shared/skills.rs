@@ -28,6 +28,51 @@ pub fn dir_of(app: &str) -> PathBuf {
     app_dir(app).join("skills")
 }
 
+/// Shared files may be opened on Windows even when installed on Linux.
+pub(super) fn safe_component(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(
+        stem.as_str(),
+        "AUX" | "CON" | "CONIN$" | "CONOUT$" | "PRN" | "NUL"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            n.len() == 1 && n.as_bytes()[0].is_ascii_digit() || matches!(n, "¹" | "²" | "³")
+        })
+    });
+    !device
+        && !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '"', '*', '?', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Check every app-owned parent, without following links or Windows junctions.
+/// App-side links to shared skills are intentional and are handled separately.
+pub(super) fn check_storage(path: &Path) -> Result<(), String> {
+    let mut at = data_dir();
+    let error = "Skills require a local, non-linked Exo folder.";
+    let suffix = path.strip_prefix(&at).map_err(|_| error)?;
+    let check = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) if !crate::config::linked(&meta) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        _ => Err(error.to_string()),
+    };
+    check(&at)?;
+    for part in suffix.components() {
+        let Component::Normal(name) = part else {
+            return Err(error.into());
+        };
+        at.push(name);
+        check(&at)?;
+    }
+    Ok(())
+}
+
 /// A single folder name, so nothing outside the skill folders can be reached.
 pub(super) fn check_name(name: &str) -> Result<(), String> {
     let mut parts = Path::new(name).components();
@@ -35,10 +80,7 @@ pub(super) fn check_name(name: &str) -> Result<(), String> {
         (parts.next(), parts.next()),
         (Some(Component::Normal(_)), None)
     );
-    let odd = name.starts_with('.')
-        || name.ends_with(['.', ' '])
-        || name.contains(['/', '\\', ':', '"', '%']);
-    if !single || odd || name.chars().any(char::is_control) {
+    if !single || name.starts_with('.') || name.contains('%') || !safe_component(name) {
         return Err(format!("\"{name}\" isn't a skill's name."));
     }
     Ok(())
@@ -137,13 +179,14 @@ impl Copier {
         for entry in fs::read_dir(from).map_err(problem)? {
             let entry = entry.map_err(problem)?;
             let (path, to) = (entry.path(), to.join(entry.file_name()));
-            let kind = entry.file_type().map_err(problem)?;
-            let about = fs::metadata(&path).map_err(problem)?;
-            if kind.is_dir() {
+            let about = fs::symlink_metadata(&path).map_err(problem)?;
+            if crate::config::linked(&about) {
+                return Err(format!("Exo won't copy a link inside {}.", from.display()));
+            }
+            if about.is_dir() {
                 self.copy(&path, &to)?;
                 continue;
             }
-            // A link to a folder could lead anywhere, or back here.
             if !about.is_file() {
                 continue;
             }
@@ -176,6 +219,7 @@ fn adopt(name: &str) -> Result<(), String> {
 pub(super) fn copy_in(name: &str, from: &Path) -> Result<(), String> {
     check_name(name)?;
     let copy = shared_dir().join(name);
+    check_storage(&copy)?;
     let unfinished = shared_dir().join(format!(".new-{}", uuid::Uuid::new_v4()));
     let done = Copier { files: 0, bytes: 0 }
         .copy(from, &unfinished)
@@ -288,6 +332,8 @@ pub fn delete(name: &str) -> Result<String, String> {
 pub(super) fn set_aside(name: &str) -> Result<PathBuf, String> {
     let copy = shared_dir().join(name);
     let removed = data_dir().join("removed_skills");
+    check_storage(&copy)?;
+    check_storage(&removed)?;
     let to = removed.join(format!(
         "{name}-{}",
         chrono::Local::now().format("%Y%m%d-%H%M%S%3f")

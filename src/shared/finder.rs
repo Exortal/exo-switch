@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -56,6 +57,7 @@ fn kept_path() -> PathBuf {
 
 fn load() -> Result<Kept, String> {
     let path = kept_path();
+    skills::check_storage(&path)?;
     match fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text)
             .map_err(|e| format!("Exo can't read {}: {e}.", path.display())),
@@ -66,6 +68,7 @@ fn load() -> Result<Kept, String> {
 
 /// Call with the lock held, so two changes can't undo each other.
 fn save(kept: &Kept) -> Result<(), String> {
+    skills::check_storage(&kept_path())?;
     let text = serde_json::to_vec_pretty(kept).map_err(|e| e.to_string())?;
     atomic_write_file(&kept_path(), &text)
 }
@@ -201,9 +204,11 @@ pub fn directory_rows(answer: &Value) -> Result<Vec<Value>, String> {
         let item: Listed = serde_json::from_value(item.clone()).ok()?;
         let source = Source::parse(&item.source).ok()?;
         check_name(&item.skill).ok()?;
-        Some(json!({ "name": item.skill, "about": "", "source": source.id(), "path": null,
-            "installs": item.installs, "page": format!("https://skills.sh/{}/{}", source.repo, item.skill),
-            "have": have(&kept, &item.skill, &source.id(), None) }))
+        Some(
+            json!({ "name": item.skill, "about": "", "source": source.id(), "path": null,
+            "installs": item.installs, "page": source.directory_page(&item.skill)?,
+            "have": have(&kept, &item.skill, &source.id(), None) }),
+        )
     });
     Ok(rows.collect())
 }
@@ -217,6 +222,7 @@ pub async fn search(words: &str) -> Result<Value, String> {
         |e: reqwest::Error| format!("Exo couldn't search skills.sh: {}.", e.without_url());
     let client = reqwest::Client::builder()
         .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .user_agent("exo-switch");
     let client = client.build().map_err(problem)?;
@@ -225,12 +231,12 @@ pub async fn search(words: &str) -> Result<Value, String> {
         .query(&[("q", words), ("limit", RESULTS)])
         .send()
         .await;
-    let answer: Value = sent
-        .and_then(|a| a.error_for_status())
-        .map_err(problem)?
-        .json()
+    let answer = sent.and_then(|a| a.error_for_status()).map_err(problem)?;
+    let text = crate::probe::bounded_text(answer, 2 << 20)
         .await
-        .map_err(problem)?;
+        .map_err(|_| "The skills.sh response was incomplete or too large.")?;
+    let answer: Value =
+        serde_json::from_str(&text).map_err(|_| "skills.sh gave an answer Exo can't read.")?;
     let rows = blocking(move || directory_rows(&answer)).await?;
     Ok(json!({ "ok": true, "skills": rows }))
 }
@@ -244,19 +250,29 @@ fn fingerprint(files: &Files) -> String {
 }
 
 /// The files of a skill on this computer, to see whether they were changed here.
-fn local_files(dir: &Path, below: &str, out: &mut Files) -> std::io::Result<()> {
+fn local_files(dir: &Path, below: &str, out: &mut Files, left: &mut u64) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = format!("{below}{}", entry.file_name().to_string_lossy());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            local_files(&entry.path(), &format!("{name}/"), out)?;
-        } else if kind.is_file() {
+        let meta = fs::symlink_metadata(entry.path())?;
+        if crate::config::linked(&meta) || out.len() >= super::archive::MAX_SKILL_FILES {
+            return Err(std::io::Error::other("Cannot compare this skill safely."));
+        }
+        if meta.is_dir() {
+            local_files(&entry.path(), &format!("{name}/"), out, left)?;
+        } else if meta.is_file() {
+            let mut content = Vec::new();
+            fs::File::open(entry.path())?
+                .take(*left + 1)
+                .read_to_end(&mut content)?;
+            *left = left
+                .checked_sub(content.len() as u64)
+                .ok_or_else(|| std::io::Error::other("Skill too large."))?;
             out.insert(
                 name,
                 Item {
                     runs: false,
-                    content: fs::read(entry.path())?,
+                    content,
                 },
             );
         }
@@ -266,16 +282,30 @@ fn local_files(dir: &Path, below: &str, out: &mut Files) -> std::io::Result<()> 
 
 fn changed_here(name: &str, origin: &Origin) -> bool {
     let mut files = Files::new();
-    let read = local_files(&shared_dir().join(name), "", &mut files);
+    let mut left = super::archive::MAX_SKILL_BYTES;
+    let dir = shared_dir().join(name);
+    if skills::check_storage(&dir).is_err() {
+        return true;
+    }
+    let read = local_files(&dir, "", &mut files, &mut left);
     read.is_err() || fingerprint(&files) != origin.hash
 }
 
 fn write_files(dir: &Path, files: &Files) -> Result<(), String> {
     for (name, item) in files {
+        if !name.split('/').all(skills::safe_component) {
+            return Err("Invalid path in the downloaded skill.".into());
+        }
         let path = dir.join(name);
+        skills::check_storage(&path)?;
         let problem = |e: std::io::Error| format!("Exo couldn't save {}: {e}.", path.display());
         fs::create_dir_all(path.parent().expect("a folder")).map_err(problem)?;
-        fs::write(&path, &item.content).map_err(problem)?;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(&item.content))
+            .map_err(problem)?;
         #[cfg(unix)]
         if item.runs {
             use std::os::unix::fs::PermissionsExt;
@@ -291,26 +321,49 @@ fn put(name: &str, files: &Files, origin: Origin) -> Result<(), String> {
         shared_dir().join(name),
         shared_dir().join(format!(".new-{}", uuid::Uuid::new_v4())),
     );
+    skills::check_storage(&copy)?;
+    let mut kept = load()?;
+    if copy.exists()
+        && !kept
+            .installed
+            .get(name)
+            .is_some_and(|old| old.source == origin.source && old.path == origin.path)
+    {
+        return Err(format!(
+            "Another skill or folder called {name} is already here."
+        ));
+    }
+    kept.installed.insert(name.to_string(), origin);
+    fs::create_dir_all(shared_dir())
+        .and_then(|()| fs::create_dir(&unfinished))
+        .map_err(|e| format!("Exo couldn't prepare the shared folder: {e}."))?;
     let done = write_files(&unfinished, files).and_then(|()| {
         let old = copy.exists().then(|| set_aside(name)).transpose()?;
-        fs::rename(&unfinished, &copy).map_err(|e| {
-            let back = old.map(|old| fs::rename(old, &copy));
-            let note = if matches!(back, Some(Err(_))) {
-                " The old copy is in removed_skills."
-            } else {
-                ""
-            };
-            format!("Exo couldn't create {}: {e}.{note}", copy.display())
-        })
+        let publish = fs::rename(&unfinished, &copy)
+            .map_err(|e| format!("Exo couldn't create {}: {e}.", copy.display()))
+            .and_then(|()| {
+                save(&kept).map_err(|e| {
+                    if fs::rename(&copy, &unfinished).is_err() {
+                        return format!("{e} The new copy is still in the shared folder.");
+                    }
+                    e
+                })
+            });
+        if let Err(problem) = publish {
+            if let Some(old) = old {
+                if fs::rename(old, &copy).is_err() {
+                    return Err(format!("{problem} The old copy is in removed_skills."));
+                }
+            }
+            return Err(problem);
+        }
+        Ok(())
     });
     if done.is_err() {
         // Only the half-made copy from just now.
         let _ = fs::remove_dir_all(&unfinished);
     }
-    done?;
-    let mut kept = load()?;
-    kept.installed.insert(name.to_string(), origin);
-    save(&kept)
+    done
 }
 
 /// Finds the skill in the download: by its folder, or by name for skills.sh.
@@ -364,6 +417,7 @@ pub async fn install(
         check_name(&name)?;
         {
             let _guard = one_at_a_time();
+            skills::check_storage(&shared_dir().join(&name))?;
             if is_skill(&shared_dir().join(&name)) {
                 let ours = load()?.installed.get(&name).is_some_and(|o| o.source == origin.source && o.path == origin.path);
                 if !ours {
@@ -386,6 +440,8 @@ pub async fn updates(again: bool) -> Result<Value, String> {
     let kept = blocking(load).await?;
     let mut by_source: BTreeMap<String, Vec<(String, Origin)>> = BTreeMap::new();
     for (name, origin) in kept.installed {
+        check_name(&name)?;
+        skills::check_storage(&shared_dir().join(&name))?;
         if is_skill(&shared_dir().join(&name)) {
             by_source
                 .entry(origin.source.clone())

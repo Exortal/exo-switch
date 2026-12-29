@@ -98,6 +98,8 @@ fn repositories_are_written_in_many_ways() {
         "../b",
         "a/..",
         "a/b@../x",
+        "a/b@dev//x",
+        "a/b@dev/./x",
         "a/b?x",
         "https://evil.test/a/b",
         "-a/b",
@@ -126,6 +128,8 @@ fn skills_are_found_anywhere_in_a_repository() {
                 ("deep/er/words/SKILL.md", "no header"),
                 ("skills/pdf/../../../evil/SKILL.md", &skill("evil", "")),
                 ("x:y/SKILL.md", &skill("stream", "")),
+                ("NUL.txt/SKILL.md", &skill("device", "")),
+                ("COM1/SKILL.md", &skill("port", "")),
             ],
         );
         let found = skills_in(&file, &source).unwrap();
@@ -358,6 +362,9 @@ fn skills_sh_results_are_checked() {
             { "skillId": "x", "source": "skills.volces.com", "name": "x", "installs": 1 },
             { "skillId": "../x", "source": "a/b", "name": "x", "installs": 1 },
             { "skillId": 5 },
+            { "skillId": "bad", "source": "https://github.com@example.test/me/skills" },
+            { "skillId": "NUL.txt", "source": "me/skills" },
+            { "skillId": "name?arg=1", "source": "me/skills" },
         ] });
         let rows = directory_rows(&answer).unwrap();
         assert_eq!(rows.len(), 1);
@@ -409,4 +416,71 @@ fn run_ignored(name: &str, body: fn()) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn review_links_are_https_and_names_cannot_change_the_destination() {
+    let source = Source::parse("owner/repo@dev/x").unwrap();
+    assert_eq!(
+        source.page("my skill/#anchor").as_deref(),
+        Some("https://github.com/owner/repo/tree/dev/x/my%20skill/%23anchor")
+    );
+    assert_eq!(
+        source.page("").as_deref(),
+        Some("https://github.com/owner/repo/tree/dev/x")
+    );
+    assert_eq!(
+        source.directory_page("a#b").as_deref(),
+        Some("https://skills.sh/owner/repo/a%23b")
+    );
+    for name in [
+        "/other",
+        "invalid/../skill",
+        r"bad\name",
+        "foo/NUL.txt",
+        "X:ads",
+    ] {
+        assert_eq!(source.page(name), None);
+    }
+    assert_ne!(
+        Source::parse("a/b--c").unwrap().cached(),
+        Source::parse("a--b/c").unwrap().cached()
+    );
+    assert_ne!(
+        source.cached(),
+        Source::parse("owner/repo@dev/X").unwrap().cached()
+    );
+}
+
+#[test]
+fn installing_does_not_replace_an_unrelated_directory_or_ambiguous_archive() {
+    run(
+        "installing_does_not_replace_an_unrelated_directory_or_ambiguous_archive",
+        || {
+            fresh_profile();
+            let dir = shared_dir().join("one");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("mine"), "untouched").unwrap();
+            repo("me/one", &[("SKILL.md", "skill")]);
+            assert!(get("me/one", Some(""), "one", &[]).is_err());
+            assert_eq!(fs::read_to_string(dir.join("mine")).unwrap(), "untouched");
+            repo("me/two", &[("SKILL.md", "skill"), ("a", "1"), ("a", "2")]);
+            assert!(get("me/two", Some(""), "two", &[]).is_err());
+            assert!(!shared_dir().join("two").exists());
+        },
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_storage_cannot_be_redirected_by_a_symlink() {
+    run("archive_storage_cannot_be_redirected_by_a_symlink", || {
+        let home = fresh_profile();
+        let target = home.join("other");
+        fs::create_dir_all(&target).unwrap();
+        repo("me/one", &[("SKILL.md", "skill")]);
+        std::os::unix::fs::symlink(&target, shared_dir()).unwrap();
+        assert!(get("me/one", Some(""), "one", &[]).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    });
 }

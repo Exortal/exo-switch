@@ -6,6 +6,7 @@
 //! SHA-256 key. It is not a semantic cache and does not claim to extend an
 //! upstream provider's own prompt cache.
 
+use crate::config::linked;
 use crate::{config::ProxyConfig, proxy::AppState};
 use axum::{
     body::Body,
@@ -65,17 +66,6 @@ pub fn validate_namespace(name: &str) -> Result<(), &'static str> {
         return Err("Use a cache name of up to 64 letters, digits, underscores or hyphens, not a path or device name.");
     }
     Ok(())
-}
-
-fn linked(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    meta.is_symlink()
 }
 
 fn directory(data: &Path, name: &str) -> Result<PathBuf, &'static str> {

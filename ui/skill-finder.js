@@ -5,6 +5,7 @@ const Finder = {
   from: '', find: '', all: null, web: [], shown: 60, turn: 0, timer: 0, newer: new Map(),
 
   async load() {
+    clearTimeout(this.timer);
     this.drawBar();
     if (this.all) this.draw();
     else setHtml(byId('tlBody'), Tools.empty('Looking for skills…', 'The first time takes a little longer: Exo downloads each repository in your list.'));
@@ -41,12 +42,21 @@ const Finder = {
       };
       this.drawBar();
       this.draw();
+      setText(byId('tlProblem'), '');
       await Promise.all(sources.map(async (id) => {
-        const got = await Local.ask('skill-finder/list', { do: 'browse', again, source: id });
-        if (!stale()) this.arrived(id, got);
+        try {
+          const got = await Local.ask('skill-finder/list', { do: 'browse', again, source: id });
+          if (!stale()) this.arrived(id, got);
+        } catch (error) {
+          if (stale()) return;
+          this.arrived(id, { sources: [{ id, count: 0, problem: id + ': ' + error.message }], skills: [] });
+        }
       }));
     } catch (error) {
-      if (!stale()) setText(byId('tlProblem'), error.message);
+      if (stale()) return;
+      for (const source of this.all?.sources || []) source.waiting = false;
+      setText(byId('tlProblem'), error.message);
+      this.draw();
     }
   },
 
@@ -54,7 +64,7 @@ const Finder = {
     const order = this.all.sources.map((s) => s.id);
     const skills = [...this.all.skills.filter((s) => s.source !== id), ...got.skills];
     this.all = {
-      sources: this.all.sources.map((s) => (s.id === id ? got.sources[0] || { ...s, waiting: false } : s)),
+      sources: this.all.sources.map((s) => (s.id === id ? { ...got.sources[0], id, waiting: false } : s)),
       skills: skills.sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source)),
     };
     setText(byId('tlProblem'), '');
@@ -64,7 +74,7 @@ const Finder = {
 
   search() {
     const words = this.find.trim();
-    if (words.length < 2) { this.web = []; return this.draw(); }
+    if (words.length < 2) { this.turn++; this.web = []; return this.draw(); }
     return this.latest(() => Local.ask('skill-finder/list', { do: 'search', words }), (data) => { this.web = data.skills; });
   },
 
@@ -90,7 +100,10 @@ const Finder = {
     this.find = text;
     this.shown = this.PAGE;
     clearTimeout(this.timer);
-    if (this.from === this.WEB) this.timer = setTimeout(() => this.search(), 350);
+    if (this.from === this.WEB) {
+      this.turn++;
+      this.timer = setTimeout(() => this.search(), 350);
+    }
     else this.draw();
   },
 
@@ -101,12 +114,22 @@ const Finder = {
       && words.every((w) => (s.name + ' ' + s.about + ' ' + s.source).toLowerCase().includes(w)));
   },
 
+  review(page) {
+    if (typeof page !== 'string' || /[\x00-\x20\\]/.test(page)) return '';
+    try {
+      const url = new URL(page);
+      if (url.protocol !== 'https:' || url.username || url.password || url.port
+          || !['github.com', 'skills.sh'].includes(url.hostname)) return '';
+      return ` · <a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">Read it first</a>`;
+    } catch { return ''; }
+  },
+
   row(s, i) {
     const button = { yes: '<span class="shr-tag">Installed</span>', other: '<span class="shr-tag" title="You have a different skill with this name.">Name in use</span>' }[s.have]
       || `<button class="btn btn-accent btn-sm" data-act="choose" data-at="${i}">Install</button>`;
     return `<section class="shr-row panel">
       <div class="shr-name"><strong>${esc(s.name)}</strong><p>${esc(s.about)}</p>
-        <small>${esc(s.source)}${s.installs ? ` · ${Local.count(s.installs, 'install')}` : ''} · <a href="${esc(s.page)}" target="_blank" rel="noopener noreferrer">Read it first</a></small></div>
+        <small>${esc(s.source)}${s.installs ? ` · ${Local.count(s.installs, 'install')}` : ''}${this.review(s.page)}</small></div>
       <div class="shr-row-acts">${button}</div></section>`;
   },
 
@@ -133,6 +156,7 @@ const Finder = {
 
   choose({ at }) {
     const skill = this.matching()[at];
+    if (!skill) return;
     const apps = Tools.apps().filter((a) => a.installed);
     Tools.dialog(`Install ${skill.name}`, `
       <p>From <b>${esc(skill.source)}</b>. A skill tells an app what to do and can bring its own programs. Only install ones you trust.</p>

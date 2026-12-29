@@ -1,7 +1,7 @@
 //! Fetches a GitHub repository as one file and reads the skills in it. Nothing is
 //! unpacked to disk here: files are only handed out by name and content.
 
-use super::skills::field;
+use super::skills::{check_storage, field, safe_component};
 use crate::config::data_dir;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
@@ -17,8 +17,8 @@ use tokio::io::AsyncWriteExt;
 const FRESH_FOR: Duration = Duration::from_secs(6 * 3600);
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
-const MAX_SKILL_BYTES: u64 = 100 * 1024 * 1024;
-const MAX_SKILL_FILES: usize = 5000;
+pub(super) const MAX_SKILL_BYTES: u64 = 100 * 1024 * 1024;
+pub(super) const MAX_SKILL_FILES: usize = 5000;
 const MAX_HEAD: u64 = 256 * 1024;
 
 /// A repository on GitHub, written `owner/name` or `owner/name@branch`.
@@ -56,7 +56,12 @@ impl Source {
         };
         let repo = repo.strip_suffix(".git").unwrap_or(repo);
         let (owner, name) = repo.split_once('/').ok_or_else(wrong)?;
-        if !plain(owner, &[]) || !plain(name, &[]) || !branch.is_none_or(|b| plain(b, &['/'])) {
+        if !plain(owner, &[])
+            || !plain(name, &[])
+            || !branch.is_none_or(|b| {
+                plain(b, &['/']) && b.split('/').all(|part| !matches!(part, "" | "." | ".."))
+            })
+        {
             return Err(wrong());
         }
         Ok(Self {
@@ -79,17 +84,44 @@ impl Source {
         )
     }
 
-    /// Where people can read a skill before they install it.
-    pub fn page(&self, path: &str) -> String {
-        format!(
-            "https://github.com/{}/tree/{}/{path}",
-            self.repo,
-            self.branch.as_deref().unwrap_or("HEAD")
-        )
+    /// Only the two review sites are supported. Remote filenames are URL
+    /// segments, not URL syntax, query strings or navigation instructions.
+    fn review_url(&self, site: &str, parts: &[&str]) -> Option<String> {
+        let mut url = reqwest::Url::parse(match site {
+            "github" => "https://github.com",
+            "directory" => "https://skills.sh",
+            _ => return None,
+        })
+        .ok()?;
+        {
+            let mut segments = url.path_segments_mut().ok()?;
+            for part in std::iter::once(self.repo.as_str()).chain(parts.iter().copied()) {
+                for segment in part.split('/') {
+                    if !safe_component(segment) {
+                        return None;
+                    }
+                    segments.push(segment);
+                }
+            }
+        }
+        Some(url.to_string())
+    }
+
+    pub fn page(&self, path: &str) -> Option<String> {
+        let mut parts = vec!["tree", self.branch.as_deref().unwrap_or("HEAD")];
+        if !path.is_empty() {
+            parts.push(path);
+        }
+        self.review_url("github", &parts)
+    }
+
+    pub fn directory_page(&self, skill: &str) -> Option<String> {
+        self.review_url("directory", &[skill])
     }
 
     pub fn cached(&self) -> PathBuf {
-        let name = self.id().to_ascii_lowercase().replace('/', "--");
+        // Flattening slashes with "--" confused distinct owners and branches.
+        let name = crate::updater::sha256_hex(self.id().as_bytes());
         data_dir()
             .join("skill_downloads")
             .join(format!("{name}.tar.gz"))
@@ -104,7 +136,13 @@ fn client() -> &'static reqwest::Client {
                 to.url().host_str(),
                 Some("github.com" | "codeload.github.com")
             );
-            if known && to.previous().len() < 6 {
+            if known
+                && to.url().scheme() == "https"
+                && to.url().username().is_empty()
+                && to.url().password().is_none()
+                && to.url().port().is_none()
+                && to.previous().len() < 6
+            {
                 to.follow()
             } else {
                 to.error("GitHub sent Exo somewhere else")
@@ -133,6 +171,7 @@ fn is_fresh(file: &Path) -> bool {
 /// The repository as one file. A copy from the last few hours is used again.
 pub async fn fetch(source: &Source, again: bool) -> Result<PathBuf, String> {
     let file = source.cached();
+    check_storage(&file)?;
     if !again && is_fresh(&file) {
         return Ok(file);
     }
@@ -167,7 +206,12 @@ async fn download(source: &Source, to: &Path) -> Result<(), String> {
         code => return Err(format!("GitHub answered {code} for {id}.")),
     }
     let disk = |e: std::io::Error| format!("Exo couldn't save {}: {e}.", to.display());
-    let mut file = tokio::fs::File::create(to).await.map_err(disk)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(to)
+        .await
+        .map_err(disk)?;
     let (mut body, mut size) = (answer.bytes_stream(), 0u64);
     while let Some(piece) = body.next().await {
         let piece =
@@ -206,20 +250,17 @@ impl Found {
 /// that could end up outside the skill's folder.
 fn inside(path: &Path) -> Option<String> {
     let mut names = Vec::new();
-    for part in path.components().skip(1) {
+    for part in path.components() {
         let Component::Normal(name) = part else {
             return None;
         };
         let name = name.to_str()?;
-        if name.contains([':', '\\'])
-            || name.ends_with(['.', ' '])
-            || name.chars().any(char::is_control)
-        {
+        if !safe_component(name) {
             return None;
         }
         names.push(name);
     }
-    (!names.is_empty() && !path.has_root()).then(|| names.join("/"))
+    (names.len() > 1).then(|| names[1..].join("/"))
 }
 
 /// Calls `each` with every ordinary file. Links are left out: they could lead anywhere.
@@ -228,6 +269,11 @@ fn walk(
     mut each: impl FnMut(&str, bool, &mut dyn Read) -> Result<(), String>,
 ) -> Result<(), String> {
     let broken = |e: std::io::Error| format!("The download {} can't be read: {e}.", file.display());
+    check_storage(file)?;
+    let meta = fs::symlink_metadata(file).map_err(broken)?;
+    if !meta.is_file() || meta.len() > MAX_DOWNLOAD {
+        return Err("Invalid skill download.".into());
+    }
     let raw = fs::File::open(file).map_err(broken)?;
     let mut archive =
         tar::Archive::new(GzDecoder::new(std::io::BufReader::new(raw)).take(MAX_UNPACKED));
@@ -255,6 +301,9 @@ pub fn skills_in(file: &Path, source: &Source) -> Result<Vec<Found>, String> {
             None if name == "SKILL.md" => "",
             _ => return Ok(()),
         };
+        if all.len() >= MAX_SKILL_FILES {
+            return Err("This repository contains too many skills.".into());
+        }
         let mut head = Vec::new();
         content
             .take(MAX_HEAD)
@@ -317,13 +366,18 @@ pub fn files_of(file: &Path, paths: &[String]) -> Result<Vec<Files>, String> {
             return Err(format!("The skill in {} is too big.", paths[i]));
         }
         sizes[i] += bytes.len() as u64;
-        all[i].insert(
-            rest.to_string(),
-            Item {
-                runs,
-                content: bytes,
-            },
-        );
+        if all[i]
+            .insert(
+                rest.to_string(),
+                Item {
+                    runs,
+                    content: bytes,
+                },
+            )
+            .is_some()
+        {
+            return Err("The skill archive contains duplicate paths.".into());
+        }
         Ok(())
     })?;
     Ok(all)
