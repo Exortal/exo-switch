@@ -245,7 +245,12 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 }
 
 fn history_dir(app: &str) -> PathBuf {
-    data_dir().join("app_history").join(app)
+    let path = data_dir().join("app_history").join(app);
+    if app == "codex" {
+        path.join(config::codex_profile_id())
+    } else {
+        path
+    }
 }
 
 /// Oldest first.
@@ -276,6 +281,18 @@ fn save(path: &Path, step: &Step) -> Result<(), String> {
 }
 
 fn record(app: &str, what: &str, edits: Vec<Edit>) -> Result<(), String> {
+    record_with_commit(app, what, edits, || Ok(()))
+}
+
+fn record_with_commit(
+    app: &str,
+    what: &str,
+    edits: Vec<Edit>,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if edits.is_empty() {
+        return commit();
+    }
     let mut steps = history(app)?;
     let last = steps
         .last()
@@ -287,6 +304,14 @@ fn record(app: &str, what: &str, edits: Vec<Edit>) -> Result<(), String> {
         edits,
     };
     save(&path, &step)?;
+    if let Err(error) = commit() {
+        if let Err(e) = fs::remove_file(&path) {
+            return Err(format!(
+                "{error} Could not remove the unused undo step: {e}."
+            ));
+        }
+        return Err(error);
+    }
     steps.push((path, step));
     // The new step is safe already, so a failed tidy-up only keeps one step too many.
     if steps.len() > MAX_STEPS {
@@ -367,41 +392,65 @@ fn run(
     list: &[String],
     change: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
+    run_with_commit(app, check, list, change, || Ok(()))
+}
+
+/// Activation also changes the global default. Commit that change only once all
+/// app files and undo data have been saved, rolling them back on a failed save.
+pub fn activate_codex(
+    change: impl FnOnce() -> Result<String, String>,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    run_with_commit("codex", true, &[], change, commit)
+}
+
+fn run_with_commit(
+    app: &str,
+    check: bool,
+    list: &[String],
+    change: impl FnOnce() -> Result<String, String>,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
     label(app)?;
     let _guard = one_at_a_time();
-    let places = places(app);
-    let mut old = Vec::new();
-    for place in &places {
-        let text = place.read()?;
-        if let Some(text) = text.as_ref().filter(|_| check) {
+    let mut edits = Vec::new();
+    for place in places(app) {
+        let before = place.read()?;
+        if let Some(text) = before.as_ref().filter(|_| check) {
             merge::check(place.format, text).map_err(|why| place.problem(&why))?;
         }
-        old.push(text);
+        edits.push(Edit {
+            place,
+            before,
+            after: None,
+        });
     }
-    // Fail now rather than after the change if its undo steps are unreadable.
     history(app)?;
-
-    // Connecting one provider the plain way ends a combined list.
-    let result = models::write(app, list).and_then(|()| change());
-
-    let mut edits = Vec::new();
-    for (place, before) in places.into_iter().zip(old) {
-        let after = place.read()?;
-        if after != before {
-            edits.push(Edit {
-                place,
-                before,
-                after,
-            });
+    let initial_dummy =
+        matches!(app, "codex" | "cli" | "deepseek") && get_user_env_var("EXO_PROXY_KEY").is_empty();
+    let result = (|| {
+        models::write(app, list)?;
+        let message = change()?;
+        for edit in &mut edits {
+            edit.after = edit.place.read()?;
+            if let Some(text) = edit.after.as_ref() {
+                merge::check(edit.place.format, text).map_err(|why| edit.place.problem(&why))?;
+            }
         }
-    }
-    let result = result.and_then(|message| {
-        if !edits.is_empty() {
-            record(app, &message, edits.clone())?;
-        }
+        edits.retain(|edit| edit.before != edit.after);
+        record_with_commit(app, &message, edits.clone(), commit)?;
         Ok(message)
+    })();
+    let result = result.map_err(|e| {
+        if initial_dummy && get_user_env_var("EXO_PROXY_KEY") == "exo-local-key" {
+            delete_user_env_var("EXO_PROXY_KEY");
+        }
+        put_back(&edits, e)
     });
-    let result = result.map_err(|e| put_back(&edits, e));
+    if result.is_ok() && app == "codex" {
+        // Only invalidate regenerable cache data after every write has succeeded.
+        let _ = fs::remove_file(codex_config_path().with_file_name("models_cache.json"));
+    }
     reload();
     result
 }

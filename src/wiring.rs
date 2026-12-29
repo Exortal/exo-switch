@@ -2,10 +2,10 @@ use crate::aggregation::{connection_name, for_claude_code, is_qualified, label a
 use crate::config::{
     base_local_url, claude_desktop_dirs, claude_settings_path, codex_backup_path,
     codex_config_path, deepseek_config_path, dsh_home_dir, extract_host, gemini_env_path,
-    get_user_env_var, opencode_config_path, resolve_active_provider, save_config, set_user_env_var,
-    trace_line, ProviderEntry, ProxyConfig, EXO_CLAUDE_DESKTOP_PROFILE_ID,
-    EXO_CLAUDE_DESKTOP_PROFILE_NAME,
+    get_user_env_var, opencode_config_path, resolve_active_provider, set_user_env_var, trace_line,
+    ProviderEntry, ProxyConfig, EXO_CLAUDE_DESKTOP_PROFILE_ID, EXO_CLAUDE_DESKTOP_PROFILE_NAME,
 };
+use crate::harnesses::{read_json_obj, read_optional_text};
 use axum::http::HeaderMap;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -310,20 +310,17 @@ fn write_codex_model_catalog(
         .unwrap_or_else(|| crate::config::home_dir().join(".codex"));
     fs::create_dir_all(&codex_dir).map_err(|e| format!("create .codex dir failed: {}", e))?;
 
-    // Always clear stale models_cache.json so Codex reloads the active provider's models
-    let cache_path = codex_dir.join("models_cache.json");
-    if cache_path.exists() {
-        let _ = fs::remove_file(&cache_path);
-    }
-
     let catalog_path = codex_dir.join("exo_model_catalog.json");
     let Some(known) = (!models.is_empty())
         .then(load_codex_bundled_models)
         .flatten()
     else {
         // Never write a guessed fallback schema; remove any stale catalog file so Codex always boots cleanly.
-        if catalog_path.exists() {
-            let _ = fs::remove_file(&catalog_path);
+        match fs::remove_file(&catalog_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("Cannot clear old Codex catalog: {e}"))
+            }
+            _ => {}
         }
         return Ok(None);
     };
@@ -424,11 +421,45 @@ pub fn reject_session_only(
     Ok(())
 }
 
+fn ensure_local_proxy_key() -> Result<(), String> {
+    let existing = get_user_env_var("EXO_PROXY_KEY");
+    if existing.is_empty() {
+        set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
+    } else if existing != "exo-local-key" {
+        return Err("EXO_PROXY_KEY is already in use. Exo will not replace it.".into());
+    }
+    Ok(())
+}
+
+fn codex_original(path: &Path) -> Result<String, String> {
+    let original = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("Cannot read Codex settings: {e}")),
+    };
+    crate::app_settings::merge::parse_toml(&original)?;
+    let backup = codex_backup_path();
+    match fs::read_to_string(&backup) {
+        Ok(text) => {
+            crate::app_settings::merge::parse_toml(&text)
+                .map_err(|e| format!("Existing Codex backup is invalid: {e}"))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::config::atomic_write_file(&backup, original.as_bytes())
+                .map_err(|e| format!("Cannot back up Codex settings: {e}"))?;
+            if fs::read(&backup).ok().as_deref() != Some(original.as_bytes()) {
+                return Err("Could not verify the Codex backup. No settings were changed.".into());
+            }
+        }
+        Err(e) => return Err(format!("Cannot read the Codex backup: {e}")),
+    }
+    Ok(original)
+}
+
 pub fn wire_codex(
-    cfg: &mut ProxyConfig,
+    cfg: &ProxyConfig,
     target_pid: Option<&str>,
     via_proxy: bool,
-    restart_app: bool,
     requested_model: Option<&str>,
     available_models: &[String],
 ) -> Result<String, String> {
@@ -457,38 +488,22 @@ pub fn wire_codex(
     } else if !entry.env_key.trim().is_empty() {
         entry.env_key.trim().to_string()
     } else {
-        format!("{}_API_KEY", pid.to_uppercase())
+        format!("{}_API_KEY", pid.to_ascii_uppercase().replace('-', "_"))
     };
 
-    if via_proxy {
-        if get_user_env_var("EXO_PROXY_KEY").is_empty() {
-            set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
+    // Never copy a saved provider key to a shell profile or the user registry.
+    // Direct mode refers to an existing variable for this provider only.
+    if !via_proxy {
+        if !crate::config::is_valid_env_name(&env_key_name) {
+            return Err("Direct mode requires a valid environment variable name.".into());
         }
-    } else if let Some(first_key) = entry.keys.first() {
-        if !first_key.trim().is_empty() {
-            set_user_env_var(&env_key_name, first_key);
+        let present = get_user_env_var(&env_key_name);
+        if present.is_empty() || !entry.keys.iter().any(|k| k.trim() == present) {
+            return Err(format!("Set {env_key_name} to a key for this provider yourself, or use Exo Proxy. Exo never overwrites your key."));
         }
     }
-
     let path = codex_config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create .codex dir failed: {}", e))?;
-    }
-
-    // Save a one-time pre-proxy backup so the user can always restore original config.toml
-    let backup = codex_backup_path();
-    if path.exists() && !backup.exists() {
-        if let Some(bp) = backup.parent() {
-            let _ = fs::create_dir_all(bp);
-        }
-        let _ = fs::copy(&path, &backup);
-    }
-
-    let raw_text = if path.exists() {
-        fs::read_to_string(&path).unwrap_or_else(|_| "model = \"gpt-6.3-astra\"\n".to_string())
-    } else {
-        "model = \"gpt-6.3-astra\"\n".to_string()
-    };
+    let raw_text = codex_original(&path)?;
 
     let text = raw_text
         .trim_start_matches('\u{feff}')
@@ -536,8 +551,8 @@ pub fn wire_codex(
             }
         }
     }
-    match write_codex_model_catalog(&harness_models, &display_name) {
-        Ok(Some(cat_path)) => {
+    match write_codex_model_catalog(&harness_models, &display_name)? {
+        Some(cat_path) => {
             let safe_cat = cat_path.replace('\\', "\\\\").replace('"', "\\\"");
             head = set_toml_root_key(&head, "model_catalog_json", &format!("\"{}\"", safe_cat));
         }
@@ -632,8 +647,9 @@ pub fn wire_codex(
     crate::config::atomic_write_file(&path, clean.as_bytes())
         .map_err(|e| format!("write config.toml failed: {}", e))?;
 
-    cfg.default_provider = pid.clone();
-    let _ = save_config(cfg);
+    if via_proxy {
+        ensure_local_proxy_key()?;
+    }
 
     let mode_label = if via_proxy {
         "Exo Proxy"
@@ -648,10 +664,6 @@ pub fn wire_codex(
         target_url
     ));
 
-    if restart_app {
-        restart_codex_desktop_app();
-    }
-
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -662,14 +674,9 @@ pub fn wire_codex(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restart_app {
-        " · restarting Codex"
-    } else {
-        ""
-    };
     Ok(format!(
-        "Activated {} in Codex via {}{}{}.",
-        display_name, mode_label, model_note, restart_note
+        "Activated {} in Codex via {}{}.",
+        display_name, mode_label, model_note
     ))
 }
 
@@ -757,7 +764,6 @@ pub fn wire_opencode(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
@@ -889,11 +895,6 @@ pub fn wire_opencode(
         target_model.as_deref().unwrap_or("-"),
         local_url
     ));
-    let restarted = if restart_app {
-        restart_harness_desktop_app("opencode")
-    } else {
-        false
-    };
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -904,14 +905,9 @@ pub fn wire_opencode(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted {
-        " Desktop restart requested."
-    } else {
-        ""
-    };
     Ok(format!(
-        "Wired OpenCode to {}{}.{} If Desktop still shows the old route, run /reload or fully quit and reopen OpenCode Desktop.",
-        display_name, model_note, restart_note
+        "Wired OpenCode to {}{}. If Desktop still shows the old route, run /reload or fully quit and reopen OpenCode Desktop.",
+        display_name, model_note
     ))
 }
 
@@ -932,9 +928,9 @@ pub fn wire_cli_env(
         .cloned()
         .or_else(|| resolve_target_model(entry, requested_model));
     let local_url = format!("{}/p/{}/v1", base_local_url(), pid);
+    ensure_local_proxy_key()?;
     set_user_env_var("OPENAI_BASE_URL", &local_url);
     set_user_env_var("OPENAI_API_KEY", "exo-local-key");
-    set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
     if let Some(ref m) = target_model {
         set_user_env_var("OPENAI_MODEL", m);
     }
@@ -952,6 +948,25 @@ pub fn wire_cli_env(
         "Set CLI env for {} ({}){}.",
         display_name, local_url, model_note
     ))
+}
+
+/// Never attempt a restart while a change can still be rolled back.
+pub(crate) fn after_wiring(
+    app: &str,
+    restart: bool,
+    result: Result<String, String>,
+) -> Result<String, String> {
+    let mut message = result?;
+    if restart && matches!(app, "codex" | "claude" | "opencode" | "deepseek") {
+        if restart_harness_desktop_app(app) {
+            message.push_str(
+                " Requested a graceful restart. If the window stays open, restart it manually.",
+            );
+        } else {
+            message.push_str(" Restart the app manually to pick up the change.");
+        }
+    }
+    Ok(message)
 }
 
 pub fn restart_codex_desktop_app() {
@@ -1786,8 +1801,10 @@ pub fn restore_codex_backup() -> Result<String, String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let bytes = fs::read(&backup).map_err(|e| format!("read backup failed: {}", e))?;
-    crate::config::atomic_write_file(&path, &bytes)
+    let original = fs::read_to_string(&backup).map_err(|e| format!("read backup failed: {}", e))?;
+    crate::app_settings::merge::parse_toml(&original)
+        .map_err(|e| format!("Invalid Codex backup: {e}"))?;
+    crate::config::atomic_write_file(&path, original.as_bytes())
         .map_err(|e| format!("restore config.toml failed: {}", e))?;
     trace_line("RESTORE_CODEX   | restored original ~/.codex/config.toml from backup");
     Ok("Restored original ~/.codex/config.toml from backup.".to_string())
@@ -1797,7 +1814,6 @@ pub fn wire_claude_code(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
@@ -1817,17 +1833,7 @@ pub fn wire_claude_code(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create .claude dir failed: {}", e))?;
     }
-    let mut data: Value = if path.exists() {
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
-    };
-    if !data.is_object() {
-        data = json!({});
-    }
+    let mut data = Value::Object(read_json_obj(&path)?);
     let pick_alias = |needle: &str| -> Option<String> {
         harness_models
             .iter()
@@ -1844,10 +1850,9 @@ pub fn wire_claude_code(
             .unwrap()
             .entry("env")
             .or_insert_with(|| json!({}));
-        if !env_obj.is_object() {
-            *env_obj = json!({});
-        }
-        let map = env_obj.as_object_mut().unwrap();
+        let map = env_obj
+            .as_object_mut()
+            .ok_or("Claude settings.env must be an object.")?;
         // Claude Code asks Exo for the combined list at startup when this is on.
         let was_combined = map
             .get("ANTHROPIC_MODEL")
@@ -1901,11 +1906,6 @@ pub fn wire_claude_code(
         desktop_models,
         local_url
     ));
-    let restarted = if restart_app {
-        restart_harness_desktop_app("claude")
-    } else {
-        false
-    };
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -1916,14 +1916,9 @@ pub fn wire_claude_code(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted {
-        " · restarting if open"
-    } else {
-        ""
-    };
     Ok(format!(
-        "Wired Claude Desktop & Code to {}{}{}.",
-        display_name, model_note, restart_note
+        "Wired Claude Desktop & Code to {}{}.",
+        display_name, model_note
     ))
 }
 
@@ -2077,17 +2072,6 @@ fn build_claude_desktop_models(harness_models: &[String]) -> (Vec<Value>, Vec<(S
     (items, aliases)
 }
 
-fn read_json_object_or_empty(path: &Path) -> serde_json::Map<String, Value> {
-    if !path.exists() {
-        return serde_json::Map::new();
-    }
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
 fn write_json_object_atomic(
     path: &Path,
     obj: &serde_json::Map<String, Value>,
@@ -2112,7 +2096,7 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
 
     // 1. Set deploymentMode = "3p" in both Claude and Claude-3p configs (preserving mcpServers, etc.)
     for cfg_path in [&normal_cfg_path, &threep_cfg_path] {
-        let mut obj = read_json_object_or_empty(cfg_path);
+        let mut obj = read_json_obj(cfg_path)?;
         obj.insert("deploymentMode".to_string(), json!("3p"));
         write_json_object_atomic(cfg_path, &obj)?;
     }
@@ -2123,7 +2107,7 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
     crate::proxy::register_claude_model_aliases(&aliases);
 
     // 3. Write gateway profile in configLibrary/<EXO_CLAUDE_DESKTOP_PROFILE_ID>.json
-    let mut profile = read_json_object_or_empty(&profile_path);
+    let mut profile = read_json_obj(&profile_path)?;
     profile.insert("coworkEgressAllowedHosts".to_string(), json!(["*"]));
     profile.insert("disableDeploymentModeChooser".to_string(), json!(true));
     profile.insert("inferenceGatewayApiKey".to_string(), json!("exo-local-key"));
@@ -2137,7 +2121,7 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
     write_json_object_atomic(&profile_path, &profile)?;
 
     // 4. Register Exo Switch profile in configLibrary/_meta.json and set appliedId
-    let mut meta = read_json_object_or_empty(&meta_path);
+    let mut meta = read_json_obj(&meta_path)?;
     let mut entries = meta
         .get("entries")
         .and_then(Value::as_array)
@@ -2190,7 +2174,6 @@ pub fn wire_gemini_cli(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    _restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
@@ -2209,7 +2192,7 @@ pub fn wire_gemini_cli(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create .gemini dir failed: {}", e))?;
     }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional_text(&path)?;
     let has_model = target_model.is_some();
     let mut lines: Vec<String> = existing
         .lines()
@@ -2265,7 +2248,7 @@ fn update_dsh_credentials_yaml(
 ) -> Result<(), String> {
     fs::create_dir_all(dsh_home).map_err(|e| format!("create .dsh dir failed: {}", e))?;
     let creds_path = dsh_home.join(".credentials.yaml");
-    let existing = fs::read_to_string(&creds_path).unwrap_or_default();
+    let existing = read_optional_text(&creds_path)?;
     let prefix = format!("{}:", key_name);
     let mut lines: Vec<String> = existing
         .trim_start_matches('\u{feff}')
@@ -2293,7 +2276,7 @@ fn update_dsh_cordis_patch(
         fs::create_dir_all(parent).map_err(|e| format!("create dsh profile dir failed: {}", e))?;
     }
 
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = read_optional_text(path)?;
     let clean = existing
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -2395,7 +2378,6 @@ pub fn wire_deepseek_harness(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
@@ -2412,9 +2394,7 @@ pub fn wire_deepseek_harness(
     let local_url = format!("{}/p/{}/v1", base_local_url(), pid);
 
     // Ensure EXO_PROXY_KEY is available both in Windows User Env and ~/.dsh/.credentials.yaml
-    if get_user_env_var("EXO_PROXY_KEY").is_empty() {
-        set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
-    }
+    ensure_local_proxy_key()?;
     let dsh_home = dsh_home_dir();
     update_dsh_credentials_yaml(&dsh_home, "EXO_PROXY_KEY", "exo-local-key")?;
 
@@ -2431,21 +2411,7 @@ pub fn wire_deepseek_harness(
 
     // Also keep legacy ~/.deepseek/config.json in sync
     let legacy_path = deepseek_config_path();
-    if let Some(parent) = legacy_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut data: Value = if legacy_path.exists() {
-        fs::read_to_string(&legacy_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
-    };
-    if !data.is_object() {
-        data = json!({});
-    }
-    let map = data.as_object_mut().unwrap();
+    let mut map = read_json_obj(&legacy_path)?;
     map.insert("base_url".into(), json!(local_url));
     map.insert("api_key".into(), json!("exo-local-key"));
     if let Some(ref m) = target_model {
@@ -2454,9 +2420,7 @@ pub fn wire_deepseek_harness(
     if !harness_models.is_empty() {
         map.insert("models".into(), json!(harness_models));
     }
-    if let Ok(body) = serde_json::to_string_pretty(&data) {
-        let _ = crate::config::atomic_write_file(&legacy_path, format!("{}\n", body).as_bytes());
-    }
+    write_json_object_atomic(&legacy_path, &map)?;
 
     trace_line(&format!(
         "WIRE_DEEPSEEK   | pid={:<11} | model={} | models={} | profiles={} | url={}",
@@ -2466,11 +2430,6 @@ pub fn wire_deepseek_harness(
         patch_targets.len(),
         local_url
     ));
-    let restarted = if restart_app {
-        restart_harness_desktop_app("deepseek")
-    } else {
-        false
-    };
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -2481,14 +2440,9 @@ pub fn wire_deepseek_harness(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted {
-        " · restarting if open"
-    } else {
-        ""
-    };
     Ok(format!(
-        "Wired DeepSeek Harness to {}{}{}.",
-        display_name, model_note, restart_note
+        "Wired DeepSeek Harness to {}{}.",
+        display_name, model_note
     ))
 }
 

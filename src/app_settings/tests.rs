@@ -160,14 +160,7 @@ fn test_config() -> ProxyConfig {
 
 fn connect_unsafely(app: &str, pid: &str, model: &str) -> Result<String, String> {
     let models = [model.to_string(), "gpt-5.5".to_string()];
-    models::wire(
-        app,
-        &mut test_config(),
-        Some(pid),
-        Some(model),
-        false,
-        &models,
-    )
+    models::wire(app, &test_config(), Some(pid), Some(model), &models)
 }
 
 fn connect(app: &str, pid: &str, model: &str) -> Result<String, String> {
@@ -797,7 +790,7 @@ fn both_opencode_layouts_connect_and_go_back() {
             };
             let connect = || {
                 replace("opencode", || {
-                    wiring::wire_opencode(&test_config(), Some("one"), Some("gpt-5"), false, &[])
+                    wiring::wire_opencode(&test_config(), Some("one"), Some("gpt-5"), &[])
                 })
                 .unwrap()
             };
@@ -831,13 +824,7 @@ fn opencode_keeps_model_settings_for_the_same_provider() {
             };
             let connect = |pid: &str, models: &[&str]| {
                 apply("opencode", || {
-                    wiring::wire_opencode(
-                        &test_config(),
-                        Some(pid),
-                        Some(models[0]),
-                        false,
-                        &ids(models),
-                    )
+                    wiring::wire_opencode(&test_config(), Some(pid), Some(models[0]), &ids(models))
                 })
                 .unwrap()
             };
@@ -1117,6 +1104,101 @@ fn gemini_and_hermes_get_settings_where_the_real_apps_read_them() {
                 home.join(".hermes")
             };
             assert!(folder.join("config.yaml").exists());
+        },
+    );
+}
+
+#[test]
+fn codex_rejects_bad_backups_and_isolates_profile_history() {
+    isolated(
+        "tests::codex_rejects_bad_backups_and_isolates_profile_history",
+        || {
+            let home = fresh_profile();
+            seed("codex");
+            let start = everything(&home);
+            let first_file = codex_config_path();
+            let backup = config::codex_backup_path();
+            fs::create_dir_all(&backup).unwrap();
+            assert!(connect("codex", "one", "gpt-5").is_err());
+            assert_eq!(everything(&home), start);
+            fs::remove_dir(&backup).unwrap();
+            connect("codex", "one", "gpt-5").unwrap();
+            assert_eq!(fs::read(&backup).unwrap(), start[&first_file]);
+            let saved = fs::read(&first_file).unwrap();
+            std::env::set_var("CODEX_HOME", home.join("another-codex"));
+            assert_ne!(backup, config::codex_backup_path());
+            assert!(undo_last("codex").is_err());
+            assert!(replace("codex", wiring::restore_codex_backup).is_err());
+            let original = "# the second profile\nmodel = 'my-model'\n";
+            atomic_write_file(&codex_config_path(), original.as_bytes()).unwrap();
+            connect("codex", "two", "gpt-5").unwrap();
+            replace("codex", wiring::restore_codex_backup).unwrap();
+            assert_eq!(fs::read_to_string(codex_config_path()).unwrap(), original);
+            assert_eq!(fs::read(&first_file).unwrap(), saved);
+        },
+    );
+}
+
+#[test]
+fn failed_activation_and_unreadable_results_restore_every_original() {
+    isolated(
+        "tests::failed_activation_and_unreadable_results_restore_every_original",
+        || {
+            let home = fresh_profile();
+            seed("codex");
+            atomic_write_file(
+                &codex_config_path().with_file_name("models_cache.json"),
+                b"{}",
+            )
+            .unwrap();
+            let start = everything(&home);
+            let result = activate_codex(
+                || connect_unsafely("codex", "two", "gpt-5"),
+                || Err("save refused".into()),
+            );
+            assert!(result.unwrap_err().contains("save refused"));
+            assert!(history("codex").unwrap().is_empty());
+            assert_eq!(everything(&home), start);
+            assert!(get_user_env_var("EXO_PROXY_KEY").is_empty());
+            let result = apply("codex", || {
+                fs::write(codex_config_path(), [0xff, 0xfe]).unwrap();
+                Ok("should fail read-back".into())
+            });
+            assert!(result.is_err());
+            assert_eq!(everything(&home), start);
+        },
+    );
+}
+
+#[test]
+fn codex_direct_references_only_a_matching_user_managed_variable() {
+    isolated(
+        "tests::codex_direct_references_only_a_matching_user_managed_variable",
+        || {
+            let home = fresh_profile();
+            let mut cfg = test_config();
+            let wire = |cfg: &ProxyConfig| {
+                apply("codex", || {
+                    wiring::wire_codex(cfg, Some("one"), false, None, &[])
+                })
+            };
+            let start = everything(&home);
+            cfg.providers.get_mut("one").unwrap().env_key = "NOT A VARIABLE".into();
+            assert!(wire(&cfg).is_err());
+            cfg.providers.get_mut("one").unwrap().env_key = "TEST_DIRECT_API_KEY".into();
+            assert!(wire(&cfg).is_err());
+            assert!(get_user_env_var("TEST_DIRECT_API_KEY").is_empty());
+            set_user_env_var("TEST_DIRECT_API_KEY", "unrelated");
+            assert!(wire(&cfg).is_err());
+            assert_eq!(get_user_env_var("TEST_DIRECT_API_KEY"), "unrelated");
+            assert_eq!(everything(&home), start);
+            set_user_env_var("TEST_DIRECT_API_KEY", "synthetic-one");
+            wire(&cfg).unwrap();
+            let text = fs::read_to_string(codex_config_path()).unwrap();
+            assert!(text.contains("TEST_DIRECT_API_KEY"));
+            assert!(!text.contains("synthetic-one"));
+            undo_last("codex").unwrap();
+            assert_eq!(get_user_env_var("TEST_DIRECT_API_KEY"), "synthetic-one");
         },
     );
 }

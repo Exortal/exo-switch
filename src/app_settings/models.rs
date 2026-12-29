@@ -18,7 +18,11 @@ static LISTS: RwLock<Option<Lists>> = RwLock::new(None);
 
 pub(super) fn place(app: &str) -> Place {
     Place {
-        at: data_dir().join("app_models").join(format!("{app}.json")),
+        at: data_dir().join("app_models").join(if app == "codex" {
+            format!("codex-{}.json", crate::config::codex_profile_id())
+        } else {
+            format!("{app}.json")
+        }),
         format: Format::Json,
     }
 }
@@ -108,17 +112,12 @@ fn check(app: &str, cfg: &ProxyConfig, ids: &[String]) -> Result<Vec<String>, St
 }
 
 /// Gives the app exactly these models, from any number of providers.
-pub fn set(
-    app: &str,
-    cfg: &mut ProxyConfig,
-    ids: &[String],
-    restart: bool,
-) -> Result<String, String> {
+pub fn set(app: &str, cfg: &ProxyConfig, ids: &[String], restart: bool) -> Result<String, String> {
     let ids = check(app, cfg, ids)?;
     let name = label(app)?;
-    run(app, true, &ids, || {
+    let result = run(app, true, &ids, || {
         let pid = parse(&ids[0]).map(|(pid, _)| pid.to_string());
-        wire(app, cfg, pid.as_deref(), None, restart, &ids)?;
+        wire(app, cfg, pid.as_deref(), None, &ids)?;
         let providers: HashSet<_> = ids
             .iter()
             .filter_map(|id| parse(id))
@@ -130,23 +129,23 @@ pub fn set(
             count(ids.len(), "model"),
             count(providers.len(), "provider")
         ))
-    })
+    });
+    wiring::after_wiring(app, restart, result)
 }
 
 pub(super) fn wire(
     app: &str,
-    cfg: &mut ProxyConfig,
+    cfg: &ProxyConfig,
     pid: Option<&str>,
     model: Option<&str>,
-    restart: bool,
     models: &[String],
 ) -> Result<String, String> {
     match app {
-        "codex" => wiring::wire_codex(cfg, pid, true, restart, model, models),
-        "claude" => wiring::wire_claude_code(cfg, pid, model, restart, models),
-        "opencode" => wiring::wire_opencode(cfg, pid, model, restart, models),
-        "gemini" => wiring::wire_gemini_cli(cfg, pid, model, restart, models),
-        "deepseek" => wiring::wire_deepseek_harness(cfg, pid, model, restart, models),
+        "codex" => wiring::wire_codex(cfg, pid, true, model, models),
+        "claude" => wiring::wire_claude_code(cfg, pid, model, models),
+        "opencode" => wiring::wire_opencode(cfg, pid, model, models),
+        "gemini" => wiring::wire_gemini_cli(cfg, pid, model, models),
+        "deepseek" => wiring::wire_deepseek_harness(cfg, pid, model, models),
         "cli" => wiring::wire_cli_env(cfg, pid, model, models),
         _ => harnesses::wire_extra_harness(app, cfg, pid, model, models),
     }

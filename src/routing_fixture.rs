@@ -45,7 +45,7 @@ fn check_opencode_wiring() {
     }}))
     .unwrap();
     let model = "gpt-6.3-astra";
-    let wire = || wire_opencode(&cfg, Some("xingchi"), Some(model), false, &[]);
+    let wire = || wire_opencode(&cfg, Some("xingchi"), Some(model), &[]);
     let read = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
     let old = format!("{}/p/omniai/v1", base_local_url());
     let new = format!("{}/p/xingchi/v1", base_local_url());
@@ -141,7 +141,7 @@ fn check_opencode_wiring() {
         format!("exo/other/{model}"),
         format!("exo/xingchi@high/{model}"),
     ];
-    let board = |pid| wire_opencode(&combined, Some(pid), None, false, &ids);
+    let board = |pid| wire_opencode(&combined, Some(pid), None, &ids);
     board("other").unwrap();
     let mut multi = read();
     let models = &mut multi["providers"]["exoproxy"]["models"];
@@ -164,7 +164,7 @@ fn check_opencode_wiring() {
     let mut responses = cfg.clone();
     responses.providers.get_mut("xingchi").unwrap().protocol = "responses".into();
     std::fs::write(&path, "{}").unwrap();
-    wire_opencode(&responses, Some("xingchi"), Some(model), false, &[]).unwrap();
+    wire_opencode(&responses, Some("xingchi"), Some(model), &[]).unwrap();
     assert_eq!(read()["providers"]["exoproxy"]["package"], adapter);
 
     for input in [

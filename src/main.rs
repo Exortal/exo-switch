@@ -2267,20 +2267,31 @@ async fn api_activate_provider(
                 .into_response();
         }
     };
-    let res = state.update_config(|cfg| {
-        let via_proxy = req.via_proxy.unwrap_or(cfg.wire_via_proxy);
-        let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-        app_settings::apply("codex", || {
+    let via_proxy = req.via_proxy.unwrap_or(cfg_snap.wire_via_proxy);
+    let restart = req.restart_app.unwrap_or(cfg_snap.restart_codex_on_switch);
+    let res = app_settings::activate_codex(
+        || {
             wire_codex(
-                cfg,
+                &cfg_snap,
                 Some(&pid),
                 via_proxy,
-                restart_app,
                 req.model.as_deref(),
                 &available_models,
             )
-        })
-    });
+        },
+        || {
+            state.persist_config(|cfg| {
+                if cfg.providers.get(&pid).map(|p| &p.base_url)
+                    != cfg_snap.providers.get(&pid).map(|p| &p.base_url)
+                {
+                    return Err("The selected provider changed. Try activating it again.".into());
+                }
+                cfg.default_provider = pid.clone();
+                Ok(())
+            })
+        },
+    );
+    let res = wiring::after_wiring("codex", restart, res);
     if res.is_ok() {
         if let Ok(mut w) = state.codex_watcher.lock() {
             w.invalidate();
@@ -2329,20 +2340,18 @@ async fn api_wire_codex(
                 .into_response()
         }
     };
-    let res = state.update_config(|cfg| {
-        let via_proxy = req.via_proxy.unwrap_or(cfg.wire_via_proxy);
-        let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-        app_settings::apply("codex", || {
-            wire_codex(
-                cfg,
-                req.provider_id.as_deref(),
-                via_proxy,
-                restart_app,
-                req.model.as_deref(),
-                &available_models,
-            )
-        })
+    let via_proxy = req.via_proxy.unwrap_or(cfg_snap.wire_via_proxy);
+    let restart = req.restart_app.unwrap_or(cfg_snap.restart_codex_on_switch);
+    let res = app_settings::apply("codex", || {
+        wire_codex(
+            &cfg_snap,
+            req.provider_id.as_deref(),
+            via_proxy,
+            req.model.as_deref(),
+            &available_models,
+        )
     });
+    let res = wiring::after_wiring("codex", restart, res);
     if res.is_ok() {
         if let Ok(mut w) = state.codex_watcher.lock() {
             w.invalidate();
@@ -2405,10 +2414,10 @@ async fn api_wire_opencode(
             &cfg,
             req.provider_id.as_deref(),
             req.model.as_deref(),
-            restart_app,
             &available_models,
         )
     });
+    let result = wiring::after_wiring("opencode", restart_app, result);
     match result {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => (
@@ -2488,10 +2497,10 @@ async fn api_wire_claude(
             &cfg,
             req.provider_id.as_deref(),
             req.model.as_deref(),
-            restart_app,
             &available_models,
         )
     });
+    let result = wiring::after_wiring("claude", restart_app, result);
     match result {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => (
@@ -2532,10 +2541,10 @@ async fn api_wire_gemini(
             &cfg,
             req.provider_id.as_deref(),
             req.model.as_deref(),
-            restart_app,
             &available_models,
         )
     });
+    let result = wiring::after_wiring("gemini", restart_app, result);
     match result {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => (
@@ -2576,10 +2585,10 @@ async fn api_wire_deepseek(
             &cfg,
             req.provider_id.as_deref(),
             req.model.as_deref(),
-            restart_app,
             &available_models,
         )
     });
+    let result = wiring::after_wiring("deepseek", restart_app, result);
     match result {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(msg) => (

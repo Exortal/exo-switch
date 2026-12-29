@@ -100,16 +100,8 @@ pub async fn set_models(
 }
 
 fn give(state: &AppState, app: &str, ids: &[String]) -> Result<String, String> {
-    if app == "codex" {
-        state.update_config(|cfg| {
-            let restart = cfg.restart_codex_on_switch;
-            super::models::set(app, cfg, ids, restart)
-        })
-    } else {
-        let mut cfg = (*state.config_snapshot()).clone();
-        let restart = cfg.restart_codex_on_switch;
-        super::models::set(app, &mut cfg, ids, restart)
-    }
+    let cfg = state.config_snapshot();
+    super::models::set(app, &cfg, ids, cfg.restart_codex_on_switch)
 }
 
 pub async fn undo(State(state): State<Arc<AppState>>, Path(app): Path<String>) -> Response {

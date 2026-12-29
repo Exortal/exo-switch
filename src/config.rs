@@ -95,8 +95,17 @@ pub fn codex_config_path() -> PathBuf {
         .join("config.toml")
 }
 
+/// Never share backups or undo steps across CODEX_HOME profiles. Legacy
+/// unscoped backups have no provenance, so leave them for manual recovery.
+pub fn codex_profile_id() -> String {
+    let hash = crate::updater::sha256_hex(codex_config_path().as_os_str().as_encoded_bytes());
+    hash[..24].to_string()
+}
+
 pub fn codex_backup_path() -> PathBuf {
-    data_dir().join("codex_config.backup.toml")
+    data_dir()
+        .join("codex_backups")
+        .join(format!("{}.toml", codex_profile_id()))
 }
 
 pub fn opencode_config_path() -> PathBuf {
@@ -828,7 +837,7 @@ fn write_config(cfg: &ProxyConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn is_valid_env_name(name: &str) -> bool {
+pub(crate) fn is_valid_env_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && !bytes[0].is_ascii_digit()

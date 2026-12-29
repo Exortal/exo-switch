@@ -108,6 +108,7 @@ pub fn codebuddy_dir() -> PathBuf {
 pub fn zcode_provider_config_path() -> PathBuf {
     let settings = |base: PathBuf| base.join(".zcode").join("v2");
     let moved = read_json_obj(&settings(home_dir()).join("setting.json"))
+        .unwrap_or_default()
         .get("dataBaseDir")
         .and_then(Value::as_str)
         .map(|dir| PathBuf::from(dir.trim()))
@@ -227,15 +228,17 @@ pub fn classify_extra_client(ua_lower: &str) -> Option<&'static str> {
 // Shared JSON / TOML / YAML atomic helpers
 // ---------------------------------------------------------------------------
 
-fn read_json_obj(path: &Path) -> Map<String, Value> {
-    if !path.exists() {
-        return Map::new();
+pub(crate) fn read_optional_text(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
     }
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+}
+
+pub(crate) fn read_json_obj(path: &Path) -> Result<Map<String, Value>, String> {
+    crate::app_settings::merge::parse_json(&read_optional_text(path)?)
+        .map_err(|why| format!("Cannot safely edit {}: {why}.", path.display()))
 }
 
 pub(crate) fn write_json_obj(path: &Path, obj: &Map<String, Value>) -> Result<(), String> {
@@ -543,7 +546,7 @@ fn wire_grok(
     models: &[String],
 ) -> Result<(), String> {
     let path = grok_config_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional_text(&path)?;
     let clean = existing
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -578,7 +581,7 @@ fn wire_grok(
 
 fn wire_openclaw(local_url: &str, primary_model: &str, models: &[String]) -> Result<(), String> {
     let path = openclaw_config_path();
-    let mut root = read_json_obj(&path);
+    let mut root = read_json_obj(&path)?;
     {
         let models_obj = ensure_obj(&mut root, "models");
         models_obj
@@ -613,7 +616,7 @@ fn wire_openclaw(local_url: &str, primary_model: &str, models: &[String]) -> Res
 
 fn wire_hermes(local_url: &str, primary_model: &str, models: &[String]) -> Result<(), String> {
     let path = hermes_config_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional_text(&path)?;
     let clean = existing
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -725,7 +728,7 @@ fn wire_pi(
     let models_path = dir.join("models.json");
     let settings_path = dir.join("settings.json");
 
-    let mut models_root = read_json_obj(&models_path);
+    let mut models_root = read_json_obj(&models_path)?;
     {
         let provs = ensure_obj(&mut models_root, "providers");
         let model_entries: Vec<Value> = models
@@ -745,7 +748,7 @@ fn wire_pi(
     }
     write_json_obj(&models_path, &models_root)?;
 
-    let mut settings = read_json_obj(&settings_path);
+    let mut settings = read_json_obj(&settings_path)?;
     settings.insert("defaultProvider".to_string(), json!("exoproxy"));
     settings.insert("defaultModel".to_string(), json!(primary_model));
     write_json_obj(&settings_path, &settings)
@@ -756,7 +759,7 @@ fn wire_omp(local_url: &str, primary_model: &str, models: &[String]) -> Result<(
     let models_path = dir.join("models.yml");
     let config_path = dir.join("config.yml");
 
-    let existing_models = fs::read_to_string(&models_path).unwrap_or_default();
+    let existing_models = read_optional_text(&models_path)?;
     let mut exo_block = format!(
         "  exoproxy:\n    baseUrl: {}\n    apiKey: \"exo-local-key\"\n    api: openai-completions\n    models:",
         yaml_quote(local_url)
@@ -771,7 +774,7 @@ fn wire_omp(local_url: &str, primary_model: &str, models: &[String]) -> Result<(
     atomic_write_file(&models_path, updated_models.as_bytes())
         .map_err(|e| format!("write omp models.yml failed: {}", e))?;
 
-    let existing_cfg = fs::read_to_string(&config_path).unwrap_or_default();
+    let existing_cfg = read_optional_text(&config_path)?;
     let clean_cfg = existing_cfg
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -799,7 +802,7 @@ fn wire_mcode(
     models: &[String],
 ) -> Result<(), String> {
     let path = mcode_config_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional_text(&path)?;
     let clean = existing
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -830,7 +833,7 @@ fn wire_mcode(
 
 fn wire_kimi(local_url: &str, primary_model: &str, models: &[String]) -> Result<(), String> {
     let path = kimi_config_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional_text(&path)?;
     let clean = existing
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -871,7 +874,7 @@ fn wire_kimi(local_url: &str, primary_model: &str, models: &[String]) -> Result<
 
 fn wire_agy(local_url: &str, primary_model: &str, models: &[String]) -> Result<(), String> {
     let path = agy_config_path();
-    let mut root = read_json_obj(&path);
+    let mut root = read_json_obj(&path)?;
     root.insert(
         "gateway".to_string(),
         json!({
@@ -893,7 +896,7 @@ fn wire_agy(local_url: &str, primary_model: &str, models: &[String]) -> Result<(
 
 fn wire_copilot(local_url: &str, primary_model: &str, models: &[String]) -> Result<(), String> {
     let prov_path = copilot_providers_path();
-    let mut root = read_json_obj(&prov_path);
+    let mut root = read_json_obj(&prov_path)?;
 
     let mut providers_arr = root
         .get("providers")
@@ -938,7 +941,7 @@ fn wire_copilot(local_url: &str, primary_model: &str, models: &[String]) -> Resu
     write_json_obj(&prov_path, &root)?;
 
     let settings_path = copilot_settings_path();
-    let mut settings = read_json_obj(&settings_path);
+    let mut settings = read_json_obj(&settings_path)?;
     settings.insert(
         "model".to_string(),
         json!(format!("exoproxy/{}", primary_model)),
@@ -956,7 +959,7 @@ fn wire_buddy_dir(
     write_settings: bool,
 ) -> Result<(), String> {
     let models_path = dir.join("models.json");
-    let mut root = read_json_obj(&models_path);
+    let mut root = read_json_obj(&models_path)?;
     let mut arr: Vec<Value> = root
         .get("models")
         .and_then(Value::as_array)
@@ -985,7 +988,7 @@ fn wire_buddy_dir(
 
     let settings_path = dir.join("settings.json");
     if write_settings || settings_path.exists() {
-        let mut settings = read_json_obj(&settings_path);
+        let mut settings = read_json_obj(&settings_path)?;
         settings.insert(
             "model".to_string(),
             json!(format!("{}{}", id_prefix, primary_model)),
@@ -1034,7 +1037,7 @@ fn wire_codebuddy(
 
 fn wire_zcode(display_name: &str, local_url: &str, models: &[String]) -> Result<(), String> {
     let path = zcode_provider_config_path();
-    let mut root = read_json_obj(&path);
+    let mut root = read_json_obj(&path)?;
     root.entry("schemaVersion".to_string())
         .or_insert_with(|| json!(1));
 
@@ -1087,7 +1090,7 @@ fn wire_qoder(
 ) -> Result<(), String> {
     for dir in qoder_dirs() {
         let path = dir.join("settings.json");
-        let mut root = read_json_obj(&path);
+        let mut root = read_json_obj(&path)?;
         {
             let provs = ensure_obj(&mut root, "providers");
             let model_entries: Vec<Value> = models
