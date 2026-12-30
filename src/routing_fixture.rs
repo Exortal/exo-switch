@@ -624,7 +624,7 @@ fn provider_answer(path: &str, stream: bool) -> Response {
                 ],
             )
         }
-        _ => {
+        "/v1/messages" => {
             let call = json!({"type":"tool_use","id":"c1","name":"read","input":{"path":"a.txt"}});
             (
                 json!({"id":"r","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"},call],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}),
@@ -638,6 +638,18 @@ fn provider_answer(path: &str, stream: bool) -> Response {
                     json!({"type":"content_block_stop","index":1}),
                     json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":2}}),
                     json!({"type":"message_stop"}),
+                ],
+            )
+        }
+        _ => {
+            let text = json!({"text":"hello"});
+            let call = json!({"functionCall":{"id":"c1","name":"read","args":{"path":"a.txt"}}});
+            let usage = json!({"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5});
+            (
+                json!({"candidates":[{"index":0,"content":{"role":"model","parts":[text,call]},"finishReason":"STOP"}],"modelVersion":"m","usageMetadata":usage}),
+                vec![
+                    json!({"candidates":[{"index":0,"content":{"role":"model","parts":[text]}}],"modelVersion":"m"}),
+                    json!({"candidates":[{"index":0,"content":{"role":"model","parts":[call]},"finishReason":"STOP"}],"modelVersion":"m","usageMetadata":usage}),
                 ],
             )
         }
@@ -661,7 +673,12 @@ fn provider_answer(path: &str, stream: bool) -> Response {
 /// Every app format against every provider format and every way to refuse one: the app must get
 /// the text and the tool call in its own format, and the second time without a detour.
 async fn check_every_format_with_every_provider() {
-    const PROVIDERS: &[&str] = &["/v1/responses", "/v1/chat/completions", "/v1/messages"];
+    const PROVIDERS: &[&str] = &[
+        "/v1/responses",
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/models/m:generateContent",
+    ];
     // Which addresses each provider was asked at. A provider is known by its key.
     let seen = Arc::new(std::sync::Mutex::new(HashMap::<String, Vec<String>>::new()));
     let log = seen.clone();
@@ -697,7 +714,8 @@ async fn check_every_format_with_every_provider() {
                     )
                         .into_response();
                 }
-                if path != PROVIDERS[speaks] {
+                let format_path = path.replace(":streamGenerateContent", ":generateContent");
+                if format_path != PROVIDERS[speaks] {
                     let (status, kind, text) = REFUSALS[how];
                     let text = text.replace("PATH", path.trim_start_matches("/v1/"));
                     return (
@@ -708,14 +726,19 @@ async fn check_every_format_with_every_provider() {
                         .into_response();
                 }
                 let v: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(v["model"], "m");
+                if speaks != 3 {
+                    assert_eq!(v["model"], "m");
+                }
                 assert_eq!(
                     v["tools"].as_array().map(Vec::len),
                     Some(1),
                     "{key} {path}: {v}"
                 );
                 assert!(v.to_string().contains("say hello"), "{key} {path}: {v}");
-                provider_answer(&path, v["stream"] == true)
+                provider_answer(
+                    &format_path,
+                    v["stream"] == true || path.contains(":streamGenerateContent"),
+                )
             }
         },
     );
@@ -724,7 +747,8 @@ async fn check_every_format_with_every_provider() {
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
     let schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
-    let apps: [(&str, Box<dyn Fn(bool) -> (String, Value)>); 4] = [
+    type ClientFixture<'a> = (&'static str, Box<dyn Fn(bool) -> (String, Value) + 'a>);
+    let apps: [ClientFixture<'_>; 4] = [
         (
             "responses",
             Box::new(|stream| {
@@ -801,13 +825,9 @@ async fn check_every_format_with_every_provider() {
             }
         }
     }
-    let providers: serde_json::Map<String, Value> = rounds.iter().map(|(_, _, stealth, id)| (id.clone(), json!({
-        "name":id,"base_url":format!("http://{addr}/v1"),"protocol":"auto","stealth_mode":stealth,"stealth_protocol_retry":true,"keys":[id]}))).collect();
-    let state = AppState::new(serde_json::from_value(json!({"default_provider":"none","max_retries":1,"notify_luna":false,"auto_failover":false,"providers":providers})).unwrap());
-
-    let run = |(a, stream, _, id): &(usize, bool, bool, String)| {
+    let run = |(a, stream, _, id): &(usize, bool, bool, String), state: Arc<AppState>| {
         let (a, stream, id) = (*a, *stream, id.clone());
-        let (apps, seen, state) = (&apps, &seen, &state);
+        let (apps, seen) = (&apps, &seen);
         async move {
             let mut bad = Vec::new();
             let (name, request) = &apps[a];
@@ -869,12 +889,22 @@ async fn check_every_format_with_every_provider() {
             bad
         }
     };
-    let bad: Vec<String> = futures_util::stream::iter(&rounds)
-        .map(run)
-        .buffer_unordered(32)
-        .collect::<Vec<_>>()
-        .await
-        .concat();
+    let mut bad = Vec::new();
+    // The protocol cache is intentionally bounded. Keep each batch below that
+    // limit so another case's eviction is not mistaken for a routing failure.
+    for batch in rounds.chunks(32) {
+        let providers: serde_json::Map<String, Value> = batch.iter().map(|(_, _, stealth, id)| (id.clone(), json!({
+            "name":id,"base_url":format!("http://{addr}/v1"),"protocol":"auto","stealth_mode":stealth,"stealth_protocol_retry":true,"keys":[id]}))).collect();
+        let state = AppState::new(serde_json::from_value(json!({"default_provider":"none","max_retries":1,"notify_luna":false,"auto_failover":false,"log_proxy_events":false,"providers":providers})).unwrap());
+        bad.extend(
+            futures_util::stream::iter(batch)
+                .map(|round| run(round, state.clone()))
+                .buffer_unordered(32)
+                .collect::<Vec<_>>()
+                .await
+                .concat(),
+        );
+    }
     assert!(rounds.len() > 600, "{}", rounds.len());
     assert!(
         bad.is_empty(),

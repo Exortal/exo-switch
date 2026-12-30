@@ -729,6 +729,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
         "build_name": BUILD_NAME,
         "platform": std::env::consts::OS,
         "local_url": base_local_url(),
+        "window_title": browser_window_title(),
         "enabled": state.enabled.load(Ordering::Relaxed),
         "onboarding_seen": cfg_snap.onboarding_seen,
         "auto_start": is_auto_start_enabled(),
@@ -2914,7 +2915,17 @@ mod port_tests {
     }
 }
 
-/// Brings up the dashboard window that a browser already shows. False if there is none.
+// This public identifier is unrelated to management credentials. Only a paired
+// dashboard applies it, so tray reuse cannot select a stale or unpaired window.
+fn browser_window_title() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        format!("Exo Switch [{}]", &id[..12])
+    })
+}
+
+/// Brings up this backend's paired browser dashboard. False if there is none.
 #[cfg(windows)]
 fn show_browser_window() -> bool {
     use std::ffi::c_void;
@@ -2934,7 +2945,7 @@ fn show_browser_window() -> bool {
     const SW_RESTORE: i32 = 9;
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     // Only an app window has the page's title alone. A tab adds the browser's name.
-    let (class, title) = (wide("Chrome_WidgetWin_1"), wide("Exo Switch"));
+    let (class, title) = (wide("Chrome_WidgetWin_1"), wide(browser_window_title()));
     let mut window = std::ptr::null_mut();
     // SAFETY: both strings end in a zero, and every handle comes from the system.
     unsafe {

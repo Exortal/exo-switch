@@ -56,11 +56,15 @@ try {
   await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
     await send('Page.navigate', { url: base + '/_ui' });
     await until("document.querySelector('dialog[aria-label=\"Pair Exo Switch\"]')?.open");
+    assert.equal(await evaluate('document.title'), 'Exo Switch', 'an unpaired window cannot be reused by the tray');
     // Do not put the session itself in a browser argument, URL log or assertion.
     await send('Page.navigate', { url: launcher });
     await until("location.pathname === '/_ui' && document.querySelector('#guideBg')?.open");
     assert.equal(await evaluate('location.hash.length'), 0);
     assert.equal(await evaluate('S.local_url'), base);
+    const title = await evaluate('document.title');
+    assert.match(title, /^Exo Switch \[[a-f0-9]{12}\]$/);
+    assert.equal(await evaluate('S.window_title'), title);
     assert.ok(await evaluate("!!sessionStorage.getItem('exo.management') && !localStorage.getItem('exo.management')"));
     assert.ok(await inPage(async () => {
       const state = await fetch('/_api/state');
@@ -78,6 +82,7 @@ try {
     await send('Page.reload');
     await until("!window.beforeSmokeReload && typeof S !== 'undefined' && S.local_url && S.onboarding_seen");
     assert.equal(await inPage(async () => (await fetch('/_api/state')).status), 200);
+    assert.equal(await evaluate('document.title'), title, 'the same backend keeps its paired window identity');
     assert.deepEqual(problems, []);
   });
   const overlay = await request('/_ui/exa');

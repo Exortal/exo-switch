@@ -2806,6 +2806,7 @@ async function fetchState() {
     const next = await r.json();
     if (!next?.settings || !Array.isArray(next.providers)) return;
     S = next;
+    if (/^Exo Switch \[[a-f0-9]{12}\]$/.test(S.window_title || '')) document.title = S.window_title;
   } catch { return; }
   if (S.version) {
     if (_bootVersion && _bootVersion !== versionLabel()) {
@@ -3026,19 +3027,35 @@ async function saveSetting(change) {
   return false;
 }
 
+const pendingSettings = new Set();
 async function toggleBoolSetting(key) {
+  if (pendingSettings.has(key)) return;
   const cur = ['session_compact_fallback', 'show_balances'].includes(key) ? S.settings[key] !== false : !!S.settings[key];
   const next = !cur;
-  S.settings[key] = next;
+  const handler = `toggleBoolSetting('${key}')`;
+  const controls = [...document.querySelectorAll('[onclick],[onchange]')]
+    .filter(el => el.getAttribute('onclick') === handler || el.getAttribute('onchange') === handler)
+    .map(el => [el, el.disabled]);
+  pendingSettings.add(key);
+  controls.forEach(([el]) => { el.disabled = true; el.setAttribute('aria-busy', 'true'); });
+  // In particular, do not claim that Privacy Guard is enabled before the
+  // backend accepts it. A failed refresh must not leave an optimistic value.
   renderSettings();
-  if (!await saveSetting({ [key]: next })) return;
-  if (key === 'background_updates') scheduleUpdateChecks();
-  if (key === 'location_lookups') {
-    ServerMap.asked = false;
-    if (!next) ServerMap.off();
+  try {
+    if (!await saveSetting({ [key]: next })) return;
+    S.settings[key] = next;
+    if (key === 'background_updates') scheduleUpdateChecks();
+    if (key === 'location_lookups') {
+      ServerMap.asked = false;
+      if (!next) ServerMap.off();
+    }
+    const names = { auto_failover: 'Automatic backups', strict_model_failover: 'Same model only', privacy_filter_enabled: 'Hiding private details', decacher_enabled: 'Always asking fresh', external_cache_enabled: 'Saved answers', model_upgrader_enabled: 'Model upgrades', session_compact_fallback: 'Summaries by the provider', show_balances: 'Showing balances' };
+    toast(names[key] ? `${names[key]}: ${next ? 'on' : 'off'}` : 'Setting saved');
+  } finally {
+    pendingSettings.delete(key);
+    controls.forEach(([el, disabled]) => { el.disabled = disabled; el.removeAttribute('aria-busy'); });
+    renderSettings();
   }
-  const names = { auto_failover: 'Automatic backups', strict_model_failover: 'Same model only', privacy_filter_enabled: 'Hiding private details', decacher_enabled: 'Always asking fresh', external_cache_enabled: 'Saved answers', model_upgrader_enabled: 'Model upgrades', session_compact_fallback: 'Summaries by the provider', show_balances: 'Showing balances' };
-  toast(names[key] ? `${names[key]}: ${next ? 'on' : 'off'}` : 'Setting saved');
 }
 
 const toolEl = id => document.getElementById(id);

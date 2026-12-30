@@ -1102,7 +1102,9 @@ mod tests {
                 "demo-node-tests",
                 &argv,
                 json!({}),
-                MAX_TIMEOUT_MS,
+                // This runs an entire test suite, not a plugin action. Leave
+                // the production action deadline unchanged under build load.
+                60_000,
             )
             .await
             .unwrap_or_else(|error| panic!("{suite:?}: {error}"));

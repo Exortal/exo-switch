@@ -18,8 +18,9 @@ and retains both requested source histories:
   still points to A1. The `feat/safe-settings-many-providers-usage` ref is an
   ancestor already included in the integration.
 
-The two histories are joined by the genuine two-parent merge `d543736`; attribution
-and the original commits remain visible in git history. The source version is now
+The initial histories are joined by the genuine two-parent merge `d543736`;
+`4b7f5c6` retains the later Alpha 2A history. Attribution and the original
+commits remain visible in git history. The source version is now
 consistently **2.1.0**. It is a proposed source version, not a published release:
 the latest official release remains **v2.0.4**.
 
@@ -209,6 +210,11 @@ The integration found several issues neither report fully captured:
 - The mascot notice loader now treats an unavailable or malformed notice
   response as an empty notice list, so the unpaired dashboard cannot crash
   while the management session is being established.
+- Boolean setting switches no longer display an optimistic value before the
+  backend confirms a save. A failed save plus failed refresh cannot falsely
+  claim Privacy Guard is enabled. Pending switches are disabled and duplicate
+  writes are rejected. Dashboard tests await completion, exercise slow saves
+  and simulate both failure paths rather than relying on a 200 ms sleep.
 
 ## Alpha 2A follow-up
 
@@ -216,9 +222,19 @@ The later Alpha 2A commit is retained through a further merge. Its desktop
 changes locate sibling development builds, reuse an existing Windows browser
 dashboard from the tray, and keep full-height window controls visible in narrow
 windows. Browser reuse is limited to launches from the current backend so its
-first launch can deliver a fresh management pairing after a restart. Windows
-binaries use the static MSVC runtime, including package builds
-whose environment flags override Cargo configuration.
+first launch can deliver a fresh management pairing after a restart.
+Browser reuse also matches a non-secret, per-backend window identity that is
+applied only after a successful paired state request, not a generic page title.
+This prevents later tray clicks from selecting another backend, an expired
+dashboard or an unpaired tab. The pairing smoke test covers the title lifecycle.
+Windows builds enable the static MSVC runtime, including package builds
+whose environment flags override Cargo configuration. PE inspection confirms
+that neither executable imports the separately redistributed VCRUNTIME/MSVCP
+DLLs. The desktop shell still imports the
+[Universal CRT supplied by Windows 10 and 11](https://learn.microsoft.com/cpp/windows/universal-crt-deployment);
+this is not a claim of a completely static Windows binary. Install guidance
+distinguishes those proposed 2.1.0 packages from the published 2.0.4 assets
+that still require the separate redistributable.
 
 Its relay compatibility cases revealed additional gaps. Auto negotiation now
 recognizes disabled-format replies, localized endpoint refusals and relay
@@ -226,7 +242,28 @@ conversion errors. It can offer Messages for any model and Gemini for a generic
 relay. A home page returned as HTTP 200 becomes an endpoint error, preventing
 false inference success and allowing permitted negotiation. The source's HTTP
 matrix is adapted to the existing isolated fixtures and exercises text, tools,
-streaming, ordinary replies, learned routes and unrelated errors.
+streaming, ordinary replies, learned routes and unrelated errors for all four
+upstream formats. It uses 880 configurations and two passes per configuration.
+Small independent batches prevent the intentional 512-entry hint limit from
+invalidating another case's second pass. Per-request deadlines report the
+configuration and attempted endpoints instead of an opaque fixture timeout.
+
+Parameter, image, credential, balance, quota and missing-model errors are not
+endpoint refusals, even when they mention an API name or documentation URL.
+Regression tests cover those negative cases, localized refusals, hint expiry,
+cache bounds, explicit selections and stream-specific learning. The signature
+cache's capacity test now uses a local cache so it cannot evict another test's
+replay fixtures while the suite runs concurrently. Its production retention
+and size limits are unchanged.
+
+The final December 30, 2026 dependency scan also found the newly published
+RUSTSEC-2026-0740 and RUSTSEC-2026-0741 advisories in the Linux D-Bus stack.
+Both lockfiles now select `zbus`/`zbus_macros` 5.19.2, `zvariant` 5.15.2 and
+`zvariant_utils` 4.2.1, without unrelated dependency updates. A repeat scan
+against RustSec database `55fbfd28e673c42dbf029e5ad0271f8b8c68d22f` reports
+zero active vulnerabilities in either workspace. Maintenance notices remain
+for `chrono` (backend only), `zbus_names`, `zvariant` and `zvariant_derive`;
+they are not suppressed or represented as active vulnerabilities.
 
 The integration retains the existing per-request candidate plan, bounded
 endpoint/model/client/streaming hints, explicit protocol selections, and the
@@ -281,13 +318,34 @@ Provider evidence used for the compatibility corrections:
 ## Verification method and remaining limits
 
 The verification used synthetic credentials, disposable profiles, local HTTP
-fixtures for all 67 provider presets, realistic JSON/SSE/error fixtures,
-Chromium dashboard/pairing smoke tests, locked Rust tests, strict Clippy,
-package path scans and dependency audits. The final backend suite reports
-371 passed and 7 ignored, including Gemini resource-path and compatibility
-regressions. The Windows packaged backend build reports PE version
-2.1.0 and passes the path scan. Hosted installer compilation remains a CI
-responsibility because Inno Setup is not installed on the development machine.
+fixtures for all 67 provider presets and realistic JSON/SSE/error fixtures.
+The final local results are:
+
+- Backend tests: **374 passed, 0 failed, 7 ignored**. The ignored tests need
+  optional installed harnesses, real profiles or separately enabled fixtures.
+- Relay HTTP matrix: **880 configurations, two passes each**, covering all four
+  client and upstream formats, streaming, tools and refusal/error handling.
+- Desktop shell tests: **2 passed**. Strict Clippy passes in both workspaces.
+- Offline Node plugin tests: **28 passed, 1 optional installed-OpenCode probe
+  skipped**. The Rust wrapper allows 60 seconds for this whole test suite;
+  production plugin actions keep their 15-second deadline.
+- Chromium dashboard and pairing smoke tests pass, including slow/failed
+  setting writes, duplicate submissions, occupied ports and paired-window reuse.
+- Both Rust format checks, integration-wide whitespace checks and tracked-file
+  secret checks pass. No generated profiles, binaries or private reports are
+  included in the source diff.
+- Both dependency audits report zero active vulnerabilities against the
+  recorded RustSec database. Maintenance notices remain visible. Locked Linux
+  dependency resolution also selects the patched D-Bus stack.
+- Locked package-environment release builds pass for both Windows executables.
+  Both report version 2.1.0 and pass ASCII and both-offset UTF-16 profile-path
+  scans. Normal/delayed PE imports contain no separately redistributed
+  VCRUNTIME/MSVCP DLLs; the shell still uses the Windows-supplied Universal CRT.
+- The portable ZIP passes its explicit contents allowlist. Shortcut selection,
+  locked-install rollback and source/package version checks also pass.
+
+Hosted Linux and installer compilation remain CI responsibilities; Inno Setup
+is not installed on the development machine. No release or tag was created.
 
 The following are deliberately not claimed:
 

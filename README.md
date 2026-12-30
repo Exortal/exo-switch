@@ -117,9 +117,13 @@ line in the manifest **before** running or extracting it. Stop on any mismatch.
 
 ### Windows x64
 
-Use Windows 10 or 11, [Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)
-and the [Visual C++ x64 runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
-The backend needs `VCRUNTIME140.dll`; the new package does not ship a loose copy.
+Use Windows 10 or 11 and [Edge WebView2](https://developer.microsoft.com/microsoft-edge/webview2/).
+The published v2.0.4 assets also need the
+[Visual C++ x64 runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+The proposed v2.1.0 package builds do not import the separately redistributed
+VCRUNTIME/MSVCP DLLs, so those builds do not need a separate redistributable or a
+loose `VCRUNTIME140.dll`. The desktop shell still uses the
+[Universal CRT included with Windows 10 and 11](https://learn.microsoft.com/cpp/windows/universal-crt-deployment).
 
 ```powershell
 $version = '2.0.4'  # replace with the release you downloaded
@@ -252,7 +256,7 @@ node scripts/smoke-pairing.mjs    # isolated test router and browser profile
 
 ## Troubleshooting
 
-- **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` sits in the same folder as `exo-switch.exe` (the installer handles this automatically), and install WebView2 plus the Visual C++ x64 runtime. If the shell is unavailable, Exo falls back to a private browser launcher.
+- **Window doesn't open in the native Tauri shell** — Make sure `exo-switch-ui.exe` sits in the same folder as `exo-switch.exe` (the installer handles this automatically), and install WebView2. Published v2.0.4 assets also need the Visual C++ x64 runtime; the proposed v2.1.0 package builds do not. If the shell is unavailable, Exo falls back to a private browser launcher.
 - **Port `8791` already in use** — Exo Switch chooses another loopback port and records it beside the private launcher as `.port`. Re-run wiring for tools that cached the previous route; copy the current address from **Apps**. The bare HTTP address cannot edit configuration.
 - **Codex still pointing to an old provider** — Open **Apps** and connect Codex again, or use the profile-specific backup under `~/ExoProxy/codex_backups/<profile-id>.toml` after reviewing the undo/history report.
 - **Import asks for credentials** — This is intentional when an address is ambiguous or changed. Review skipped entries or changed destinations before supplying a credential.

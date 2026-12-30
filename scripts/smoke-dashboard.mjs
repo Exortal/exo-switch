@@ -14,7 +14,7 @@ const state = {version:'test', enabled:true, onboarding_seen:false, default_prov
   settings:{hide_mascot:false, show_balances:true, history_sources:[], failover_queue:[], blocked_models:[], auto_check:{}, dubias:{enabled:false,hours:24,on_switch:true,watch:[]}},
   activity:[], model_usage:[], breakers:[], total_requests:0, total_input_tokens:0, total_output_tokens:0};
 let balanceReads = 0, balances = {mock:{ok:true, status:'ok', display:'$12.40', detail:'', low:false, checked_at:1800000000, plan:null, amounts:[{left:12.4, total:20, currency:'USD'}], windows:[]}};
-let refuse = '', skillCalls = 2, hold = null, brokenSkills = false, skillTime = 0, refuseSettings = '';
+let refuse = '', skillCalls = 2, hold = null, brokenSkills = false, skillTime = 0, refuseSettings = '', holdSettings = null;
 const extra = {id:'other', name:'<b>Second</b>', base_url:'https://api.openai.com/v1', route:'/p/other/v1', key_count:1, protocol:'openai', probe:{models:['local-model','x"<i>'], model_results:{}}};
 const posts = [], images = [];
 const server = http.createServer(async (req, res) => {
@@ -63,6 +63,7 @@ const server = http.createServer(async (req, res) => {
         if (p === '/_api/onboarding/seen') { state.onboarding_seen = true; state.settings.hide_mascot = data.hide_mascot; }
         if (p === '/_api/import') return json({ok:true, imported:1, skipped:1, revision:42, changes:{added:0, updated:1, removed:1, redirected:1, settings:['auto_failover'], provider_fields:['base_url']}});
         if (p === '/_api/import/router') return json({ok:true, imported:1, keys:1, skipped:0, unmatched:0});
+        if (p === '/_api/settings' && holdSettings) await new Promise(resolve => holdSettings(resolve));
         if (p === '/_api/settings' && refuseSettings) return json({ok:false, message:refuseSettings});
         if (p === '/_api/dubias/ask') { const side = (t) => ({id:5,kind:'ask',pid:t.pid,provider:t.pid,model:t.model,output:'',thinking:'',verdict:''}); return json({ok:true, record:{...side(data),prompt:data.prompt,rivals:data.against.map(side)}}); }
         if (p === '/_api/settings') Object.assign(state.settings, data);
@@ -366,12 +367,35 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await evaluate("fetchState()");
   await evaluate("switchView('settings')");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#view-settings :is(button,input:not([hidden]),select,textarea)')].filter((e)=>!(e.getAttribute('aria-label')||e.textContent.trim()&&e.tagName==='BUTTON'||e.labels?.length)).map((e)=>e.outerHTML)"),[]);
-  const flip = () => evaluate("(async()=>{const b=byId('swPrivacy').parentElement;b.focus();b.click();await new Promise(r=>setTimeout(r,200));return b.getAttribute('aria-checked')})()");
+  const flip = async () => {
+    await evaluate("{ const b = byId('swPrivacy').parentElement; b.focus(); b.click(); }");
+    await until("!byId('swPrivacy').parentElement.disabled");
+    return evaluate("byId('swPrivacy').parentElement.getAttribute('aria-checked')");
+  };
   refuseSettings = 'The disk is full.';
   assert.equal(await flip(),'false');
   refuseSettings = '';
-  assert.equal(await flip(),'true');
+  let releaseSetting;
+  const settingHeld = new Promise(resolve => { holdSettings = release => { releaseSetting = release; resolve(); }; });
+  const changing = flip();
+  await settingHeld;
+  assert.deepEqual(await evaluate("[!!S.settings.privacy_filter_enabled, byId('swPrivacy').parentElement.getAttribute('aria-checked'), byId('swPrivacy').parentElement.disabled]"), [false,'false',true]);
+  const sentSettings = posts.filter(x => x.p === '/_api/settings').length;
+  await evaluate("byId('swPrivacy').parentElement.click()");
+  assert.equal(posts.filter(x => x.p === '/_api/settings').length, sentSettings, 'a pending switch cannot submit twice');
+  holdSettings = null;
+  releaseSetting();
+  assert.equal(await changing,'true');
   await flip();
+  assert.deepEqual(await inPage(async () => {
+    const original = window.fetch;
+    try {
+      window.fetch = (...args) => String(args[0]).startsWith('/_api/')
+        ? Promise.reject(new TypeError('Failed to fetch')) : original(...args);
+      await toggleBoolSetting('privacy_filter_enabled');
+      return [!!S.settings.privacy_filter_enabled, byId('swPrivacy').parentElement.getAttribute('aria-checked')];
+    } finally { window.fetch = original; }
+  }), [false,'false'], 'a failed save and refresh never claim protection is enabled');
   await evaluate("byId('addQueueSelect').value='other';addToFailoverQueue()");
   await evaluate("byId('addQueueSelect').value='mock';addToFailoverQueue()");
   await until("document.querySelectorAll('#failoverQueueList li').length === 2 && byId('addQueueBtn').disabled");

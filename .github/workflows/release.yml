@@ -270,7 +270,7 @@ jobs:
 
           ## How to Install / Upgrade
 
-          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). Requires WebView2 and the Microsoft Visual C++ x64 runtime. Quit the window and tray before a manual upgrade. The in-app installer needs a recent, signed-in GitHub CLI (gh) to verify the checksum manifest attestation.
+          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). Requires WebView2. On Windows 10 and 11, these package builds do not need a separate Visual C++ redistributable. Quit the window and tray before a manual upgrade. The in-app installer needs a recent, signed-in GitHub CLI (gh) to verify the checksum manifest attestation.
 
           **Linux x64:** Download **`exo-switch-v{ver}-linux-x64.tar.gz`**, extract it, and run `./install-linux.sh` (add `--autostart` for login startup). Requires `webkit2gtk-4.1` and `gtk3` for the desktop window; the `exo-switch` backend also runs headless or in any browser with zero GTK deps.
 

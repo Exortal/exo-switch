@@ -260,9 +260,6 @@ pub(crate) fn unsupported(status: u16, detail: &str) -> bool {
         return false;
     }
     if matches!(status, 404 | 405 | 415 | 501) {
-        if names_format(&detail) {
-            return true;
-        }
         // Many APIs put an identifier between "model" and "not found".
         // A missing model, conversation or tool is not a missing endpoint.
         let resource_missing = [
@@ -286,7 +283,6 @@ pub(crate) fn unsupported(status: u16, detail: &str) -> bool {
                 "unavailable model",
                 "no access",
                 "not implemented",
-                "unsupported",
             ]
             .iter()
             .any(|text| detail.contains(text));
@@ -368,6 +364,7 @@ mod tests {
             (404, "API key not found"),
             (404, "deployment selected does not exist"),
             (404, "models/selected was not found"),
+            (404, "model selected was not found on /v1/messages"),
             (501, "tool is not implemented"),
             (401, "unsupported endpoint"),
             (402, "Responses API is unavailable"),

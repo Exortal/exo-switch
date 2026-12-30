@@ -23,20 +23,28 @@ fn kept() -> &'static Mutex<Kept> {
 }
 
 fn keep(call_id: &str, signature: Option<&str>) {
-    let Some(signature) = signature.filter(|s| !s.is_empty() && s.len() <= LONGEST) else {
-        return;
-    };
-    let mut kept = kept().lock().unwrap_or_else(PoisonError::into_inner);
-    if kept
-        .by_call
-        .insert(call_id.into(), signature.into())
-        .is_none()
-    {
-        kept.oldest_first.push_back(call_id.into());
-    }
-    if kept.oldest_first.len() > MOST {
-        if let Some(oldest) = kept.oldest_first.pop_front() {
-            kept.by_call.remove(&oldest);
+    kept()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keep(call_id, signature);
+}
+
+impl Kept {
+    fn keep(&mut self, call_id: &str, signature: Option<&str>) {
+        let Some(signature) = signature.filter(|s| !s.is_empty() && s.len() <= LONGEST) else {
+            return;
+        };
+        if self
+            .by_call
+            .insert(call_id.into(), signature.into())
+            .is_none()
+        {
+            self.oldest_first.push_back(call_id.into());
+        }
+        if self.oldest_first.len() > MOST {
+            if let Some(oldest) = self.oldest_first.pop_front() {
+                self.by_call.remove(&oldest);
+            }
         }
     }
 }
@@ -213,10 +221,16 @@ mod tests {
 
     #[test]
     fn only_so_many_are_kept() {
+        let mut kept = Kept::default();
         for n in 0..MOST + 5 {
-            keep(&format!("many-{n}"), Some("s"));
+            kept.keep(&format!("many-{n}"), Some("s"));
         }
-        assert!(kept().lock().unwrap().by_call.len() <= MOST);
-        assert!(of(&format!("many-{}", MOST + 4)).is_some());
+        assert!(kept.by_call.len() <= MOST);
+        assert!(!kept.by_call.contains_key("many-0"));
+        assert!(kept.by_call.contains_key(&format!("many-{}", MOST + 4)));
+        kept.keep("empty", Some(""));
+        kept.keep("large", Some(&"x".repeat(LONGEST + 1)));
+        assert!(!kept.by_call.contains_key("empty"));
+        assert!(!kept.by_call.contains_key("large"));
     }
 }

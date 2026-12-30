@@ -461,8 +461,8 @@ tbody td { font-family: inherit; font-size: 12.5px; padding: 9px 18px; }
 .framed .win { display: flex; }
 .win button { width: 46px; height: 100%; display: grid; place-items: center; padding: 0; border: 0; border-radius: 0; background: none; color: var(--text); cursor: default; }
 .win svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
-.win button:hover { background: rgba(255, 255, 255, .1); }
-.win button:active { background: rgba(255, 255, 255, .06); }
+.win button:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.win button:active { background: color-mix(in srgb, currentColor 14%, transparent); }
 .win button:focus-visible { outline-offset: -3px; }
 .win #winClose:hover { background: #c42b1c; color: #fff; }
 .win #winClose:active { background: #b3271a; }
