@@ -1,30 +1,31 @@
-// A throwaway Chromium profile and loopback-only browser traffic for both tests.
+// A throwaway Chromium profile and loopback-only browser traffic for the smoke and theme tests.
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { testProcess } from './test-process.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-export async function withBrowser(run) {
+export async function withBrowser(run, executable) {
   const problems = [];
   const prefix = path.join(os.tmpdir(), 'exo-smoke-');
   const profile = await fs.mkdtemp(prefix);
-  const bin = process.env.CHROME_BIN || (process.platform === 'win32' ? path.join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe') : 'chromium');
+  const bin = executable || process.env.CHROME_BIN || (process.platform === 'win32' ? path.join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe') : 'chromium');
   const browser = spawn(bin, ['--headless=new','--remote-debugging-port=0','--user-data-dir='+profile,
     '--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-gpu',
     '--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--window-size=1180,800','about:blank'],
-    {stdio:'ignore', windowsHide:true});
+    { ...testProcess(), stdio: 'ignore' });
   let startError; browser.on('error', e => { startError = e; });
   const stopped = new Promise(resolve => { browser.once('exit', resolve); browser.once('error', resolve); });
   let ws;
   try {
-    let target;
+    let target, port;
     for (let i=0; i<100 && !target; i++) {
       if (startError) throw startError;
       if (browser.exitCode !== null) throw Error('Chromium exited before startup');
       try {
-        const port = (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
+        port = (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
         const targets = await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
         target = targets.find(t => t.type === 'page');
       } catch { await sleep(100); }
@@ -69,7 +70,7 @@ export async function withBrowser(run) {
     await send('Runtime.enable');
     await send('Page.enable');
     await send('Log.enable');
-    return await run({ send, evaluate, until, inPage, problems });
+    return await run({ send, evaluate, until, inPage, problems, port: Number(port) });
   } finally {
     // Asked to close, the browser lets go of its files. Killed, it can hold on to them for a while.
     if (ws?.readyState === 1) ws.send(JSON.stringify({id:0,method:'Browser.close'}));

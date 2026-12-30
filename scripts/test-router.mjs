@@ -1,5 +1,6 @@
 // Build the cfg(test) router, never a release binary that can access real profiles.
 import { execFileSync } from 'node:child_process';
+import { noGitPrompts, testProcess } from './test-process.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +11,7 @@ const windows = process.platform === 'win32';
 
 export async function build(demo) {
   console.log('Building…');
-  const out = execFileSync('cargo', ['test', '--locked', '--no-run', '--message-format=json'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
+  const out = execFileSync('cargo', ['test', '--locked', '--no-run', '--message-format=json'], { ...testProcess(), cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
   const made = out.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
   const program = made.find((m) => m.executable && m.profile?.test && m.target.name === 'exo-switch')?.executable;
   if (!program) throw new Error('The build made no test program.');
@@ -33,7 +34,7 @@ export function environment(demo, port) {
   const system = windows ? [path.join(process.env.SystemRoot, 'System32')] : ['/usr/bin', '/bin'];
   const temp = path.join(demo, 'temp');
   fs.mkdirSync(temp, { recursive: true });
-  return { ...env, PATH: [bin, ...system].join(path.delimiter), HOME: home, USERPROFILE: home, TEMP: temp, TMP: temp, TMPDIR: temp,
+  return { ...env, ...noGitPrompts, PATH: [bin, ...system].join(path.delimiter), HOME: home, USERPROFILE: home, TEMP: temp, TMP: temp, TMPDIR: temp,
     APPDATA: path.join(home, 'AppData', 'Roaming'), LOCALAPPDATA: path.join(home, 'AppData', 'Local'), XDG_CONFIG_HOME: path.join(home, '.config'),
     CODEX_HOME: path.join(home, '.codex'), EXO_TEST_PROFILE: home, EXO_DEMO_PORT: String(port), EXO_SWITCH_PORT: String(port), NO_PROXY: '127.0.0.1,localhost' };
 }

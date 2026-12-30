@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_TERMINAL_PROMPT: '0'
+  GCM_INTERACTIVE: 'never'
+  GCM_GUI_PROMPT: 'false'
+
 jobs:
   check-windows:
     name: Build & Secret Hygiene (Windows)
