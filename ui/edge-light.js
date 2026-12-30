@@ -28,11 +28,13 @@ const EdgeLight = {
     EdgeLight.raf = 0;
   },
   next() {
-    if (!EdgeLight.running || document.hidden || EdgeLight.lost) { EdgeLight.raf = 0; return; }
-    if (calm.matches) { EdgeLight.raf = 0; EdgeLight.draw(true); return; }
+    if (EdgeLight.raf || !EdgeLight.running || document.hidden || EdgeLight.lost) return;
+    if (calm.matches) { EdgeLight.draw(true); return; }
     EdgeLight.raf = requestAnimationFrame(EdgeLight.tick);
   },
   tick(now) {
+    EdgeLight.raf = 0;
+    if (calm.matches) { EdgeLight.next(); return; }
     const gap = 1000 / EdgeLight.FPS;
     // A little early still counts, or a 60 Hz screen would skip every second turn.
     if (!EdgeLight.last || now - EdgeLight.last >= gap - 4) {
@@ -75,6 +77,7 @@ const EdgeLight = {
       canvas.addEventListener('webglcontextrestored', () => { EdgeLight.lost = false; });
       addEventListener('resize', () => { if (EdgeLight.running) { EdgeLight.size(); if (!EdgeLight.raf) EdgeLight.next(); } }, { passive: true });
       document.addEventListener('visibilitychange', () => { EdgeLight.last = 0; if (EdgeLight.running && !EdgeLight.raf) EdgeLight.next(); });
+      reduced.addEventListener('change', () => { EdgeLight.last = 0; EdgeLight.next(); });
     }
     return true;
   },

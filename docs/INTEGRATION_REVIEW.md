@@ -197,6 +197,11 @@ The integration found several issues neither report fully captured:
   onboarding.
 - Compaction now reports clipped text and omitted attachments accurately,
   including reused cached prefixes, and preserves exact input when disabled.
+- Starting the edge light could schedule two animation callbacks because both
+  initial sizing and startup requested a frame. The scheduler now holds one
+  pending callback and resumes when the system's reduced-motion preference
+  changes. The dashboard smoke test exercises both preferences explicitly and
+  waits for the selected corner radius to reach the rendered surfaces.
 
 ## Protocol coverage matrix
 

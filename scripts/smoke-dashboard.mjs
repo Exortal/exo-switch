@@ -407,6 +407,12 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   assert.deepEqual(await evaluate("switchView('providers');[asked,Context.stale]"),[1,false]);
   await evaluate("Context.refresh=realRefresh");
   // The light round the window: off means off, and it rests when there is nothing to do.
+  const setReducedMotion = (value) => send('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-reduced-motion', value }],
+  });
+  await setReducedMotion('no-preference');
+  await until("!calm.matches");
+  await evaluate("S.activity = [{id: 6, status: 0}]");
   const light = () => evaluate("(()=>{WinFrame.show();const b=byId('winFrame').classList;return [b.contains('busy'),b.contains('drawn'),!!EdgeLight.raf]})()");
   await evaluate("switchView('settings');document.querySelector('#view-settings [data-edge=off]').click()");
   assert.equal((await light())[0],false);
@@ -414,21 +420,39 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   assert.deepEqual(await evaluate("[...document.querySelectorAll('[data-edge][aria-pressed=true]')].map((b)=>b.dataset.edge)"),['off','off']);
   await evaluate("document.querySelector('#view-settings [data-edge=ring]').click()");
   assert.deepEqual(await light(),[true,false,false]);
-  // This browser has no graphics card. Here it draws anyway, but only for this check.
-  await evaluate("window.realContext=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(kind,how){return realContext.call(this,kind,{...how,failIfMajorPerformanceCaveat:false})};EdgeLight.stop();EdgeLight.failed=false;document.querySelector('#view-settings [data-edge=frame]').click()");
+  // Allow software WebGL for this check. Count only callbacks owned by EdgeLight.
+  const frames = await inPage(() => {
+    window.realContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(kind, options) {
+      return realContext.call(this, kind, { ...options, failIfMajorPerformanceCaveat: false });
+    };
+    const request = window.requestAnimationFrame;
+    let frames = 0;
+    window.requestAnimationFrame = (callback) => {
+      if (callback === EdgeLight.tick) frames++;
+      return request(callback);
+    };
+    try {
+      EdgeLight.stop();
+      EdgeLight.failed = false;
+      document.querySelector('#view-settings [data-edge=frame]').click();
+      return frames;
+    } finally { window.requestAnimationFrame = request; }
+  });
   const [busy, drawn, moving] = await light();
-  // Headless runners may advertise prefers-reduced-motion. In that mode WebGL
-  // still draws the static frame, but EdgeLight deliberately does not retain an
-  // animation-frame handle. Test both branches instead of making CI depend on
-  // the runner's accessibility preference.
-  const calmMotion = await evaluate("calm.matches");
-  assert.deepEqual([busy, moving],[true, drawn && !calmMotion]);
+  assert.deepEqual([busy, moving, frames], [true, drawn, Number(drawn)]);
   if (drawn) {
     assert.equal(await evaluate("EdgeLight.gl.getError()"),0);
+    await setReducedMotion('reduce');
+    await until("calm.matches && !EdgeLight.raf");
+    assert.deepEqual(await light(), [true, true, false]);
+    await setReducedMotion('no-preference');
+    await until("!calm.matches");
+    assert.deepEqual(await light(), [true, true, true]);
     await evaluate("EdgeLight.pulse();innerWidth;dispatchEvent(new Event('resize'));Look.set('motion',false)");
     await until("!EdgeLight.raf");
     await evaluate("Look.set('motion',true)");
-    assert.equal((await light())[2],!calmMotion);
+    assert.equal((await light())[2],true);
   } else {
     assert.equal(await evaluate("EdgeLight.failed"),true);
   }
@@ -450,7 +474,8 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await evaluate("Relay.find('m:mock/+').click()");
   assert.equal(await evaluate("document.querySelectorAll('#relayModels .node').length"),11);
   await evaluate("S.activity.length=0;document.querySelector('#lookCorners [data-v=\"0\"]').click()");
-  assert.equal(await evaluate("getComputedStyle(document.querySelector('.nav-tab')).borderRadius+getComputedStyle(document.querySelector('#view-traffic .card')).borderRadius"),'0px0px');
+  await until(`['.nav-tab', '#view-traffic .card'].every(selector =>
+    getComputedStyle(document.querySelector(selector)).borderRadius === '0px')`);
   await evaluate("document.querySelector('#lookCorners [data-v=\"18\"]').click();switchView('providers')");
   await evaluate("editSelected()");
   assert.equal(await evaluate("byId('fProtocol').value"),'gemini');
