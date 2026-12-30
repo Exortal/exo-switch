@@ -6,6 +6,7 @@
 //! SHA-256 key. It is not a semantic cache and does not claim to extend an
 //! upstream provider's own prompt cache.
 
+use crate::config::linked;
 use crate::{config::ProxyConfig, proxy::AppState};
 use axum::{
     body::Body,
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -48,18 +49,70 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn cache_dir(cfg: &ProxyConfig) -> PathBuf {
-    let configured = cfg.external_cache_dir.trim();
-    if configured.is_empty() {
-        crate::config::data_dir().join("external-cache")
-    } else {
-        let path = PathBuf::from(configured);
-        if path.is_absolute() {
-            path
-        } else {
-            crate::config::data_dir().join(path)
+// A settings value names a bucket, never a path. In particular, changing the
+// setting must not grant deletion authority anywhere else on the filesystem.
+pub fn validate_namespace(name: &str) -> Result<(), &'static str> {
+    let name = name.trim();
+    let upper = name.to_ascii_uppercase();
+    if name.len() > 64
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || matches!(upper.as_str(), "AUX" | "NUL" | "CON" | "PRN")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+    {
+        return Err("Use a cache name of up to 64 letters, digits, underscores or hyphens, not a path or device name.");
+    }
+    Ok(())
+}
+
+fn directory(data: &Path, name: &str) -> Result<PathBuf, &'static str> {
+    validate_namespace(name)?;
+    let mut path = data.to_owned();
+    for component in ["", "external-cache", name.trim()] {
+        if !component.is_empty() {
+            path.push(component);
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() && !linked(&m) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err("The cache requires a local, non-linked application folder."),
         }
     }
+    Ok(path)
+}
+
+// Serialize body/metadata replacement, pruning and reads without holding an
+// async runtime thread (or opening one disk worker per concurrent request).
+async fn disk<T: Send + 'static>(
+    name: String,
+    work: impl FnOnce(&Path) -> T + Send + 'static,
+) -> Result<T, &'static str> {
+    static IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = IO.acquire().await.map_err(|_| "Cache unavailable.")?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let dir = directory(&crate::config::data_dir(), &name)?;
+        Ok(work(&dir))
+    })
+    .await
+    .map_err(|_| "Cache worker stopped.")?
+}
+
+fn read_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if linked(&meta) || !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 fn ttl(cfg: &ProxyConfig) -> u64 {
@@ -94,7 +147,11 @@ pub fn cache_key(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Option<String> {
-    if !cfg.external_cache_enabled || cfg.privacy_filter_enabled || request_bypasses(headers) {
+    if !cfg.external_cache_enabled
+        || cfg.privacy_filter_enabled
+        || request_bypasses(headers)
+        || validate_namespace(&cfg.external_cache_dir).is_err()
+    {
         return None;
     }
     let entry = cfg.providers.get(pid)?;
@@ -147,10 +204,7 @@ fn read_meta(dir: &Path, key: &str) -> Option<Meta> {
     if !valid_key(key) {
         return None;
     }
-    let raw = fs::read(meta_path(dir, key)).ok()?;
-    if raw.len() as u64 > META_LIMIT {
-        return None;
-    }
+    let raw = read_limited(&meta_path(dir, key), META_LIMIT)?;
     serde_json::from_slice(&raw).ok()
 }
 
@@ -158,42 +212,50 @@ fn expired(meta: &Meta) -> bool {
     meta.expires <= now_secs()
 }
 
-fn remove_entry(dir: &Path, key: &str) {
-    let _ = fs::remove_file(meta_path(dir, key));
-    let _ = fs::remove_file(body_path(dir, key));
+fn remove_entry(dir: &Path, key: &str) -> usize {
+    [meta_path(dir, key), body_path(dir, key)]
+        .iter()
+        .filter(|path| {
+            fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !linked(&m))
+                && fs::remove_file(path).is_ok()
+        })
+        .count()
 }
 
-pub fn lookup(state: &AppState, cfg: &ProxyConfig, key: &str) -> Option<Response> {
-    if !cfg.external_cache_enabled || !valid_key(key) {
+fn read_entry(dir: &Path, key: &str) -> Option<(Meta, Vec<u8>)> {
+    let meta = read_meta(dir, key)?;
+    if expired(&meta)
+        || meta.version != 1
+        || meta.status != 200
+        || meta.bytes > MAX_CACHED_BODY as u64
+    {
+        remove_entry(dir, key);
         return None;
     }
-    let dir = cache_dir(cfg);
-    let Some(meta) = read_meta(&dir, key) else {
+    let bytes = read_limited(&body_path(dir, key), meta.bytes)?;
+    if bytes.len() as u64 != meta.bytes || !complete_response(&meta.content_type, &bytes) {
+        remove_entry(dir, key);
+        return None;
+    }
+    Some((meta, bytes))
+}
+
+pub async fn lookup(state: &AppState, cfg: &ProxyConfig, key: &str) -> Option<Response> {
+    if !cfg.external_cache_enabled || cfg.privacy_filter_enabled || !valid_key(key) {
+        return None;
+    }
+    let key = key.to_owned();
+    let Some((meta, bytes)) = disk(cfg.external_cache_dir.clone(), move |dir| {
+        read_entry(dir, &key)
+    })
+    .await
+    .ok()
+    .flatten() else {
         state
             .external_cache_misses
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
-    if expired(&meta) || meta.version != 1 {
-        remove_entry(&dir, key);
-        state
-            .external_cache_misses
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return None;
-    }
-    let Ok(bytes) = fs::read(body_path(&dir, key)) else {
-        state
-            .external_cache_misses
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return None;
-    };
-    if bytes.len() as u64 != meta.bytes || bytes.len() > MAX_CACHED_BODY {
-        remove_entry(&dir, key);
-        state
-            .external_cache_misses
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return None;
-    }
     state
         .external_cache_hits
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -210,7 +272,7 @@ pub fn lookup(state: &AppState, cfg: &ProxyConfig, key: &str) -> Option<Response
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -244,8 +306,8 @@ fn prune(dir: &Path, keep: usize) {
         }
     }
     live.sort_unstable();
-    while live.len() > keep {
-        let (_, key) = live.remove(0);
+    let discard = live.len().saturating_sub(keep);
+    for (_, key) in live.into_iter().take(discard) {
         remove_entry(dir, &key);
     }
 }
@@ -275,10 +337,17 @@ fn store_entry(
     let tag = uuid::Uuid::new_v4();
     let tmp_body = dir.join(format!(".exo-cache-{tag}.body.tmp"));
     let tmp_meta = dir.join(format!(".exo-cache-{tag}.meta.tmp"));
-    write_private(&tmp_body, bytes).map_err(|e| e.to_string())?;
     let meta_bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+    if meta_bytes.len() as u64 > META_LIMIT {
+        return Err("cache metadata is too large".into());
+    }
+    if let Err(e) = write_private(&tmp_body, bytes) {
+        let _ = fs::remove_file(&tmp_body);
+        return Err(e.to_string());
+    }
     if let Err(message) = write_private(&tmp_meta, &meta_bytes) {
         let _ = fs::remove_file(&tmp_body);
+        let _ = fs::remove_file(&tmp_meta);
         return Err(message.to_string());
     }
     if let Err(e) = fs::rename(&tmp_body, body_path(dir, key)) {
@@ -301,11 +370,15 @@ fn complete_response(content_type: &str, bytes: &[u8]) -> bool {
     if !content_type.contains("text/event-stream") {
         return serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
             (value.is_object() || value.is_array())
-                && value["error"].is_null()
-                && !matches!(
-                    value["status"].as_str(),
-                    Some("failed" | "incomplete" | "cancelled")
-                )
+                && !crate::proxy::streams::failed(&value)
+                && value["status"] != "incomplete"
+                && value.as_array().is_none_or(|items| {
+                    items.iter().any(|v| {
+                        v["candidates"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|item| item["finishReason"].is_string()))
+                    })
+                })
         });
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -313,10 +386,7 @@ fn complete_response(content_type: &str, bytes: &[u8]) -> bool {
     };
     let mut done = false;
     for line in text.lines() {
-        if line
-            .strip_prefix("event:")
-            .is_some_and(|name| name.trim() == "error")
-        {
+        if crate::proxy::streams::failure_event(line) {
             return false;
         }
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
@@ -329,7 +399,7 @@ fn complete_response(content_type: &str, bytes: &[u8]) -> bool {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return false;
         };
-        if !value["error"].is_null() || !value["response"]["error"].is_null() {
+        if crate::proxy::streams::failed(&value) {
             return false;
         }
         match value["type"].as_str() {
@@ -352,10 +422,15 @@ fn complete_response(content_type: &str, bytes: &[u8]) -> bool {
 /// receiving chunks as they arrive; the response is only written after a
 /// complete, within-limit stream. The cache stores the exact bytes, including
 /// SSE framing, so a hit can be replayed to the same client protocol.
-pub async fn capture(state: Arc<AppState>, key: String, response: Response) -> Response {
+pub async fn capture(
+    state: Arc<AppState>,
+    (key, name): (String, String),
+    response: Response,
+) -> Response {
     let cfg = state.config_snapshot();
     if !cfg.external_cache_enabled
         || cfg.privacy_filter_enabled
+        || cfg.external_cache_dir != name
         || response.status() != StatusCode::OK
     {
         return response;
@@ -370,7 +445,6 @@ pub async fn capture(state: Arc<AppState>, key: String, response: Response) -> R
     parts
         .headers
         .insert("x-exo-cache", HeaderValue::from_static("MISS"));
-    let dir = cache_dir(&cfg);
     let ttl_secs = ttl(&cfg);
     let max = max_entries(&cfg);
     let state_for_task = state.clone();
@@ -380,7 +454,10 @@ pub async fn capture(state: Arc<AppState>, key: String, response: Response) -> R
         let mut stream = stream;
         let mut captured = Vec::new();
         let mut keep = true;
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = tokio::select! {
+            _ = tx.closed() => return,
+            next = stream.next() => next,
+        } {
             match chunk {
                 Ok(bytes) => {
                     if keep {
@@ -401,25 +478,32 @@ pub async fn capture(state: Arc<AppState>, key: String, response: Response) -> R
                 }
             }
         }
-        let current = state_for_task.config_snapshot();
-        if keep
-            && current.external_cache_enabled
-            && !current.privacy_filter_enabled
-            && cache_dir(&current) == dir
-            && complete_response(&content_type, &captured)
-        {
-            match store_entry(&dir, &key, 200, &content_type, &captured, ttl_secs, max) {
-                Ok(()) => {
-                    state_for_task
-                        .external_cache_writes
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(message) => crate::config::trace_line(&format!(
-                    "CACHE_STORE_SKIP  | key={} | {}",
-                    &key[..12.min(key.len())],
-                    message
-                )),
+        // A slow disk or prune must not delay the end of the client stream.
+        drop(tx);
+        if !keep {
+            return;
+        }
+        let writer = state_for_task.clone();
+        let result = disk(name.clone(), move |dir| {
+            let current = writer.config_snapshot();
+            if !current.external_cache_enabled
+                || current.privacy_filter_enabled
+                || current.external_cache_dir != name
+                || !complete_response(&content_type, &captured)
+            {
+                return Ok(false);
             }
+            store_entry(dir, &key, 200, &content_type, &captured, ttl_secs, max).map(|_| true)
+        })
+        .await;
+        match result {
+            Ok(Ok(true)) => {
+                state_for_task
+                    .external_cache_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(Ok(false)) => {}
+            _ => crate::config::trace_line("CACHE_STORE_SKIP  | cache unavailable"),
         }
     });
     Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
@@ -427,26 +511,33 @@ pub async fn capture(state: Arc<AppState>, key: String, response: Response) -> R
 
 pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let cfg = state.config_snapshot();
-    let dir = cache_dir(&cfg);
-    let mut entries = 0usize;
-    let mut bytes = 0u64;
-    if let Ok(items) = fs::read_dir(&dir) {
-        for entry in items.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(key) = name.strip_suffix(".meta.json") else {
-                continue;
-            };
-            if !valid_key(key) {
-                continue;
-            }
-            if let Some(meta) = read_meta(&dir, key) {
-                if !expired(&meta) {
-                    entries += 1;
-                    bytes = bytes.saturating_add(meta.bytes);
+    let result = disk(cfg.external_cache_dir.clone(), |dir| {
+        let mut entries = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(items) = fs::read_dir(dir) {
+            for entry in items.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(key) = name.strip_suffix(".meta.json") else {
+                    continue;
+                };
+                if !valid_key(key) {
+                    continue;
+                }
+                if let Some(meta) = read_meta(dir, key) {
+                    if !expired(&meta) {
+                        entries += 1;
+                        bytes = bytes.saturating_add(meta.bytes);
+                    }
                 }
             }
         }
-    }
+        (dir.to_owned(), entries, bytes)
+    })
+    .await;
+    let (dir, entries, bytes) = match result {
+        Ok(info) => info,
+        Err(message) => return Json(json!({"ok":false, "message":message})),
+    };
     Json(json!({
         "ok": true,
         "enabled": cfg.external_cache_enabled,
@@ -462,9 +553,14 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Json<Value> {
 }
 
 pub async fn api_clear(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let dir = cache_dir(&state.config_snapshot());
-    let removed = clear_entries(&dir);
-    Json(json!({"ok":true,"removed":removed,"directory":dir}))
+    match disk(state.config_snapshot().external_cache_dir.clone(), |dir| {
+        (dir.to_owned(), clear_entries(dir))
+    })
+    .await
+    {
+        Ok((dir, removed)) => Json(json!({"ok":true,"removed":removed,"directory":dir})),
+        Err(message) => Json(json!({"ok":false, "message":message})),
+    }
 }
 
 fn clear_entries(dir: &Path) -> usize {
@@ -482,11 +578,7 @@ fn clear_entries(dir: &Path) -> usize {
             {
                 continue;
             }
-            for path in [body_path(dir, key), entry.path()] {
-                if fs::remove_file(path).is_ok() {
-                    removed += 1;
-                }
-            }
+            removed += remove_entry(dir, key);
         }
     }
     removed
@@ -495,6 +587,42 @@ fn clear_entries(dir: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_names_are_not_filesystem_paths() {
+        let data = std::env::temp_dir().join(format!("exo-ns-{}", uuid::Uuid::new_v4()));
+        let root = data.join("external-cache");
+        for bad in [
+            "..",
+            "../outside",
+            r"C:\cache",
+            "C:foo",
+            r"\\share",
+            "a/b",
+            "/absolute",
+            "LPT1",
+            "nul",
+        ] {
+            assert!(directory(&data, bad).is_err(), "{bad}");
+        }
+        assert_eq!(directory(&data, "").unwrap(), root);
+        assert_eq!(
+            directory(&data, "demo-bucket_1").unwrap(),
+            root.join("demo-bucket_1")
+        );
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("file"), b"keep").unwrap();
+        assert!(directory(&data, "file").is_err());
+        assert!(read_limited(&root.join("file"), 2).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&data, root.join("link")).unwrap();
+            assert!(directory(&data, "link").is_err());
+            std::os::unix::fs::symlink(root.join("file"), root.join("linked-file")).unwrap();
+            assert!(read_limited(&root.join("linked-file"), 100).is_none());
+        }
+        fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn clearing_only_removes_recognized_pairs_in_shared_folders() {
@@ -524,6 +652,9 @@ mod tests {
     fn cache_requires_complete_successful_protocol_responses() {
         let sse = |s: &str| complete_response("text/event-stream", s.as_bytes());
         assert!(!sse("data: {\"type\":\"response.created\"}\n\n"));
+        assert!(!sse(
+            "event: response.cancelled\ndata: {}\n\ndata: [DONE]\n\n"
+        ));
         assert!(!sse("data: {\"error\":{}}\n\ndata: [DONE]\n\n"));
         assert!(!sse(
             "data: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n\n"
@@ -540,6 +671,18 @@ mod tests {
         ));
         assert!(!complete_response("application/json", b"{"));
         assert!(complete_response("application/json", br#"{"output":[]}"#));
+        assert!(!complete_response(
+            "application/json",
+            br#"[{"candidates":[]},{"error":{}}]"#
+        ));
+        assert!(!complete_response(
+            "application/json",
+            br#"[{"candidates":[{"content":{}}]}]"#
+        ));
+        assert!(complete_response(
+            "application/json",
+            br#"[{"candidates":[{"finishReason":"STOP"}]}]"#
+        ));
     }
 
     #[test]

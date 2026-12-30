@@ -183,7 +183,7 @@ test('fetches official endpoints with the expected headers and redacts tokens in
   assert.ok(JSON.stringify(failure).includes('[redacted]'));
 });
 
-test('reads local auth files only when no explicit accounts exist or when requested', async () => {
+test('reads local auth files only on explicit standalone opt-in', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'exo-quota-test-'));
   try {
     fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
@@ -194,7 +194,10 @@ test('reads local auth files only when no explicit accounts exist or when reques
     fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), JSON.stringify({
       claudeAiOauth: { accessToken: 'synthetic-local-claude', refreshToken: 'ignored-refresh' }
     }));
-    const result = await runQuota({ context: {}, input: { dryRun: true } }, { homedir: home, env: {}, fsImpl: fs });
+    const empty = await runQuota({ input: { dryRun: true } }, { homedir: home, env: {}, fsImpl: fs });
+    assert.deepEqual(empty.accounts, []);
+    assert.deepEqual(empty.filesChecked, []);
+    const result = await runQuota({ context: {}, input: { dryRun: true, readLocalAuth: true } }, { homedir: home, env: {}, fsImpl: fs });
     assert.deepEqual(result.accounts.map(a => [a.provider, a.providerKind, a.accountId, a.source]), [
       ['anthropic', 'anthropic', undefined, 'local-file'],
       ['codex', 'codex', 'acct-local', 'local-file']
@@ -217,4 +220,20 @@ test('redact removes exact tokens and bearer values', () => {
   const text = redact('bad Bearer synthetic-secret and synthetic-secret', 'synthetic-secret');
   assert.equal(text.includes('synthetic-secret'), false);
   assert.ok(text.includes('[redacted]'));
+});
+test('a managed quota action only formats the selected account report', async () => {
+  const deny = () => { throw Error('unexpected I/O'); };
+  const deps = { fsImpl: { existsSync: deny, readFileSync: deny }, fetchImpl: deny };
+  const payload = { hook: 'action', input: { readLocalAuth: true, authFiles: ['unused'] }, context: {} };
+  assert.equal((await runQuota(payload, deps)).ok, false);
+  assert.equal(explain(payload, deps).ok, true);
+  payload.context.oauth_quota = { provider: 'codex-session', account: 2, status: 'ok',
+    windows: [{ name: 'Week', left: 75 }], extra: 'private' };
+  const view = await runQuota(payload, deps);
+  assert.equal(view.ok, true);
+  assert.equal(view.account, 2);
+  assert.equal(view.windows[0].left, 75);
+  assert.equal(view.extra, undefined);
+  payload.context.oauth_quota.dryRun = true;
+  assert.deepEqual(await runQuota(payload, deps), { ok: true, dryRun: true, provider: 'codex-session', account: 2 });
 });

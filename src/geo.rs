@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use crate::config::{atomic_write_file, data_dir, extract_host, ProxyConfig};
+use crate::config::{atomic_write_file, data_dir, normalize_base_url, ProxyConfig};
 
 const KEEP_SECS: i64 = 7 * 24 * 3600;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,17 +90,15 @@ async fn resolve(client: &reqwest::Client, host: &str) -> Option<(IpAddr, bool)>
         return Some((*ip, true));
     }
     // A VPN or proxy app answered with a placeholder: ask a public resolver.
-    let v: Value = client
+    let resp = client
         .get("https://cloudflare-dns.com/dns-query")
         .query(&[("name", host), ("type", "A")])
         .header("Accept", "application/dns-json")
         .timeout(TIMEOUT)
         .send()
         .await
-        .ok()?
-        .json()
-        .await
         .ok()?;
+    let v = crate::reply::json(resp, 256 << 10).await?;
     v.get("Answer")?
         .as_array()?
         .iter()
@@ -118,7 +116,7 @@ async fn cloudflare_site(client: &reqwest::Client, host: &str) -> Option<String>
         .send()
         .await
         .ok()?;
-    parse_trace(&resp.text().await.ok()?)
+    parse_trace(&crate::reply::text(resp, 64 << 10).await.ok()?)
 }
 
 fn parse_trace(body: &str) -> Option<String> {
@@ -169,7 +167,11 @@ async fn locate(client: &reqwest::Client, ip: Option<IpAddr>) -> Option<Place> {
         let Ok(resp) = client.get(url).timeout(TIMEOUT).send().await else {
             continue;
         };
-        if let Some(p) = resp.json::<Value>().await.ok().as_ref().and_then(parse_place) {
+        if let Some(p) = crate::reply::json(resp, 256 << 10)
+            .await
+            .as_ref()
+            .and_then(parse_place)
+        {
             return Some(p);
         }
     }
@@ -178,7 +180,10 @@ async fn locate(client: &reqwest::Client, ip: Option<IpAddr>) -> Option<Place> {
 
 async fn find_place(client: &reqwest::Client, host: &str) -> Place {
     if is_local_host(host) {
-        return Place { kind: "local".into(), ..Default::default() };
+        return Place {
+            kind: "local".into(),
+            ..Default::default()
+        };
     }
     let (addr, site) = tokio::join!(resolve(client, host), cloudflare_site(client, host));
     let ip = addr.map(|a| a.0);
@@ -194,7 +199,10 @@ async fn find_place(client: &reqwest::Client, host: &str) -> Place {
         };
     }
     let Some(ip) = ip else {
-        return Place { kind: "unknown".into(), ..Default::default() };
+        return Place {
+            kind: "unknown".into(),
+            ..Default::default()
+        };
     };
     let mut p = locate(client, Some(ip)).await.unwrap_or(Place {
         kind: "unknown".into(),
@@ -210,6 +218,9 @@ async fn find_place(client: &reqwest::Client, host: &str) -> Place {
 /// Time to open a connection, best of two. None when a VPN or proxy app sits in
 /// between, because that would only measure the app.
 async fn latency(host: &str) -> Option<u64> {
+    if is_local_host(host) {
+        return None;
+    }
     let addr: SocketAddr = tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((host, 443)))
         .await
         .ok()?
@@ -228,15 +239,19 @@ async fn latency(host: &str) -> Option<u64> {
     best
 }
 
-pub async fn locations(client: &reqwest::Client, cfg: &ProxyConfig, all: bool, refresh: bool) -> Value {
+pub async fn locations(
+    client: &reqwest::Client,
+    cfg: &ProxyConfig,
+    all: bool,
+    refresh: bool,
+) -> Value {
     let wanted: Vec<(String, String, String, bool)> = cfg
         .providers
         .iter()
-        .map(|(id, p)| {
-            let host = extract_host(&p.base_url);
-            let host = host.split(':').next().unwrap_or("").to_string();
-            let keyed = p.keys.iter().any(|k| !k.trim().is_empty());
-            (id.clone(), p.name.clone(), host, keyed)
+        .filter_map(|(id, p)| {
+            let url = reqwest::Url::parse(&normalize_base_url(&p.base_url)).ok()?;
+            let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+            Some((id.clone(), p.name.clone(), host, p.usable(cfg, id)))
         })
         .filter(|(_, _, host, keyed)| !host.is_empty() && (all || *keyed))
         .collect();
@@ -257,7 +272,10 @@ pub async fn locations(client: &reqwest::Client, cfg: &ProxyConfig, all: bool, r
         let place = async {
             match fresh(h) {
                 Some(p) => p,
-                None => Place { at: now, ..find_place(client, h).await },
+                None => Place {
+                    at: now,
+                    ..find_place(client, h).await
+                },
             }
         };
         let (place, ms) = tokio::join!(place, latency(h));
@@ -266,8 +284,12 @@ pub async fn locations(client: &reqwest::Client, cfg: &ProxyConfig, all: bool, r
     let me = async {
         match fresh(ME) {
             Some(p) => Some(p),
-            None if wanted.is_empty() => None,
-            None => locate(client, None).await.map(|p| Place { at: now, ip: String::new(), ..p }),
+            None if hosts.iter().all(|host| is_local_host(host)) => None,
+            None => locate(client, None).await.map(|p| Place {
+                at: now,
+                ip: String::new(),
+                ..p
+            }),
         }
     };
     let (found, me) = tokio::join!(found, me);
@@ -306,36 +328,96 @@ pub async fn locations(client: &reqwest::Client, cfg: &ProxyConfig, all: bool, r
 /// Cities of the busier Cloudflare sites. Others fall back to an IP lookup.
 fn cloudflare_city(code: &str) -> Option<(&'static str, f64, f64)> {
     const SITES: &[(&str, &str, f64, f64)] = &[
-        ("AMS", "Amsterdam", 52.4, 4.9), ("ARN", "Stockholm", 59.3, 18.1), ("ATH", "Athens", 38.0, 23.7),
-        ("ATL", "Atlanta", 33.7, -84.4), ("BCN", "Barcelona", 41.4, 2.2), ("BKK", "Bangkok", 13.8, 100.5),
-        ("BLR", "Bengaluru", 13.0, 77.6), ("BOM", "Mumbai", 19.1, 72.9), ("BOS", "Boston", 42.4, -71.1),
-        ("BRU", "Brussels", 50.9, 4.4), ("BUD", "Budapest", 47.5, 19.0), ("CAI", "Cairo", 30.0, 31.2),
-        ("CCU", "Kolkata", 22.6, 88.4), ("CDG", "Paris", 48.9, 2.4), ("CGK", "Jakarta", -6.2, 106.8),
-        ("CMB", "Colombo", 6.9, 79.9), ("CPH", "Copenhagen", 55.7, 12.6), ("CPT", "Cape Town", -33.9, 18.4),
-        ("DAC", "Dhaka", 23.8, 90.4), ("DEL", "Delhi", 28.6, 77.2), ("DEN", "Denver", 39.7, -105.0),
-        ("DFW", "Dallas", 32.8, -96.8), ("DME", "Moscow", 55.8, 37.6), ("DOH", "Doha", 25.3, 51.5),
-        ("DUB", "Dublin", 53.3, -6.3), ("DUS", "Düsseldorf", 51.2, 6.8), ("DXB", "Dubai", 25.2, 55.3),
-        ("EWR", "Newark", 40.7, -74.2), ("EZE", "Buenos Aires", -34.6, -58.4), ("FCO", "Rome", 41.9, 12.5),
-        ("FRA", "Frankfurt", 50.1, 8.7), ("GRU", "São Paulo", -23.5, -46.6), ("HAM", "Hamburg", 53.6, 10.0),
-        ("HAN", "Hanoi", 21.0, 105.8), ("HEL", "Helsinki", 60.2, 24.9), ("HKG", "Hong Kong", 22.3, 114.2),
-        ("HYD", "Hyderabad", 17.4, 78.5), ("IAD", "Ashburn", 39.0, -77.5), ("IAH", "Houston", 29.8, -95.4),
-        ("ICN", "Seoul", 37.6, 127.0), ("ISB", "Islamabad", 33.7, 73.1), ("IST", "Istanbul", 41.0, 29.0),
-        ("JNB", "Johannesburg", -26.2, 28.0), ("KBP", "Kyiv", 50.5, 30.5), ("KHH", "Kaohsiung", 22.6, 120.3),
-        ("KHI", "Karachi", 24.9, 67.0), ("KIX", "Osaka", 34.7, 135.5), ("KTM", "Kathmandu", 27.7, 85.3),
-        ("KUL", "Kuala Lumpur", 3.1, 101.7), ("LAX", "Los Angeles", 34.1, -118.2), ("LED", "Saint Petersburg", 59.9, 30.3),
-        ("LHE", "Lahore", 31.5, 74.3), ("LHR", "London", 51.5, -0.1), ("LIS", "Lisbon", 38.7, -9.1),
-        ("LOS", "Lagos", 6.5, 3.4), ("MAA", "Chennai", 13.1, 80.3), ("MAD", "Madrid", 40.4, -3.7),
-        ("MAN", "Manchester", 53.5, -2.2), ("MEL", "Melbourne", -37.8, 145.0), ("MEX", "Mexico City", 19.4, -99.1),
-        ("MIA", "Miami", 25.8, -80.2), ("MNL", "Manila", 14.6, 121.0), ("MRS", "Marseille", 43.3, 5.4),
-        ("MUC", "Munich", 48.1, 11.6), ("MXP", "Milan", 45.5, 9.2), ("NBO", "Nairobi", -1.3, 36.8),
-        ("NRT", "Tokyo", 35.7, 139.7), ("ORD", "Chicago", 41.9, -87.6), ("OSL", "Oslo", 59.9, 10.8),
-        ("OTP", "Bucharest", 44.4, 26.1), ("PDX", "Portland", 45.5, -122.7), ("PER", "Perth", -31.9, 115.9),
-        ("PHX", "Phoenix", 33.4, -112.1), ("PRG", "Prague", 50.1, 14.4), ("RUH", "Riyadh", 24.7, 46.7),
-        ("SCL", "Santiago", -33.4, -70.7), ("SEA", "Seattle", 47.6, -122.3), ("SGN", "Ho Chi Minh City", 10.8, 106.7),
-        ("SIN", "Singapore", 1.3, 103.8), ("SJC", "San Jose", 37.3, -121.9), ("SOF", "Sofia", 42.7, 23.3),
-        ("SYD", "Sydney", -33.9, 151.2), ("TLV", "Tel Aviv", 32.1, 34.8), ("TPE", "Taipei", 25.0, 121.6),
-        ("VIE", "Vienna", 48.2, 16.4), ("WAW", "Warsaw", 52.2, 21.0), ("YUL", "Montréal", 45.5, -73.6),
-        ("YVR", "Vancouver", 49.3, -123.1), ("YYZ", "Toronto", 43.7, -79.4), ("ZRH", "Zurich", 47.4, 8.5),
+        ("AMS", "Amsterdam", 52.4, 4.9),
+        ("ARN", "Stockholm", 59.3, 18.1),
+        ("ATH", "Athens", 38.0, 23.7),
+        ("ATL", "Atlanta", 33.7, -84.4),
+        ("BCN", "Barcelona", 41.4, 2.2),
+        ("BKK", "Bangkok", 13.8, 100.5),
+        ("BLR", "Bengaluru", 13.0, 77.6),
+        ("BOM", "Mumbai", 19.1, 72.9),
+        ("BOS", "Boston", 42.4, -71.1),
+        ("BRU", "Brussels", 50.9, 4.4),
+        ("BUD", "Budapest", 47.5, 19.0),
+        ("CAI", "Cairo", 30.0, 31.2),
+        ("CCU", "Kolkata", 22.6, 88.4),
+        ("CDG", "Paris", 48.9, 2.4),
+        ("CGK", "Jakarta", -6.2, 106.8),
+        ("CMB", "Colombo", 6.9, 79.9),
+        ("CPH", "Copenhagen", 55.7, 12.6),
+        ("CPT", "Cape Town", -33.9, 18.4),
+        ("DAC", "Dhaka", 23.8, 90.4),
+        ("DEL", "Delhi", 28.6, 77.2),
+        ("DEN", "Denver", 39.7, -105.0),
+        ("DFW", "Dallas", 32.8, -96.8),
+        ("DME", "Moscow", 55.8, 37.6),
+        ("DOH", "Doha", 25.3, 51.5),
+        ("DUB", "Dublin", 53.3, -6.3),
+        ("DUS", "Düsseldorf", 51.2, 6.8),
+        ("DXB", "Dubai", 25.2, 55.3),
+        ("EWR", "Newark", 40.7, -74.2),
+        ("EZE", "Buenos Aires", -34.6, -58.4),
+        ("FCO", "Rome", 41.9, 12.5),
+        ("FRA", "Frankfurt", 50.1, 8.7),
+        ("GRU", "São Paulo", -23.5, -46.6),
+        ("HAM", "Hamburg", 53.6, 10.0),
+        ("HAN", "Hanoi", 21.0, 105.8),
+        ("HEL", "Helsinki", 60.2, 24.9),
+        ("HKG", "Hong Kong", 22.3, 114.2),
+        ("HYD", "Hyderabad", 17.4, 78.5),
+        ("IAD", "Ashburn", 39.0, -77.5),
+        ("IAH", "Houston", 29.8, -95.4),
+        ("ICN", "Seoul", 37.6, 127.0),
+        ("ISB", "Islamabad", 33.7, 73.1),
+        ("IST", "Istanbul", 41.0, 29.0),
+        ("JNB", "Johannesburg", -26.2, 28.0),
+        ("KBP", "Kyiv", 50.5, 30.5),
+        ("KHH", "Kaohsiung", 22.6, 120.3),
+        ("KHI", "Karachi", 24.9, 67.0),
+        ("KIX", "Osaka", 34.7, 135.5),
+        ("KTM", "Kathmandu", 27.7, 85.3),
+        ("KUL", "Kuala Lumpur", 3.1, 101.7),
+        ("LAX", "Los Angeles", 34.1, -118.2),
+        ("LED", "Saint Petersburg", 59.9, 30.3),
+        ("LHE", "Lahore", 31.5, 74.3),
+        ("LHR", "London", 51.5, -0.1),
+        ("LIS", "Lisbon", 38.7, -9.1),
+        ("LOS", "Lagos", 6.5, 3.4),
+        ("MAA", "Chennai", 13.1, 80.3),
+        ("MAD", "Madrid", 40.4, -3.7),
+        ("MAN", "Manchester", 53.5, -2.2),
+        ("MEL", "Melbourne", -37.8, 145.0),
+        ("MEX", "Mexico City", 19.4, -99.1),
+        ("MIA", "Miami", 25.8, -80.2),
+        ("MNL", "Manila", 14.6, 121.0),
+        ("MRS", "Marseille", 43.3, 5.4),
+        ("MUC", "Munich", 48.1, 11.6),
+        ("MXP", "Milan", 45.5, 9.2),
+        ("NBO", "Nairobi", -1.3, 36.8),
+        ("NRT", "Tokyo", 35.7, 139.7),
+        ("ORD", "Chicago", 41.9, -87.6),
+        ("OSL", "Oslo", 59.9, 10.8),
+        ("OTP", "Bucharest", 44.4, 26.1),
+        ("PDX", "Portland", 45.5, -122.7),
+        ("PER", "Perth", -31.9, 115.9),
+        ("PHX", "Phoenix", 33.4, -112.1),
+        ("PRG", "Prague", 50.1, 14.4),
+        ("RUH", "Riyadh", 24.7, 46.7),
+        ("SCL", "Santiago", -33.4, -70.7),
+        ("SEA", "Seattle", 47.6, -122.3),
+        ("SGN", "Ho Chi Minh City", 10.8, 106.7),
+        ("SIN", "Singapore", 1.3, 103.8),
+        ("SJC", "San Jose", 37.3, -121.9),
+        ("SOF", "Sofia", 42.7, 23.3),
+        ("SYD", "Sydney", -33.9, 151.2),
+        ("TLV", "Tel Aviv", 32.1, 34.8),
+        ("TPE", "Taipei", 25.0, 121.6),
+        ("VIE", "Vienna", 48.2, 16.4),
+        ("WAW", "Warsaw", 52.2, 21.0),
+        ("YUL", "Montréal", 45.5, -73.6),
+        ("YVR", "Vancouver", 49.3, -123.1),
+        ("YYZ", "Toronto", 43.7, -79.4),
+        ("ZRH", "Zurich", 47.4, 8.5),
         ("AKL", "Auckland", -36.8, 174.8),
     ];
     SITES.iter().find(|s| s.0 == code).map(|s| (s.1, s.2, s.3))
@@ -348,7 +430,16 @@ mod tests {
     #[test]
     fn placeholder_and_private_addresses_are_not_public() {
         let public = |s: &str| is_public(&s.parse().unwrap());
-        for ip in ["10.0.0.1", "127.0.0.1", "198.18.0.7", "100.100.1.1", "0.0.0.0", "::1", "fd00::1", "fe80::1"] {
+        for ip in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "198.18.0.7",
+            "100.100.1.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
             assert!(!public(ip), "{ip}");
         }
         for ip in ["8.8.8.8", "104.21.3.4", "100.20.0.1", "2606:4700::1111"] {
@@ -362,13 +453,19 @@ mod tests {
     fn both_lookup_formats_are_read() {
         let a = parse_place(&json!({"ip":"1.2.3.4","city":"Tokyo","country":"Japan","latitude":"35.6","longitude":"139.7","organization_name":"Sakura"})).unwrap();
         let b = parse_place(&json!({"success":true,"city":"Tokyo","country":"Japan","latitude":35.6,"longitude":139.7,"connection":{"org":"Sakura"}})).unwrap();
-        assert_eq!((a.lat, a.lon, a.org.as_str()), (b.lat, b.lon, b.org.as_str()));
+        assert_eq!(
+            (a.lat, a.lon, a.org.as_str()),
+            (b.lat, b.lon, b.org.as_str())
+        );
         assert!(parse_place(&json!({"success":false})).is_none());
     }
 
     #[test]
     fn cloudflare_trace() {
-        assert_eq!(parse_trace("fl=1f2\nh=x\ncolo=SIN\nloc=PK\n").as_deref(), Some("SIN"));
+        assert_eq!(
+            parse_trace("fl=1f2\nh=x\ncolo=SIN\nloc=PK\n").as_deref(),
+            Some("SIN")
+        );
         assert_eq!(parse_trace("<html>colo=SIN</html>"), None);
         assert_eq!(cloudflare_city("SIN").unwrap().0, "Singapore");
     }

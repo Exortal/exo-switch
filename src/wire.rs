@@ -1,15 +1,13 @@
-//! The wire formats Exo Switch speaks besides OpenAI Responses: Anthropic's
-//! Messages API and Gemini's `generateContent`, in both directions.
+//! The client wire formats Exo Switch speaks besides OpenAI Responses.
 //!
-//! Responses is what everything is carried as inside the proxy. Failover,
-//! retries, notes, metering and the live console are written against it once.
-//! So a request in another format is translated on its way in ([`serve`]) and
-//! its answer on the way back out, and a provider that only speaks Gemini is
-//! bridged on the way upstream (see `BridgeMode::Gemini` in the proxy).
+//! Decode incoming requests once here. After routing, each upstream candidate
+//! either keeps the native wire or converts via Responses. Only the successful
+//! candidate's translator frames the response for the original client.
 
 pub mod anthropic;
 mod chat;
 pub mod gemini;
+pub mod signatures;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -111,6 +109,18 @@ pub enum Inbound {
         call: gemini::GeminiCall,
         sse: bool,
     },
+}
+
+impl Inbound {
+    /// Translate after choosing the actual upstream, never before resolving
+    /// a route, selecting a backup, or applying privacy protection.
+    pub(crate) fn to_responses(&self, body: &Bytes, model: &str) -> Option<Bytes> {
+        match self {
+            Self::Chat => chat::to_responses(body),
+            Self::Messages => anthropic::to_responses(body),
+            Self::Gemini { call, .. } => gemini::to_responses(body, model, call.stream),
+        }
+    }
 }
 
 /// Anthropic's `POST …/v1/messages`, with or without the version in front.
@@ -288,6 +298,53 @@ async fn emit(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, bytes: Vec<u8>) 
     !bytes.is_empty() && tx.send(Ok(Bytes::from(bytes))).await.is_err()
 }
 
+pub(crate) const MAX_SSE_LINE: usize = 16 << 20;
+
+// A few servers put the failure only in the event name, or send a bare
+// error envelope. Never let a trailing [DONE] turn that into a normal stop.
+fn response_line(
+    translator: &mut dyn LineTranslator,
+    error_event: &mut bool,
+    line: &str,
+) -> Vec<u8> {
+    if crate::proxy::streams::failure_event(line) {
+        *error_event = true;
+        return Vec::new();
+    }
+    if let Some(data) = data_of(line) {
+        let tagged = std::mem::take(error_event);
+        if tagged
+            || ["error", "failed", "cancelled", "response.done"]
+                .iter()
+                .any(|s| data.contains(s))
+        {
+            let mut value: Value = serde_json::from_str(data).unwrap_or_default();
+            if (value["type"] == "error" && !value["error"].is_null())
+                || (value["type"] == "response.failed" && !value["response"]["error"].is_null())
+            {
+                return translator.push_line(line);
+            }
+            if tagged || crate::proxy::streams::failed(&value) {
+                let message = value
+                    .pointer("/response/error/message")
+                    .or_else(|| value.pointer("/error/message"))
+                    .or_else(|| value.get("message"))
+                    .or_else(|| value.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("The upstream response failed.");
+                let failed =
+                    json!({"type":"response.failed","response":{"error":{"message":message}}});
+                return translator.push_line(&format!("data: {failed}"));
+            }
+            if value["type"] == "response.done" {
+                value["type"] = json!("response.completed");
+                return translator.push_line(&format!("data: {value}"));
+            }
+        }
+    }
+    translator.push_line(line)
+}
+
 /// A Responses event stream re-framed for the client, line by line as it
 /// arrives, so a long answer still streams.
 fn reframe(body: Body, inbound: Inbound) -> Body {
@@ -296,7 +353,11 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
         let mut stream = body.into_data_stream();
         let mut translator = translator(&inbound);
         let mut carry = Vec::new();
-        while let Some(chunk) = stream.next().await {
+        let mut error_event = false;
+        while let Some(chunk) = tokio::select! {
+            _ = tx.closed() => return,
+            next = stream.next() => next,
+        } {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
@@ -305,7 +366,7 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
                 }
             };
             for part in chunk.split_inclusive(|b| *b == b'\n') {
-                if carry.len() + part.len() > 16 * 1024 * 1024 {
+                if carry.len() + part.len() > MAX_SSE_LINE {
                     let _ = tx
                         .send(Err(std::io::Error::other("oversized upstream SSE line")))
                         .await;
@@ -313,7 +374,16 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
                 }
                 carry.extend_from_slice(part);
                 if part.ends_with(b"\n") {
-                    if emit(&tx, translator.push_line(&String::from_utf8_lossy(&carry))).await {
+                    if emit(
+                        &tx,
+                        response_line(
+                            &mut *translator,
+                            &mut error_event,
+                            &String::from_utf8_lossy(&carry),
+                        ),
+                    )
+                    .await
+                    {
                         return;
                     }
                     carry.clear();
@@ -321,17 +391,33 @@ fn reframe(body: Body, inbound: Inbound) -> Body {
             }
         }
         if !carry.is_empty()
-            && emit(&tx, translator.push_line(&String::from_utf8_lossy(&carry))).await
+            && emit(
+                &tx,
+                response_line(
+                    &mut *translator,
+                    &mut error_event,
+                    &String::from_utf8_lossy(&carry),
+                ),
+            )
+            .await
         {
             return;
         }
-        let _ = emit(&tx, translator.finish()).await;
+        if error_event {
+            let _ = emit(
+                &tx,
+                response_line(&mut *translator, &mut error_event, "data: {}"),
+            )
+            .await;
+        } else {
+            let _ = emit(&tx, translator.finish()).await;
+        }
     });
     Body::from_stream(ReceiverStream::new(rx))
 }
 
 /// A Responses answer, as the client that asked for it expects to read it.
-async fn answer(inner: Response, inbound: &Inbound) -> Response {
+pub(crate) async fn answer(inner: Response, inbound: &Inbound) -> Response {
     let (parts, body) = inner.into_parts();
     let status = parts.status.as_u16();
     let streaming = parts
@@ -399,10 +485,10 @@ pub fn native_path(path: &str, e: &crate::config::ProviderEntry) -> bool {
         .unwrap_or(path.trim_matches('/'));
     match normalized {
         "messages" | "messages/count_tokens" => anth,
-        // Chat Completions is a client-facing compatibility route unless the
-        // provider is explicitly configured as a native Chat endpoint. This
-        // keeps a normal Responses provider's tool/thinking semantics intact.
-        "chat/completions" => e.protocol == "chat_completions",
+        "chat/completions" => {
+            e.protocol == "chat_completions"
+                || (auto && (host == "api.deepseek.com" || gemini::is_openai_compat(&e.base_url)))
+        }
         _ => gem,
     }
 }
@@ -418,24 +504,63 @@ pub fn passthrough_path(path: &str, e: &crate::config::ProviderEntry) -> bool {
 /// A request in another format is translated into Responses, which is what
 /// the proxy works in, and its answer is translated back. Anything else goes
 /// straight through.
+/// Claude Code asks for `/v1/models?limit=1000`; Codex sends its version instead.
+fn is_claude_model_request(path: &str, query: &str, headers: &HeaderMap) -> bool {
+    path.trim_start_matches("v1/") == "models"
+        && (headers.contains_key("anthropic-version")
+            || (query.contains("limit=") && !query.contains("client_version=")))
+}
+
+pub fn unknown_provider() -> Response {
+    (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"message":"The requested Exo Switch provider no longer exists. Rewire the app to select a destination.","type":"unknown_provider"}}))).into_response()
+}
+
 pub async fn serve(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
-    subpath: String,
+    mut subpath: String,
     method: Method,
     uri: Uri,
     mut headers: HeaderMap,
     mut body: Bytes,
 ) -> Response {
+    // Reject a stale path before the model list, protocol selection, watcher or plugins
+    // can supply a different provider. Qualified picks still require a listed destination.
+    if explicit_pid
+        .as_deref()
+        .is_some_and(|pid| !state.config_snapshot().providers.contains_key(pid))
+    {
+        return unknown_provider();
+    }
     // Codex CLI/Desktop sends `Content-Encoding: zstd` (and other SDKs send gzip/deflate/br).
     // Decode inbound compressed JSON once at the entry boundary so Privacy Guard, live metering,
     // streaming detection, Anti-Luna, Model Upgrader, Silent Compaction, and bridges all inspect
     // real JSON rather than failing silently on raw compressed bytes.
-    if method == Method::POST && !body.is_empty() && headers.contains_key(axum::http::header::CONTENT_ENCODING) {
+    if method == Method::POST
+        && !body.is_empty()
+        && headers.contains_key(axum::http::header::CONTENT_ENCODING)
+    {
         if let Some(decoded) = crate::session_filter::decode_inbound_body(&headers, &body) {
             body = decoded;
             headers.remove(axum::http::header::CONTENT_ENCODING);
             headers.remove(axum::http::header::CONTENT_LENGTH);
+        } else if headers
+            .get_all(axum::http::header::CONTENT_ENCODING)
+            .iter()
+            .any(|v| {
+                !v.to_str().is_ok_and(|s| {
+                    s.split(',')
+                        .all(|part| part.trim().eq_ignore_ascii_case("identity"))
+                })
+            })
+        {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                axum::Json(
+                    json!({"error":{"message":"Cannot safely decode the compressed request."}}),
+                ),
+            )
+                .into_response();
         }
     }
     let path = subpath.trim_matches('/').to_string();
@@ -447,88 +572,69 @@ pub async fn serve(
     let incoming = inbound(&path, &method, Some(&query));
     let count =
         method == Method::POST && (is_messages_count(&path) || gemini::is_count_tokens(&path));
-    if !is_google_list && incoming.is_none() && !count {
-        return crate::live::forward(state, explicit_pid, subpath, method, uri, headers, body)
-            .await;
-    }
-    let model = match &incoming {
-        Some(Inbound::Gemini { call, .. }) => Some(call.model.clone()),
-        None if gemini::is_count_tokens(&path) => path
-            .split_once("models/")
-            .and_then(|(_, model)| model.rsplit_once(':'))
-            .map(|(name, _)| name.to_owned()),
-        _ => serde_json::from_slice::<ModelOnly>(&body)
-            .ok()
-            .and_then(|v| v.model),
-    };
-    let selected = model
-        .as_deref()
-        .and_then(crate::aggregation::parse)
-        .map(|(pid, _)| pid.to_owned())
-        .or_else(|| explicit_pid.clone())
-        .or_else(|| {
-            state
-                .codex_watcher
-                .lock()
+    // A stand-in or qualified ID can arrive in JSON or in a Gemini URL.
+    // Never rewrite the body of a path-addressed call to select its route.
+    let mut count_model = None;
+    if method == Method::POST {
+        let resource = gemini::model_action(&path);
+        let mut sent = match resource {
+            Some((model, _)) => Some(model.to_owned()),
+            None => serde_json::from_slice::<ModelOnly>(&body)
                 .ok()
-                .and_then(|mut w| w.read_codex_provider(&cfg).0)
-        });
-    let route_pid = selected.clone().or_else(|| explicit_pid.clone());
-    let provider = resolve_active_provider(&cfg, route_pid.as_deref()).map(|(_, e, _)| e);
-    let native = provider.is_some_and(|e| passthrough_path(&path, e));
-    if is_google_list && explicit_pid.is_none() && !cfg.aggregated_models.is_empty() {
-        let ids = crate::aggregation::selected(&cfg)
-            .cloned()
-            .collect::<Vec<_>>();
-        return axum::Json(model_listing(&ids)).into_response();
+                .and_then(|v| v.model),
+        };
+        match sent.as_deref().map(crate::proxy::combined_model_id) {
+            Some(Ok(Some(id))) if sent.as_deref() != Some(id.as_str()) => {
+                if let Some((_, action)) = resource {
+                    subpath = format!("models/{id}:{action}");
+                } else {
+                    body = crate::proxy::rewrite_request_model(&body, &id);
+                }
+                sent = Some(id);
+            }
+            Some(Err(())) => {
+                let message = crate::aggregation::unavailable(sent.as_deref().unwrap_or_default());
+                return error_response(
+                    incoming.as_ref().unwrap_or(&Inbound::Messages),
+                    400,
+                    message,
+                );
+            }
+            _ => {}
+        }
+        if count {
+            count_model = sent;
+        }
     }
-    if native {
-        return crate::live::forward(state, route_pid, subpath, method, uri, headers, body).await;
+    if method == Method::GET && is_claude_model_request(&path, &query, &headers) {
+        let ids = crate::app_settings::models("claude");
+        if !ids.is_empty() {
+            return axum::Json(crate::aggregation::claude_model_list(&cfg, &ids)).into_response();
+        }
     }
-    if is_google_list {
-        return model_list(&state, selected.as_deref());
+    if is_google_list || count {
+        let selected = count_model
+            .as_deref()
+            .and_then(crate::aggregation::parse)
+            .map(|(pid, _)| pid.to_owned())
+            .or_else(|| explicit_pid.clone());
+        let native = resolve_active_provider(&cfg, selected.as_deref())
+            .is_some_and(|(_, e, _)| passthrough_path(&path, e));
+        if is_google_list && explicit_pid.is_none() && !cfg.aggregated_models.is_empty() {
+            let ids = crate::aggregation::selected(&cfg)
+                .cloned()
+                .collect::<Vec<_>>();
+            return axum::Json(model_listing(&ids)).into_response();
+        }
+        if !native {
+            if is_google_list {
+                return model_list(&state, selected.as_deref());
+            }
+            // Never substitute a byte estimate for the native tokenizer.
+            return (StatusCode::NOT_IMPLEMENTED, axum::Json(json!({"error":{"message":"Token counts require a provider using the matching native protocol."}}))).into_response();
+        }
     }
-    if count {
-        // Do not substitute a byte estimate for the native tokenizer.
-        return (StatusCode::NOT_IMPLEMENTED, axum::Json(json!({"error":{"message":"Token counts require a provider using the matching native protocol."}}))).into_response();
-    }
-    let Some(inbound) = incoming else {
-        unreachable!()
-    };
-    let translated = match &inbound {
-        Inbound::Chat => chat::to_responses(&body),
-        Inbound::Messages => anthropic::to_responses(&body),
-        Inbound::Gemini { call, .. } => gemini::to_responses(&body, &call.model, call.stream),
-    };
-    let Some(translated) = translated else {
-        return error_response(&inbound, 400, "Unsupported or invalid request for this cross-protocol bridge. Use a matching native provider for vendor-specific input.".to_string());
-    };
-
-    // What the client said to Exo Switch is not what the provider wants to hear.
-    let mut headers = headers;
-    for name in ["x-api-key", "anthropic-version", "anthropic-beta"] {
-        headers.remove(name);
-    }
-    let goog: Vec<String> = headers
-        .keys()
-        .filter(|k| k.as_str().starts_with("x-goog-"))
-        .map(|k| k.as_str().to_string())
-        .collect();
-    for name in goog {
-        headers.remove(name);
-    }
-
-    let inner = crate::live::forward(
-        state,
-        route_pid,
-        "responses".to_string(),
-        Method::POST,
-        Uri::from_static("/v1/responses"),
-        headers,
-        translated,
-    )
-    .await;
-    answer(inner, &inbound).await
+    crate::live::forward(state, explicit_pid, subpath, method, uri, headers, body).await
 }
 
 /// Fixtures and readers the translators' tests share.
@@ -697,6 +803,45 @@ mod tests {
         );
         assert_eq!(inbound("v1beta/models", &post(), None), None);
         assert_eq!(inbound("v1/responses", &post(), None), None);
+    }
+
+    #[tokio::test]
+    async fn cancelled_responses_never_become_successful_stops_in_another_format() {
+        for inbound in [
+            Inbound::Chat,
+            Inbound::Messages,
+            gemini("m", true, true).unwrap(),
+            gemini("m", true, false).unwrap(),
+        ] {
+            for source in [
+                "event: error\ndata: {\"message\":\"failed\"}\n\ndata: [DONE]\n",
+                "data: {\"type\":\"response.cancelled\"}\n\ndata: [DONE]\n",
+                "data: {\"error\":{\"message\":\"failure\"}}\n\ndata: [DONE]\n",
+                "event: response.failed",
+            ] {
+                let body = reframe(Body::from(source), inbound.clone());
+                let out = to_bytes(body, 1 << 16).await.unwrap();
+                let text = std::str::from_utf8(&out).unwrap();
+                assert!(text.contains("\"error\""), "{text}");
+                assert!(
+                    !text.contains("message_stop") && !text.contains("finishReason"),
+                    "{text}"
+                );
+                if matches!(inbound, Inbound::Gemini { sse: false, .. }) {
+                    assert!(serde_json::from_slice::<Value>(&out).unwrap()[0]["error"].is_object());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_idle_translated_answer_closes_the_source() {
+        let (source, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let body = Body::from_stream(ReceiverStream::new(rx));
+        drop(reframe(body, Inbound::Messages));
+        tokio::time::timeout(std::time::Duration::from_secs(1), source.closed())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -997,5 +1142,89 @@ mod tests {
             ] })
         );
         assert_eq!(model_listing(&[]), json!({ "models": [] }));
+    }
+
+    /// The provider numbers a call after its hidden thoughts or an empty text, so its
+    /// place in the stream and in the final list differ.
+    #[test]
+    fn every_app_gets_a_call_once_when_there_is_no_text() {
+        let read = |out: Vec<u8>| {
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let mut chat = crate::features::ChatToResponsesSse::new("m");
+        let mut from_chat = read(chat.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{\"q\":1}"}},{"index":1,"id":"b","function":{"name":"g","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#));
+        from_chat.extend(read(chat.finish()));
+        let mut claude = crate::features::AnthropicToResponsesSse::new("m");
+        let mut from_claude = Vec::new();
+        for line in [
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"f","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}"#,
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"b","name":"g","input":{}}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ] {
+            from_claude.extend(read(claude.push_line(line)));
+        }
+        for lines in [from_chat, from_claude] {
+            let wire = testkit::run(&mut anthropic::ToAnthropic::new(), &lines);
+            assert_eq!(wire.matches(r#""type":"tool_use""#).count(), 2, "{wire}");
+            let wire = testkit::run(&mut gemini::ToGemini::new(true), &lines);
+            assert_eq!(wire.matches("functionCall").count(), 2, "{wire}");
+            let wire = testkit::run(&mut chat::Stream::default(), &lines);
+            assert_eq!(wire.matches(r#""tool_calls":["#).count(), 2, "{wire}");
+        }
+    }
+
+    /// Grok Build refuses a stream with any of these fields missing.
+    #[test]
+    fn translated_streams_have_every_field_strict_clients_require() {
+        let mut chat = crate::features::ChatToResponsesSse::new("m");
+        let mut claude = crate::features::AnthropicToResponsesSse::new("m");
+        let mut google = gemini::FromGemini::new("m");
+        let mut streams = vec![Vec::new(), Vec::new(), Vec::new()];
+        for line in [
+            r#"data: {"model":"m","choices":[{"delta":{"content":"a"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":4}}}"#,
+            "data: [DONE]",
+        ] {
+            streams[0].extend(chat.push_line(line));
+        }
+        for line in [
+            r#"data: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":5,"cache_read_input_tokens":4}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ] {
+            streams[1].extend(claude.push_line(line));
+        }
+        streams[2].extend(google.push_line(r#"data: {"candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,"cachedContentTokenCount":4}}"#));
+        streams[2].extend(google.finish());
+        for stream in streams {
+            let text = String::from_utf8(stream).unwrap();
+            let events: Vec<Value> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok())
+                .collect();
+            assert!(events.len() > 3, "{text}");
+            for (n, event) in events.iter().enumerate() {
+                assert_eq!(event["sequence_number"], n, "{event}");
+                assert!(
+                    event["response"].is_null() || event["response"]["created_at"].is_u64(),
+                    "{event}"
+                );
+            }
+            let usage = &events.last().unwrap()["response"]["usage"];
+            assert_eq!(usage["input_tokens_details"]["cached_tokens"], 4, "{usage}");
+            assert_eq!(
+                usage["output_tokens_details"]["reasoning_tokens"], 0,
+                "{usage}"
+            );
+            assert_eq!(usage["total_tokens"], 11, "{usage}");
+        }
     }
 }

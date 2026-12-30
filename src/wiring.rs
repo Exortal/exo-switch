@@ -1,10 +1,11 @@
+use crate::aggregation::{connection_name, for_claude_code, is_qualified, label as model_label};
 use crate::config::{
     base_local_url, claude_desktop_dirs, claude_settings_path, codex_backup_path,
     codex_config_path, deepseek_config_path, dsh_home_dir, extract_host, gemini_env_path,
-    get_user_env_var, opencode_config_path, resolve_active_provider, save_config, set_user_env_var,
-    trace_line, ProviderEntry, ProxyConfig, EXO_CLAUDE_DESKTOP_PROFILE_ID,
-    EXO_CLAUDE_DESKTOP_PROFILE_NAME,
+    get_user_env_var, opencode_config_path, resolve_active_provider, set_user_env_var, trace_line,
+    ProviderEntry, ProxyConfig, EXO_CLAUDE_DESKTOP_PROFILE_ID, EXO_CLAUDE_DESKTOP_PROFILE_NAME,
 };
+use crate::harnesses::{read_json_obj, read_optional_text};
 use axum::http::HeaderMap;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
+pub const CLAUDE_MODEL_DISCOVERY: &str = "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY";
 pub const CODEX_MODEL_PROVIDER_ID: &str = "custom";
 
 pub fn resolve_target_model(
@@ -100,6 +102,10 @@ pub fn filter_harness_models(
     available_models: &[String],
     requested_model: Option<&str>,
 ) -> Vec<String> {
+    // A list the user put together is written as it is.
+    if available_models.iter().any(|m| is_qualified(m)) {
+        return available_models.to_vec();
+    }
     let mut usable: Vec<String> = Vec::new();
     for m in available_models {
         let t = m.trim();
@@ -137,7 +143,8 @@ pub fn filter_harness_models(
     out
 }
 
-fn try_codex_bundled_template(exe: &str) -> Option<Value> {
+/// The models a Codex program knows by itself.
+fn codex_bundled_models(exe: &str) -> Option<Vec<Value>> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["debug", "models", "--bundled"]);
     #[cfg(windows)]
@@ -151,15 +158,39 @@ fn try_codex_bundled_template(exe: &str) -> Option<Value> {
         return None;
     }
     let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let arr = val.get("models").and_then(|v| v.as_array())?;
-    arr.iter()
-        .find(|m| {
-            m.is_object()
-                && m.get("visibility").and_then(|v| v.as_str()) == Some("list")
-                && m.get("supported_in_api").and_then(|v| v.as_bool()) == Some(true)
-        })
-        .or_else(|| arr.iter().find(|m| m.is_object()))
+    let models: Vec<Value> = val["models"]
+        .as_array()?
+        .iter()
+        .filter(|m| m.is_object())
         .cloned()
+        .collect();
+    (!models.is_empty()).then_some(models)
+}
+
+/// What Codex should know about a model. Codex talks to its newest models in a
+/// way no other model understands, so only the same model gets that description.
+fn codex_template(known: &[Value], slug: &str) -> Value {
+    let name = slug.rsplit('/').next().unwrap_or(slug);
+    if let Some(own) = known.iter().find(|m| m["slug"] == name) {
+        return own.clone();
+    }
+    let is_plain = |m: &&Value| m["use_responses_lite"] != true && m["tool_mode"].is_null();
+    let is_offered = |m: &&Value| m["visibility"] == "list" && m["supported_in_api"] == true;
+    let found = known
+        .iter()
+        .find(|m| is_offered(m) && is_plain(m))
+        .or_else(|| known.iter().find(is_offered))
+        .or_else(|| known.first());
+    let mut plain = found.cloned().unwrap_or_default();
+    if let Some(about) = plain.as_object_mut() {
+        about.remove("tool_mode");
+        for special in ["use_responses_lite", "supports_search_tool"] {
+            if about.contains_key(special) {
+                about.insert(special.to_string(), json!(false));
+            }
+        }
+    }
+    plain
 }
 
 fn find_windows_codex_msix_cli() -> Option<String> {
@@ -192,11 +223,11 @@ foreach ($p in $pkgs) {
     None
 }
 
-fn load_codex_bundled_template() -> Option<Value> {
+fn load_codex_bundled_models() -> Option<Vec<Value>> {
     // Cache both positive and negative results so missing Codex CLI never blocks
     // Tokio worker threads repeatedly on every `wire_codex` call.
-    static CACHED_TPL: OnceLock<Option<Value>> = OnceLock::new();
-    CACHED_TPL
+    static CACHED: OnceLock<Option<Vec<Value>>> = OnceLock::new();
+    CACHED
         .get_or_init(|| {
             let mut candidates: Vec<String> = vec!["codex".to_string()];
             if let Ok(env_cli) = std::env::var("CODEX_CLI_PATH") {
@@ -237,12 +268,14 @@ fn load_codex_bundled_template() -> Option<Value> {
             }
 
             for exe in candidates {
-                if let Some(tpl) = try_codex_bundled_template(&exe) {
-                    return Some(tpl);
+                if let Some(models) = codex_bundled_models(&exe) {
+                    return Some(models);
                 }
             }
 
-            trace_line("CODEX_CATALOG   | bundled codex template unavailable; omitting model_catalog_json");
+            trace_line(
+                "CODEX_CATALOG   | bundled codex template unavailable; omitting model_catalog_json",
+            );
             None
         })
         .clone()
@@ -256,7 +289,7 @@ fn build_codex_model_entry(
 ) -> Value {
     let mut obj = template.as_object().cloned().unwrap_or_default();
     obj.insert("slug".to_string(), json!(slug));
-    obj.insert("display_name".to_string(), json!(slug));
+    obj.insert("display_name".to_string(), json!(model_label(slug)));
     obj.insert(
         "description".to_string(),
         json!(format!("{} ({})", slug, provider_name)),
@@ -277,20 +310,17 @@ fn write_codex_model_catalog(
         .unwrap_or_else(|| crate::config::home_dir().join(".codex"));
     fs::create_dir_all(&codex_dir).map_err(|e| format!("create .codex dir failed: {}", e))?;
 
-    // Always clear stale models_cache.json so Codex reloads the active provider's models
-    let cache_path = codex_dir.join("models_cache.json");
-    if cache_path.exists() {
-        let _ = fs::remove_file(&cache_path);
-    }
-
     let catalog_path = codex_dir.join("exo_model_catalog.json");
-    let Some(tpl) = (!models.is_empty())
-        .then(load_codex_bundled_template)
+    let Some(known) = (!models.is_empty())
+        .then(load_codex_bundled_models)
         .flatten()
     else {
         // Never write a guessed fallback schema; remove any stale catalog file so Codex always boots cleanly.
-        if catalog_path.exists() {
-            let _ = fs::remove_file(&catalog_path);
+        match fs::remove_file(&catalog_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("Cannot clear old Codex catalog: {e}"))
+            }
+            _ => {}
         }
         return Ok(None);
     };
@@ -298,7 +328,9 @@ fn write_codex_model_catalog(
     let entries: Vec<Value> = models
         .iter()
         .enumerate()
-        .map(|(i, slug)| build_codex_model_entry(&tpl, slug, provider_name, i + 1))
+        .map(|(i, slug)| {
+            build_codex_model_entry(&codex_template(&known, slug), slug, provider_name, i + 1)
+        })
         .collect();
 
     let body = serde_json::to_string_pretty(&json!({ "models": entries }))
@@ -371,29 +403,71 @@ fn escape_toml_basic_str(s: &str) -> String {
     out
 }
 
-fn reject_session_only(
+pub fn check_wiring(
     cfg: &ProxyConfig,
     pid: &str,
     entry: &ProviderEntry,
-    harness: &str,
+    app: &str,
+    via_proxy: bool,
 ) -> Result<(), String> {
-    if pid == crate::auth_import::CODEX
-        || (!entry.keys.iter().any(|k| !k.trim().is_empty())
-            && cfg.sessions.slots(pid, entry).is_some())
-    {
-        return Err(format!(
-            "{} is a Codex session account and cannot be wired to {}. Wire it to Codex via Exo Proxy instead.",
-            entry.name, harness
-        ));
+    match cfg.sessions.service(pid, entry) {
+        Some(_) if !via_proxy => Err("Session credentials require the Exo Switch proxy.".into()),
+        Some("codex") if app != "codex" => Err("Wire Codex OAuth to Codex via Exo Proxy.".into()),
+        Some("anthropic") if app != "claude" => {
+            Err("Wire Anthropic OAuth to Claude Desktop or Claude Code via Exo Proxy.".into())
+        }
+        // A session-only OpenAI API key is not a Codex subscription.
+        Some(_) => Ok(()),
+        None => match entry.relay_key() {
+            Some("") if !via_proxy => Err("Use Exo Proxy for a keyless local provider.".into()),
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "{} needs a valid address and an API key or session.",
+                entry.name
+            )),
+        },
+    }
+}
+
+fn ensure_local_proxy_key() -> Result<(), String> {
+    let existing = get_user_env_var("EXO_PROXY_KEY");
+    if existing.is_empty() {
+        set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
+    } else if existing != "exo-local-key" {
+        return Err("EXO_PROXY_KEY is already in use. Exo will not replace it.".into());
     }
     Ok(())
 }
 
+fn codex_original(path: &Path) -> Result<String, String> {
+    let original = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("Cannot read Codex settings: {e}")),
+    };
+    crate::app_settings::merge::parse_toml(&original)?;
+    let backup = codex_backup_path();
+    match fs::read_to_string(&backup) {
+        Ok(text) => {
+            crate::app_settings::merge::parse_toml(&text)
+                .map_err(|e| format!("Existing Codex backup is invalid: {e}"))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::config::atomic_write_file(&backup, original.as_bytes())
+                .map_err(|e| format!("Cannot back up Codex settings: {e}"))?;
+            if fs::read(&backup).ok().as_deref() != Some(original.as_bytes()) {
+                return Err("Could not verify the Codex backup. No settings were changed.".into());
+            }
+        }
+        Err(e) => return Err(format!("Cannot read the Codex backup: {e}")),
+    }
+    Ok(original)
+}
+
 pub fn wire_codex(
-    cfg: &mut ProxyConfig,
+    cfg: &ProxyConfig,
     target_pid: Option<&str>,
     via_proxy: bool,
-    restart_app: bool,
     requested_model: Option<&str>,
     available_models: &[String],
 ) -> Result<String, String> {
@@ -401,9 +475,8 @@ pub fn wire_codex(
         return Err("Add a provider with an API key first.".to_string());
     };
     let entry = entry_ref.clone();
-    if !via_proxy && cfg.sessions.slots(&pid, &entry).is_some() {
-        return Err("Session credentials require the Exo Switch proxy.".into());
-    }
+    let display_name = connection_name(display_name, available_models);
+    check_wiring(cfg, &pid, &entry, "codex", via_proxy)?;
 
     // Always use a fixed "custom" provider ID (matches cc-switch convention) so switching
     // upstream providers never invalidates existing Codex chat sessions with
@@ -421,38 +494,22 @@ pub fn wire_codex(
     } else if !entry.env_key.trim().is_empty() {
         entry.env_key.trim().to_string()
     } else {
-        format!("{}_API_KEY", pid.to_uppercase())
+        format!("{}_API_KEY", pid.to_ascii_uppercase().replace('-', "_"))
     };
 
-    if via_proxy {
-        if get_user_env_var("EXO_PROXY_KEY").is_empty() {
-            set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
+    // Never copy a saved provider key to a shell profile or the user registry.
+    // Direct mode refers to an existing variable for this provider only.
+    if !via_proxy {
+        if !crate::config::is_valid_env_name(&env_key_name) {
+            return Err("Direct mode requires a valid environment variable name.".into());
         }
-    } else if let Some(first_key) = entry.keys.first() {
-        if !first_key.trim().is_empty() {
-            set_user_env_var(&env_key_name, first_key);
+        let present = get_user_env_var(&env_key_name);
+        if present.is_empty() || !entry.keys.iter().any(|k| k.trim() == present) {
+            return Err(format!("Set {env_key_name} to a key for this provider yourself, or use Exo Proxy. Exo never overwrites your key."));
         }
     }
-
     let path = codex_config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create .codex dir failed: {}", e))?;
-    }
-
-    // Save a one-time pre-proxy backup so the user can always restore original config.toml
-    let backup = codex_backup_path();
-    if path.exists() && !backup.exists() {
-        if let Some(bp) = backup.parent() {
-            let _ = fs::create_dir_all(bp);
-        }
-        let _ = fs::copy(&path, &backup);
-    }
-
-    let raw_text = if path.exists() {
-        fs::read_to_string(&path).unwrap_or_else(|_| "model = \"gpt-6.3-astra\"\n".to_string())
-    } else {
-        "model = \"gpt-6.3-astra\"\n".to_string()
-    };
+    let raw_text = codex_original(&path)?;
 
     let text = raw_text
         .trim_start_matches('\u{feff}')
@@ -477,7 +534,7 @@ pub fn wire_codex(
 
     let mut harness_models =
         filter_harness_models("codex", &entry, available_models, requested_model);
-    if via_proxy {
+    if via_proxy && !available_models.iter().any(|m| is_qualified(m)) {
         for id in crate::aggregation::selected(cfg) {
             if !harness_models.contains(id) {
                 harness_models.push(id.clone());
@@ -500,8 +557,8 @@ pub fn wire_codex(
             }
         }
     }
-    match write_codex_model_catalog(&harness_models, &display_name) {
-        Ok(Some(cat_path)) => {
+    match write_codex_model_catalog(&harness_models, &display_name)? {
+        Some(cat_path) => {
             let safe_cat = cat_path.replace('\\', "\\\\").replace('"', "\\\"");
             head = set_toml_root_key(&head, "model_catalog_json", &format!("\"{}\"", safe_cat));
         }
@@ -596,8 +653,9 @@ pub fn wire_codex(
     crate::config::atomic_write_file(&path, clean.as_bytes())
         .map_err(|e| format!("write config.toml failed: {}", e))?;
 
-    cfg.default_provider = pid.clone();
-    let _ = save_config(cfg);
+    if via_proxy {
+        ensure_local_proxy_key()?;
+    }
 
     let mode_label = if via_proxy {
         "Exo Proxy"
@@ -612,10 +670,6 @@ pub fn wire_codex(
         target_url
     ));
 
-    if restart_app {
-        restart_codex_desktop_app();
-    }
-
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -626,14 +680,9 @@ pub fn wire_codex(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restart_app {
-        " · restarting Codex"
-    } else {
-        ""
-    };
     Ok(format!(
-        "Activated {} in Codex via {}{}{}.",
-        display_name, mode_label, model_note, restart_note
+        "Activated {} in Codex via {}{}.",
+        display_name, mode_label, model_note
     ))
 }
 
@@ -649,17 +698,85 @@ fn opencode_object<'a>(parent: &'a mut Value, key: &str) -> Result<&'a mut Value
     Ok(value)
 }
 
+// The listener can move to a new port without changing provider identity.
+fn same_opencode_route(previous: &str, current: &str) -> bool {
+    let (Ok(old), Ok(new)) = (reqwest::Url::parse(previous), reqwest::Url::parse(current)) else {
+        return false;
+    };
+    let local =
+        |url: &reqwest::Url| matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    old.scheme() == new.scheme()
+        && (old.origin() == new.origin() || (local(&old) && local(&new)))
+        && old.path().trim_end_matches('/') == new.path().trim_end_matches('/')
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct OpenCodeOverrides {
+    package: Option<String>,
+    npm: Option<String>,
+    models: std::collections::HashMap<String, serde_json::Map<String, Value>>,
+    legacy_models: std::collections::HashMap<String, serde_json::Map<String, Value>>,
+}
+
+fn opencode_overrides() -> Result<std::collections::HashMap<String, OpenCodeOverrides>, String> {
+    let path = crate::config::data_dir().join("opencode-overrides.json");
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(format!("Cannot read opencode-overrides.json: {e}")),
+    };
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Cannot parse opencode-overrides.json: {e}"))
+}
+
+fn merge_model_fields(
+    model: &mut serde_json::Map<String, Value>,
+    fields: &serde_json::Map<String, Value>,
+) {
+    for (key, value) in fields {
+        match (model.get_mut(key), value) {
+            (Some(Value::Object(existing)), Value::Object(patch)) => {
+                merge_model_fields(existing, patch)
+            }
+            _ => {
+                model.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// A model as OpenCode lists it, with the thinking levels to choose from there. One
+/// that got its level in Exo has nothing to choose.
+fn opencode_model(id: &str, v2: bool) -> Value {
+    let mut entry = json!({ "name": model_label(id) });
+    if crate::aggregation::thinking(id).is_some() || !crate::thinking::can_think(id) {
+        return entry;
+    }
+    let levels = crate::thinking::COMMON;
+    if v2 {
+        entry["capabilities"] = json!({ "reasoning": { "supported": true, "effort": levels } });
+    } else {
+        entry["reasoning"] = json!(true);
+        entry["variants"] = levels
+            .iter()
+            .map(|l| (l.to_string(), json!({ "reasoningEffort": l })))
+            .collect();
+    }
+    entry
+}
+
 pub fn wire_opencode(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "OpenCode")?;
+    check_wiring(cfg, &pid, entry, "opencode", true)?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models =
         filter_harness_models("opencode", entry, available_models, requested_model);
     let target_model = harness_models
@@ -678,30 +795,91 @@ pub fn wire_opencode(
     // Desktop resolves V2 first. Keep the V1 CLI route in sync where it already
     // exists or the file has no V2 providers, without adding it to V2-only files.
     let legacy = data.get("providers").is_none() || data["provider"].get("exoproxy").is_some();
-    let models: serde_json::Map<String, Value> = harness_models
-        .iter()
-        .map(|m| (m.clone(), json!({ "name": m })))
-        .collect();
-    for (section, settings, package_key, package) in [
+    let all_overrides = opencode_overrides()?;
+    let empty = OpenCodeOverrides::default();
+    let overrides = all_overrides.get(&pid).unwrap_or(&empty);
+    for (section, settings, package_key, default_package, adapter) in [
         (
             "providers",
             "settings",
             "package",
-            "@opencode/ai/providers/openai-compatible",
+            if entry.protocol == "responses" {
+                "@opencode/ai/providers/openai/responses"
+            } else {
+                "@opencode/ai/providers/openai-compatible"
+            },
+            overrides.package.as_deref(),
         ),
-        ("provider", "options", "npm", "@ai-sdk/openai-compatible"),
+        (
+            "provider",
+            "options",
+            "npm",
+            "@ai-sdk/openai-compatible",
+            overrides.npm.as_deref(),
+        ),
     ] {
         if section == "provider" && !legacy {
             continue;
         }
         let providers = opencode_object(&mut data, section)?;
         let exo = opencode_object(providers, "exoproxy")?;
-        exo[package_key] = json!(package);
-        exo["name"] = json!(format!("Exo Switch ({display_name})"));
         let options = opencode_object(exo, settings)?;
+        let same = options["baseURL"]
+            .as_str()
+            .is_some_and(|url| same_opencode_route(url, &local_url));
         options["baseURL"] = json!(local_url);
         options["apiKey"] = json!("exo-local-key");
-        exo["models"] = Value::Object(models.clone());
+        exo["name"] = json!(format!("Exo Switch ({display_name})"));
+        let previous = exo[package_key].as_str().filter(|_| same);
+        let package = [adapter, previous]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or(default_package);
+        exo[package_key] = json!(package);
+
+        let catalog = opencode_object(exo, "models")?.as_object_mut().unwrap();
+        let mut selected = serde_json::Map::new();
+        for id in &harness_models {
+            let qualified = crate::aggregation::parse(id);
+            let (owner, slug) = qualified.unwrap_or((&pid, id));
+            let overrides = all_overrides.get(owner).unwrap_or(&empty);
+            let fields = if section == "providers" {
+                &overrides.models
+            } else {
+                &overrides.legacy_models
+            };
+            let generated = || {
+                opencode_model(id, section == "providers")
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            };
+            let mut model = match catalog.remove(id).filter(|_| same || qualified.is_some()) {
+                Some(Value::Object(model)) if model.keys().any(|key| key != "name") => model,
+                Some(Value::Object(old)) => {
+                    let mut model = generated();
+                    model.extend(old);
+                    model
+                }
+                // A scalar is not an OpenCode model object. Repair just that
+                // selected entry; the undo step retains the original document.
+                _ => generated(),
+            };
+            if let Some(patch) = fields.get(id).or_else(|| fields.get(slug)) {
+                merge_model_fields(&mut model, patch);
+            }
+            if !model
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                model.insert("name".into(), json!(model_label(id)));
+            }
+            selected.insert(id.clone(), Value::Object(model));
+        }
+        *catalog = selected;
     }
     if let Some(m) = &target_model {
         data["model"] = json!(format!("exoproxy/{m}"));
@@ -723,11 +901,6 @@ pub fn wire_opencode(
         target_model.as_deref().unwrap_or("-"),
         local_url
     ));
-    let restarted = if restart_app {
-        restart_harness_desktop_app("opencode")
-    } else {
-        false
-    };
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -738,14 +911,9 @@ pub fn wire_opencode(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted {
-        " Desktop restart requested."
-    } else {
-        ""
-    };
     Ok(format!(
-        "Wired OpenCode to {}{}.{} If Desktop still shows the old route, run /reload or fully quit and reopen OpenCode Desktop.",
-        display_name, model_note, restart_note
+        "Wired OpenCode to {}{}. If Desktop still shows the old route, run /reload or fully quit and reopen OpenCode Desktop.",
+        display_name, model_note
     ))
 }
 
@@ -758,16 +926,17 @@ pub fn wire_cli_env(
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "CLI Environment")?;
+    check_wiring(cfg, &pid, entry, "cli", true)?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models("cli", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
         .cloned()
         .or_else(|| resolve_target_model(entry, requested_model));
     let local_url = format!("{}/p/{}/v1", base_local_url(), pid);
+    ensure_local_proxy_key()?;
     set_user_env_var("OPENAI_BASE_URL", &local_url);
     set_user_env_var("OPENAI_API_KEY", "exo-local-key");
-    set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
     if let Some(ref m) = target_model {
         set_user_env_var("OPENAI_MODEL", m);
     }
@@ -787,304 +956,48 @@ pub fn wire_cli_env(
     ))
 }
 
-pub fn restart_codex_desktop_app() {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps_cmd = r#"
-$exePath = $null
-$pidsToKill = New-Object System.Collections.Generic.HashSet[int]
-
-# Find EVERY process belonging to OpenAI.Codex (UI, renderer, app-server, computer-use, regardless of .exe name)
-$cimProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-  ($_.ExecutablePath -and ($_.ExecutablePath -match '(?i)OpenAI\.Codex')) -or
-  ($_.Name -and ($_.Name -match '^(?i)codex'))
-})
-foreach ($cp in $cimProcs) {
-  [void]$pidsToKill.Add([int]$cp.ProcessId)
-  if (-not $exePath -and $cp.ExecutablePath) { $exePath = $cp.ExecutablePath }
-}
-$gpProcs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^(?i)codex' })
-foreach ($proc in $gpProcs) {
-  [void]$pidsToKill.Add([int]$proc.Id)
-  if (-not $exePath) {
-    try {
-      if ($proc.Path) { $exePath = $proc.Path }
-      elseif ($proc.MainModule.FileName) { $exePath = $proc.MainModule.FileName }
-    } catch {}
-  }
-}
-
-if ($pidsToKill.Count -gt 0) {
-  foreach ($pidNum in $pidsToKill) {
-    try { & taskkill.exe /F /T /PID $pidNum 2>$null | Out-Null } catch {}
-    try { Stop-Process -Id $pidNum -Force -ErrorAction SilentlyContinue } catch {}
-  }
-  # Wait until every Codex UI & background process has completely exited
-  for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Milliseconds 200
-    $still = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-      ($_.ExecutablePath -and ($_.ExecutablePath -match '(?i)OpenAI\.Codex')) -or
-      ($_.Name -and ($_.Name -match '^(?i)codex'))
-    })
-    if ($still.Count -eq 0) { break }
-    foreach ($sp in $still) {
-      try { Stop-Process -Id ([int]$sp.ProcessId) -Force -ErrorAction SilentlyContinue } catch {}
-    }
-  }
-  Start-Sleep -Milliseconds 800
-}
-
-$launched = $false
-$isWindowsApps = ($exePath -and ($exePath -match '(?i)\\WindowsApps\\'))
-
-# 1. MSIX / Store App: resolve exact registered AppUserModelId via Get-AppxPackage + Get-StartApps / Get-AppxPackageManifest
-if ($isWindowsApps -or -not $exePath) {
-  $pkg = Get-AppxPackage -Name '*Codex*' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($pkg -and $pkg.PackageFamilyName) {
-    $aumid = $null
-    $sa = Get-StartApps -ErrorAction SilentlyContinue | Where-Object {
-      $_.AppID -like ($pkg.PackageFamilyName + '!*')
-    } | Select-Object -First 1
-    if ($sa -and $sa.AppID) {
-      $aumid = $sa.AppID
-    }
-    if (-not $aumid) {
-      try {
-        $man = Get-AppxPackageManifest -Package $pkg -ErrorAction SilentlyContinue
-        $appNode = $man.Package.Applications.Application | Select-Object -First 1
-        if ($appNode -and $appNode.Id) {
-          $aumid = $pkg.PackageFamilyName + '!' + $appNode.Id
+/// Never attempt a restart while a change can still be rolled back.
+pub(crate) fn after_wiring(
+    app: &str,
+    restart: bool,
+    result: Result<String, String>,
+) -> Result<String, String> {
+    let mut message = result?;
+    if restart && matches!(app, "codex" | "claude" | "opencode" | "deepseek") {
+        if restart_harness_desktop_app(app) {
+            message.push_str(
+                " Requested a graceful restart. If the window stays open, restart it manually.",
+            );
+        } else {
+            message.push_str(" Restart the app manually to pick up the change.");
         }
-      } catch {}
     }
-    if ($aumid) {
-      Start-Process -FilePath ('shell:AppsFolder\' + $aumid) -ErrorAction SilentlyContinue
-      $launched = $true
-    }
-  }
-  if (-not $launched) {
-    $sa2 = Get-StartApps -ErrorAction SilentlyContinue | Where-Object {
-      $_.AppID -match '(?i)OpenAI\.Codex' -and $_.AppID -like '*!*'
-    } | Select-Object -First 1
-    if ($sa2 -and $sa2.AppID) {
-      Start-Process -FilePath ('shell:AppsFolder\' + $sa2.AppID) -ErrorAction SilentlyContinue
-      $launched = $true
-    }
-  }
+    Ok(message)
 }
 
-# 2. Standalone non-WindowsApps desktop .exe
-if (-not $launched -and $exePath -and -not $isWindowsApps -and (Test-Path -LiteralPath $exePath)) {
-  Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath) -ErrorAction SilentlyContinue
-  $launched = $true
-}
+#[cfg(windows)]
+const WINDOWS_RESTART: &str = include_str!("../scripts/restart-desktop.ps1");
 
-# 3. Last-resort Start Menu / Desktop shortcut fallback (only if TargetPath actually exists)
-if (-not $launched) {
-  try {
-    $wsh = New-Object -ComObject WScript.Shell
-    $dirs = @(
-      "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
-      "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
-      "$env:USERPROFILE\Desktop",
-      "$env:PUBLIC\Desktop"
-    ) | Where-Object { Test-Path -LiteralPath $_ }
-    $lnks = Get-ChildItem -Path $dirs -Recurse -Filter '*Codex*.lnk' -ErrorAction SilentlyContinue
-    foreach ($lnk in $lnks) {
-      $target = $wsh.CreateShortcut($lnk.FullName).TargetPath
-      if ($target -and (Test-Path -LiteralPath $target)) {
-        Start-Process -FilePath $lnk.FullName -ErrorAction SilentlyContinue
-        $launched = $true
-        break
-      }
-    }
-  } catch {}
-}
-"#;
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = linux_restart_desktop_app("codex");
-    }
-}
-
-/// Safely restarts (or launches) a desktop GUI harness (Claude Desktop, OpenCode Desktop,
-/// or DeepSeek Harness Desktop) without ever touching terminal/CLI processes.
-/// Returns true if a desktop launch/restart was dispatched for this harness kind.
-pub fn restart_harness_desktop_app(kind: &str) -> bool {
-    if kind.eq_ignore_ascii_case("codex") {
-        restart_codex_desktop_app();
-        return true;
+fn restart_harness_desktop_app(kind: &str) -> bool {
+    if crate::config::sandboxed() || !matches!(kind, "codex" | "claude" | "opencode" | "deepseek") {
+        return false;
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let kind_low = kind.to_lowercase();
-        let (proc_rx, path_rx, pkg_glob, lnk_glob, fallback_exe) = match kind_low.as_str() {
-            "claude" => (
-                r"^(?i)claude$",
-                r"(?i)(\\WindowsApps\\|AnthropicClaude|\\Programs\\Claude\\|\\Claude\\app-)",
-                "*Claude*",
-                "*Claude*.lnk",
-                r"$env:LOCALAPPDATA\AnthropicClaude\claude.exe",
-            ),
-            "opencode" => (
-                r"^(?i)opencode(\s*desktop)?$",
-                r"(?i)(\\WindowsApps\\|\\Programs\\OpenCode\\|\\OpenCode\\)",
-                "*OpenCode*",
-                "*OpenCode*.lnk",
-                r"$env:LOCALAPPDATA\Programs\OpenCode\OpenCode.exe",
-            ),
-            "deepseek" => (
-                r"^(?i)(deepseek([\s_-]*(harness|desktop)){0,2}|dsh[\s_-]*desktop)$",
-                r"(?i)(\\WindowsApps\\|DeepSeek|dsh[\s_-]*desktop)",
-                "*DeepSeek*",
-                "*DeepSeek*.lnk",
-                r"$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe",
-            ),
-            _ => return false,
-        };
-        let ps_cmd = format!(
-            r#"
-$cacheDir = Join-Path $env:USERPROFILE 'ExoProxy'
-$cacheFile = Join-Path $cacheDir 'harness_exe_{kind_low}.txt'
-$all = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessName -match '{proc_rx}' }})
-$exePath = $null
-$guiProcs = @()
-foreach ($proc in $all) {{
-  $fn = $null
-  try {{
-    if ($proc.Path) {{ $fn = $proc.Path }}
-    elseif ($proc.MainModule.FileName) {{ $fn = $proc.MainModule.FileName }}
-  }} catch {{}}
-  $isGui = ($proc.MainWindowHandle -ne 0) -or ($fn -and ($fn -match '{path_rx}'))
-  if ($isGui) {{
-    $guiProcs += $proc
-    if (-not $exePath -and $fn) {{ $exePath = $fn }}
-  }}
-}}
-if ($guiProcs.Count -gt 0 -and -not $exePath) {{
-  foreach ($proc in $all) {{
-    try {{
-      if ($proc.Path) {{ $exePath = $proc.Path; break }}
-      elseif ($proc.MainModule.FileName) {{ $exePath = $proc.MainModule.FileName; break }}
-    }} catch {{}}
-  }}
-}}
-if ($exePath -and ($exePath -notmatch '(?i)\\WindowsApps\\') -and (Test-Path -LiteralPath $exePath)) {{
-  try {{
-    if (-not (Test-Path -LiteralPath $cacheDir)) {{ New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }}
-    Set-Content -LiteralPath $cacheFile -Value $exePath -Encoding UTF8 -Force
-  }} catch {{}}
-}}
-if ($guiProcs.Count -gt 0) {{
-  foreach ($proc in $all) {{
-    try {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }} catch {{}}
-  }}
-  for ($i = 0; $i -lt 20; $i++) {{
-    Start-Sleep -Milliseconds 200
-    if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.ProcessName -match '{proc_rx}' }})) {{ break }}
-  }}
-  Start-Sleep -Milliseconds 400
-}}
-
-$launched = $false
-$isWindowsApps = ($exePath -and ($exePath -match '(?i)\\WindowsApps\\'))
-
-# 1. Standalone non-WindowsApps .exe from running process
-if ($exePath -and -not $isWindowsApps -and (Test-Path -LiteralPath $exePath)) {{
-  Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath) -ErrorAction SilentlyContinue
-  $launched = $true
-}}
-
-# 2. Cached .exe path from a previous run (handles custom install folders like D:\...)
-if (-not $launched -and (Test-Path -LiteralPath $cacheFile)) {{
-  try {{
-    $saved = (Get-Content -LiteralPath $cacheFile -Raw -ErrorAction SilentlyContinue).Trim()
-    if ($saved -and (Test-Path -LiteralPath $saved)) {{
-      Start-Process -FilePath $saved -WorkingDirectory (Split-Path -Parent $saved) -ErrorAction SilentlyContinue
-      $launched = $true
-    }}
-  }} catch {{}}
-}}
-
-# 3. MSIX / Store App via Get-AppxPackage + exact registered AUMID
-if (-not $launched) {{
-  $pkg = Get-AppxPackage -Name '{pkg_glob}' -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($pkg -and $pkg.PackageFamilyName) {{
-    $aumid = $null
-    $sa = Get-StartApps -ErrorAction SilentlyContinue | Where-Object {{
-      $_.AppID -like ($pkg.PackageFamilyName + '!*')
-    }} | Select-Object -First 1
-    if ($sa -and $sa.AppID) {{ $aumid = $sa.AppID }}
-    if (-not $aumid) {{
-      try {{
-        $man = Get-AppxPackageManifest -Package $pkg -ErrorAction SilentlyContinue
-        $appNode = $man.Package.Applications.Application | Select-Object -First 1
-        if ($appNode -and $appNode.Id) {{ $aumid = $pkg.PackageFamilyName + '!' + $appNode.Id }}
-      }} catch {{}}
-    }}
-    if ($aumid) {{
-      Start-Process -FilePath ('shell:AppsFolder\' + $aumid) -ErrorAction SilentlyContinue
-      $launched = $true
-    }}
-  }}
-}}
-
-# 4. Validated Start Menu or Desktop shortcut (.lnk with existing TargetPath)
-if (-not $launched) {{
-  try {{
-    $wsh = New-Object -ComObject WScript.Shell
-    $dirs = @(
-      "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
-      "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
-      "$env:USERPROFILE\Desktop",
-      "$env:PUBLIC\Desktop"
-    ) | Where-Object {{ Test-Path -LiteralPath $_ }}
-    $lnks = Get-ChildItem -Path $dirs -Recurse -Filter '{lnk_glob}' -ErrorAction SilentlyContinue
-    foreach ($lnk in $lnks) {{
-      $target = $wsh.CreateShortcut($lnk.FullName).TargetPath
-      if ($target -and (Test-Path -LiteralPath $target)) {{
-        try {{
-          if (-not (Test-Path -LiteralPath $cacheDir)) {{ New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }}
-          Set-Content -LiteralPath $cacheFile -Value $target -Encoding UTF8 -Force
-        }} catch {{}}
-        Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) -ErrorAction SilentlyContinue
-        $launched = $true
-        break
-      }}
-    }}
-  }} catch {{}}
-}}
-
-# 5. Default known install path fallback
-if (-not $launched) {{
-  $defExe = "{fallback_exe}"
-  if ($defExe -and (Test-Path -LiteralPath $defExe)) {{
-    Start-Process -FilePath $defExe -WorkingDirectory (Split-Path -Parent $defExe) -ErrorAction SilentlyContinue
-    $launched = $true
-  }}
-}}
-"#,
-            kind_low = kind_low,
-            proc_rx = proc_rx,
-            path_rx = path_rx,
-            pkg_glob = pkg_glob,
-            lnk_glob = lnk_glob,
-            fallback_exe = fallback_exe,
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        true
+        let script = format!("{WINDOWS_RESTART}\nRestart-ExoDesktop '{kind}'");
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .is_ok()
     }
     #[cfg(target_os = "linux")]
     {
@@ -1092,9 +1005,42 @@ if (-not $launched) {{
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = kind;
         false
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn restart_selection_requires_a_matching_gui_in_the_same_session() {
+    // Define the functions only. Exercise the selector with fake metadata;
+    // no process enumeration, shutdown or launch is performed by this test.
+    let tests = r#"
+$proc = [pscustomobject]@{ SessionId = 4; MainWindowHandle = 42; Path = 'C:\WindowsApps\OpenAI.Codex_1\app\Codex.exe' }
+if (!(Test-ExoWindow 'codex' $proc 4)) { exit 1 }
+if (Test-ExoWindow 'claude' $proc 4) { exit 2 }
+if (Test-ExoWindow 'codex' $proc 5) { exit 3 }
+$proc.MainWindowHandle = 0
+if (Test-ExoWindow 'codex' $proc 4) { exit 4 }
+$proc.MainWindowHandle = 1
+$proc.Path = 'C:\bin\codex.exe'
+if (Test-ExoWindow 'codex' $proc 4) { exit 5 }
+$proc.Path = 'C:\Programs\Claude\claude.exe'
+if (!(Test-ExoWindow 'claude' $proc 4)) { exit 6 }
+$proc.Path = 'C:\Programs\OpenCode\OpenCode Desktop.exe'
+if (!(Test-ExoWindow 'opencode' $proc 4)) { exit 7 }
+$proc.Path = 'C:\Programs\DeepSeek Harness\DeepSeek Harness.exe'
+if (!(Test-ExoWindow 'deepseek' $proc 4)) { exit 8 }
+"#;
+    let result = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("{WINDOWS_RESTART}\n{tests}"),
+        ])
+        .status()
+        .unwrap();
+    assert!(result.success());
 }
 
 #[cfg(target_os = "linux")]
@@ -1134,7 +1080,9 @@ fn desktop_restart_checks_process_ownership() {
 #[cfg(target_os = "linux")]
 fn linux_system_app_dirs(data_dirs: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
     let defaults = "/usr/local/share:/usr/share:/var/lib/flatpak/exports/share";
-    let dirs = data_dirs.filter(|s| !s.is_empty()).unwrap_or(defaults.as_ref());
+    let dirs = data_dirs
+        .filter(|s| !s.is_empty())
+        .unwrap_or(defaults.as_ref());
     std::env::split_paths(dirs)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("applications"))
@@ -1165,7 +1113,9 @@ fn linux_launch_desktop_entry(launcher: &Path, dirs: &[PathBuf], names: &[String
         for entry in entries.flatten() {
             let filename = entry.file_name();
             let low = filename.to_string_lossy().to_ascii_lowercase();
-            if !low.ends_with(".desktop") || !names.iter().any(|name| low.contains(name)) {
+            if !low.ends_with(".desktop")
+                || !names.iter().any(|name| low == format!("{name}.desktop"))
+            {
                 continue;
             }
             // gtk-launch exits after dispatch and can reject a stale desktop entry.
@@ -1200,230 +1150,98 @@ fn desktop_launch_continues_after_rejected_entry() {
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dirs[0].join("app-stale.desktop"), "").unwrap();
     fs::write(dirs[1].join("app-working.desktop"), "").unwrap();
-    let names = [String::from("app-")];
+    let names = [String::from("app-stale"), String::from("app-working")];
     assert!(!linux_launch_desktop_entry(&launcher, &dirs[..1], &names));
     assert!(linux_launch_desktop_entry(&launcher, &dirs, &names));
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Only an identified X11 top-level window can receive a close request.
+/// With Wayland, absent wmctrl, multiple windows or a rejected close, do nothing.
 #[cfg(target_os = "linux")]
 fn linux_restart_desktop_app(kind: &str) -> bool {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-
-    let kind_low = kind.to_ascii_lowercase();
-    let (comm_patterns, desktop_names, fallback_bins): (&[&str], &[&str], &[&str]) =
-        match kind_low.as_str() {
-            "codex" => (
-                &["codex-desktop", "openai-codex", "codex"],
-                &["codex", "openai-codex", "com.openai.codex"],
-                &["codex-desktop", "openai-codex"],
-            ),
-            "claude" => (
-                &["claude-desktop", "claude"],
-                &["claude-desktop", "claude", "anthropic-claude"],
-                &["claude-desktop"],
-            ),
-            "opencode" => (
-                &["opencode-desktop", "opencode"],
-                &["opencode", "opencode-desktop"],
-                &["opencode-desktop"],
-            ),
-            "deepseek" => (
-                &["deepseek-harness", "deepseek-desktop", "dsh-desktop", "deepseek"],
-                &["deepseek-harness", "deepseek-desktop", "dsh-desktop"],
-                &["deepseek-harness", "dsh-desktop"],
-            ),
-            _ => return false,
-        };
-
-    // Never attempt GUI relaunch in a headless non-graphical session.
-    if !std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        && !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    let names: &'static [&str] = match kind {
+        "codex" => &["codex-desktop", "openai-codex", "com.openai.codex"],
+        "claude" => &["claude-desktop", "anthropic-claude"],
+        "opencode" => &["opencode-desktop", "opencode"],
+        "deepseek" => &["deepseek-harness", "deepseek-desktop", "dsh-desktop"],
+        _ => return false,
+    };
+    if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
     {
         return false;
     }
-
-    let kind_owned = kind_low.clone();
-    let comms: Vec<String> = comm_patterns.iter().map(|s| s.to_string()).collect();
-    let desktops: Vec<String> = desktop_names.iter().map(|s| s.to_string()).collect();
-    let fallbacks: Vec<String> = fallback_bins.iter().map(|s| s.to_string()).collect();
-
     std::thread::spawn(move || {
-        let self_pid = std::process::id();
-        let self_uid = linux_process_uid(Path::new("/proc/self"));
-        let owned = |pid: u32| {
-            self_uid.is_some_and(|uid| {
-                linux_process_uid(Path::new(&format!("/proc/{pid}"))) == Some(uid)
-            })
+        let Some(uid) = linux_process_uid(Path::new("/proc/self")) else {
+            return;
         };
-        let mut pids: Vec<u32> = Vec::new();
-        let mut discovered_exe: Option<PathBuf> = None;
-        let mut discovered_appimage: Option<PathBuf> = None;
-
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                    continue;
-                };
-                if pid == self_pid {
-                    continue;
-                }
-                let proc_dir = entry.path();
-                if !owned(pid) {
-                    continue;
-                }
-                let comm = fs::read_to_string(proc_dir.join("comm"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase();
-                let exe = fs::read_link(proc_dir.join("exe")).ok();
-                let exe_str = exe
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let cmdline_raw = fs::read(proc_dir.join("cmdline")).unwrap_or_default();
-                let cmdline_lower = String::from_utf8_lossy(&cmdline_raw).to_ascii_lowercase();
-
-                let is_electron_host = exe_str.contains("electron")
-                    || cmdline_lower.contains("--type=renderer")
-                    || cmdline_lower.contains("--type=gpu-process")
-                    || cmdline_lower.contains("--ozone-platform");
-                let name_matches = comms.iter().any(|pat| {
-                    comm == *pat
-                        || exe_str.ends_with(&format!("/{pat}"))
-                        || (is_electron_host && cmdline_lower.contains(pat.as_str()))
-                });
-                if !name_matches {
-                    continue;
-                }
-                // Guard: only match explicit GUI/Electron/AppImage/Flatpak desktop apps,
-                // never piped/non-interactive CLI or subagent processes.
-                let is_gui = is_electron_host
-                    || exe_str.contains("appimage")
-                    || exe_str.contains("desktop")
-                    || exe_str.contains("harness")
-                    || exe_str.contains("/opt/")
-                    || exe_str.contains("/app/");
-                if !is_gui {
-                    continue;
-                }
-                pids.push(pid);
-                if discovered_appimage.is_none() {
-                    if let Ok(env_raw) = fs::read(proc_dir.join("environ")) {
-                        for kv in env_raw.split(|b| *b == 0) {
-                            if let Some(val) = kv.strip_prefix(b"APPIMAGE=") {
-                                let p = PathBuf::from(String::from_utf8_lossy(val).into_owned());
-                                if p.exists() {
-                                    discovered_appimage = Some(p);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if discovered_exe.is_none() {
-                    if let Some(ref p) = exe {
-                        if p.exists() && !p.to_string_lossy().contains(" (deleted)") {
-                            discovered_exe = Some(p.clone());
-                        }
-                    }
-                }
-            }
+        let Ok(list) = Command::new("wmctrl")
+            .arg("-lp")
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        if !list.status.success() {
+            return;
         }
-
-        let cache_file = crate::config::data_dir().join(format!("harness_exe_{kind_owned}.txt"));
-        let best_exec = discovered_appimage.or(discovered_exe);
-        if let Some(ref p) = best_exec {
-            let _ = crate::config::atomic_write_file(&cache_file, p.to_string_lossy().as_bytes());
-        }
-
-        if !pids.is_empty() {
-            for &pid in &pids {
-                if !owned(pid) {
-                    continue;
-                }
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(175));
-                if !pids.iter().copied().any(owned) {
-                    break;
-                }
-            }
-            for &pid in &pids {
-                if owned(pid) {
-                    let _ = Command::new("kill")
-                        .args(["-KILL", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(350));
-        }
-
-        let spawn_detached = |program: &Path| -> bool {
-            let mut cmd = Command::new(program);
-            cmd.stdin(Stdio::null())
+        let windows = String::from_utf8_lossy(&list.stdout);
+        let matches: Vec<_> = windows
+            .lines()
+            .filter_map(|line| {
+                let mut columns = line.split_whitespace();
+                let id = columns.next()?;
+                u64::from_str_radix(id.strip_prefix("0x")?, 16).ok()?;
+                let pid = columns.nth(1)?.parse::<u32>().ok()?;
+                let proc = PathBuf::from(format!("/proc/{pid}"));
+                let exe = fs::read_link(proc.join("exe")).ok()?;
+                let name = exe.file_name()?.to_str()?.to_ascii_lowercase();
+                (linux_process_uid(&proc) == Some(uid) && names.contains(&name.as_str()))
+                    .then_some((id, proc))
+            })
+            .collect();
+        let [(id, proc)] = matches.as_slice() else {
+            return;
+        };
+        if linux_process_uid(proc) != Some(uid)
+            || !Command::new("wmctrl")
+                .args(["-ic", *id])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .process_group(0);
-            if let Some(dir) = program.parent() {
-                if dir.is_dir() {
-                    cmd.current_dir(dir);
-                }
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                true
-            } else {
-                false
-            }
-        };
-
-        // 1. Relaunch captured AppImage/binary from running process
-        if let Some(ref p) = best_exec {
-            if p.exists() && spawn_detached(p) {
-                return;
-            }
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return;
         }
-        // 2. Cached path from a previous run
-        if let Ok(saved) = fs::read_to_string(&cache_file) {
-            let p = PathBuf::from(saved.trim());
-            if p.exists() && spawn_detached(&p) {
-                return;
+        for _ in 0..75 {
+            if !proc.exists() {
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        // 3. Installed desktop entry via gtk-launch (respecting XDG_DATA_HOME / XDG_DATA_DIRS)
+        if proc.exists() {
+            return;
+        }
         let home = crate::config::home_dir();
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".local/share"));
-        let mut app_dirs = vec![
+        let mut dirs = vec![
             data_home.join("applications"),
             home.join(".local/share/flatpak/exports/share/applications"),
         ];
-        let data_dirs = std::env::var_os("XDG_DATA_DIRS");
-        app_dirs.extend(linux_system_app_dirs(data_dirs.as_deref()));
-        if linux_launch_desktop_entry(Path::new("gtk-launch"), &app_dirs, &desktops) {
-            return;
-        }
-        // 4. Fallback binary on PATH
-        for bin in fallbacks {
-            if spawn_detached(Path::new(&bin)) {
-                return;
-            }
-        }
+        dirs.extend(linux_system_app_dirs(
+            std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        ));
+        let entries = names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        linux_launch_desktop_entry(Path::new("gtk-launch"), &dirs, &entries);
     });
     true
 }
@@ -1437,9 +1255,6 @@ pub struct CodexSyncWatcher {
     mp: String,
     mp_url: String,
     rev: u64,
-    last_wire_pid: Option<String>,
-    last_cfg_rev: Option<u64>,
-    sticky_pid: Option<String>,
 }
 
 impl CodexSyncWatcher {
@@ -1495,69 +1310,6 @@ impl CodexSyncWatcher {
             self.rev,
         )
     }
-
-    pub fn sync_codex_provider(
-        &mut self,
-        headers: &HeaderMap,
-        cfg: &ProxyConfig,
-        explicit_pid: Option<&str>,
-    ) -> (Option<String>, Option<String>) {
-        let (codex_pid, cfg_rev) = self.read_codex_provider(cfg);
-        let norm_explicit = explicit_pid.and_then(|p| match_provider_id(cfg, Some(p), ""));
-        let is_codex = is_codex_request(headers);
-
-        let mut chosen = norm_explicit.clone();
-        if explicit_pid.is_none() {
-            if codex_pid.is_some() {
-                chosen = codex_pid.clone();
-            }
-        } else if is_codex {
-            let cfg_changed = self.last_cfg_rev != Some(cfg_rev);
-            let wire_changed = self.last_wire_pid.is_some()
-                && norm_explicit.is_some()
-                && self.last_wire_pid != norm_explicit;
-
-            if let Some(ref cpid) = codex_pid {
-                if norm_explicit.as_deref() == Some(cpid.as_str()) {
-                    chosen = Some(cpid.clone());
-                } else if cfg_changed {
-                    trace_line(&format!(
-                        "CODEX_SYNC      | route=/p/{}/v1 -> {} (config.toml changed)",
-                        explicit_pid.unwrap_or(""),
-                        cpid
-                    ));
-                    chosen = Some(cpid.clone());
-                } else if wire_changed {
-                    trace_line(&format!(
-                        "CODEX_WIRE      | route=/p/{}/v1 (active wire switch)",
-                        explicit_pid.unwrap_or("")
-                    ));
-                    chosen = norm_explicit.clone();
-                } else if self.sticky_pid.as_deref() == Some(cpid.as_str()) {
-                    chosen = Some(cpid.clone());
-                } else {
-                    chosen = norm_explicit.clone().or_else(|| Some(cpid.clone()));
-                }
-            } else if norm_explicit.is_none() {
-                chosen = explicit_pid.map(|s| s.to_string());
-            }
-
-            self.last_wire_pid = norm_explicit;
-            self.last_cfg_rev = Some(cfg_rev);
-            self.sticky_pid = chosen.clone();
-        } else if norm_explicit.is_none() && codex_pid.is_some() {
-            chosen = codex_pid.clone();
-        }
-
-        let sync_target = if is_codex && chosen.is_some() {
-            chosen.clone()
-        } else {
-            codex_pid
-        };
-
-        let resolved = chosen.or_else(|| explicit_pid.map(|s| s.to_string()));
-        (resolved, sync_target)
-    }
 }
 
 pub fn is_codex_request(headers: &HeaderMap) -> bool {
@@ -1590,11 +1342,7 @@ pub fn match_provider_id(
     let usable = |pid_k: &str| -> bool {
         cfg.providers
             .get(pid_k)
-            .map(|e| {
-                !e.base_url.trim().is_empty()
-                    && (!e.keys.is_empty() || cfg.sessions.slots(pid_k, e).is_some())
-            })
-            .unwrap_or(false)
+            .is_some_and(|e| check_wiring(cfg, pid_k, e, "codex", true).is_ok())
     };
 
     // When Codex uses the fixed "custom" (or "exoproxy") model_provider ID, resolve the actual
@@ -1672,8 +1420,10 @@ pub fn restore_codex_backup() -> Result<String, String> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let bytes = fs::read(&backup).map_err(|e| format!("read backup failed: {}", e))?;
-    crate::config::atomic_write_file(&path, &bytes)
+    let original = fs::read_to_string(&backup).map_err(|e| format!("read backup failed: {}", e))?;
+    crate::app_settings::merge::parse_toml(&original)
+        .map_err(|e| format!("Invalid Codex backup: {e}"))?;
+    crate::config::atomic_write_file(&path, original.as_bytes())
         .map_err(|e| format!("restore config.toml failed: {}", e))?;
     trace_line("RESTORE_CODEX   | restored original ~/.codex/config.toml from backup");
     Ok("Restored original ~/.codex/config.toml from backup.".to_string())
@@ -1683,14 +1433,16 @@ pub fn wire_claude_code(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "Claude Code")?;
-    let harness_models = filter_harness_models("claude", entry, available_models, requested_model);
+    check_wiring(cfg, &pid, entry, "claude", true)?;
+    let display_name = connection_name(display_name, available_models);
+    let picked_models = filter_harness_models("claude", entry, available_models, requested_model);
+    let combined = picked_models.iter().any(|m| is_qualified(m));
+    let harness_models: Vec<String> = picked_models.iter().map(|m| for_claude_code(m)).collect();
     let target_model = harness_models
         .first()
         .cloned()
@@ -1700,17 +1452,7 @@ pub fn wire_claude_code(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create .claude dir failed: {}", e))?;
     }
-    let mut data: Value = if path.exists() {
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
-    };
-    if !data.is_object() {
-        data = json!({});
-    }
+    let mut data = Value::Object(read_json_obj(&path)?);
     let pick_alias = |needle: &str| -> Option<String> {
         harness_models
             .iter()
@@ -1727,10 +1469,19 @@ pub fn wire_claude_code(
             .unwrap()
             .entry("env")
             .or_insert_with(|| json!({}));
-        if !env_obj.is_object() {
-            *env_obj = json!({});
+        let map = env_obj
+            .as_object_mut()
+            .ok_or("Claude settings.env must be an object.")?;
+        // Claude Code asks Exo for the combined list at startup when this is on.
+        let was_combined = map
+            .get("ANTHROPIC_MODEL")
+            .and_then(Value::as_str)
+            .is_some_and(is_qualified);
+        if combined {
+            map.insert(CLAUDE_MODEL_DISCOVERY.into(), json!("1"));
+        } else if was_combined {
+            map.shift_remove(CLAUDE_MODEL_DISCOVERY);
         }
-        let map = env_obj.as_object_mut().unwrap();
         map.insert("ANTHROPIC_BASE_URL".into(), json!(local_url));
         map.insert("ANTHROPIC_AUTH_TOKEN".into(), json!("exo-local-key"));
         if let Some(ref m) = target_model {
@@ -1764,7 +1515,7 @@ pub fn wire_claude_code(
 
     // Also configure Claude Desktop 3P (deploymentMode="3p" + configLibrary profile + _meta.json)
     // using Claude Desktop's validated inferenceModels schema so Claude Desktop switches off 1P Free Plan.
-    let desktop_models = wire_claude_desktop_3p(&local_url, &harness_models)?;
+    let desktop_models = wire_claude_desktop_3p(&local_url, &picked_models)?;
 
     trace_line(&format!(
         "WIRE_CLAUDE     | pid={:<11} | model={} | models={} | desktop_models={} | url={}",
@@ -1774,11 +1525,6 @@ pub fn wire_claude_code(
         desktop_models,
         local_url
     ));
-    let restarted = if restart_app {
-        restart_harness_desktop_app("claude")
-    } else {
-        false
-    };
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -1789,14 +1535,9 @@ pub fn wire_claude_code(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted {
-        " · restarting if open"
-    } else {
-        ""
-    };
     Ok(format!(
-        "Wired Claude Desktop & Code to {}{}{}.",
-        display_name, model_note, restart_note
+        "Wired Claude Desktop & Code to {}{}.",
+        display_name, model_note
     ))
 }
 
@@ -1833,6 +1574,28 @@ fn normalize_dotted_claude_id(raw: &str) -> String {
     static DOT_RE: OnceLock<Regex> = OnceLock::new();
     let re = DOT_RE.get_or_init(|| Regex::new(r"(?i)(claude-[a-z0-9-]+?-\d+)\.(\d+)").unwrap());
     re.replace_all(without_1m, "$1-$2").to_string()
+}
+
+const LASTING_ROUTE_PREFIX: &str = "claude-sonnet-5-exo";
+
+/// The same model always gets the same ID, so a chat opened before the list
+/// changed can't end up at another provider.
+fn lasting_claude_route_id(id: &str, used: &std::collections::HashSet<String>) -> String {
+    // FNV-1a: small, and the same in every version of Exo.
+    let mut number = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    loop {
+        let route = format!("{LASTING_ROUTE_PREFIX}{:09}", number % 1_000_000_000);
+        if !used.contains(&route) {
+            return route;
+        }
+        number = number.wrapping_add(1);
+    }
+}
+
+pub fn is_lasting_claude_route(model: &str) -> bool {
+    model.starts_with(LASTING_ROUTE_PREFIX)
 }
 
 fn next_claude_safe_route_id(used: &std::collections::HashSet<String>) -> String {
@@ -1887,11 +1650,15 @@ fn build_claude_desktop_models(harness_models: &[String]) -> (Vec<Value>, Vec<(S
             }
             (norm, None)
         } else {
-            let safe_id = next_claude_safe_route_id(&used_ids);
+            let safe_id = if is_qualified(raw_trimmed) {
+                lasting_claude_route_id(raw_trimmed, &used_ids)
+            } else {
+                next_claude_safe_route_id(&used_ids)
+            };
             used_ids.insert(safe_id.clone());
             emitted_ids.insert(safe_id.clone());
             aliases.push((safe_id.clone(), raw_trimmed.to_string()));
-            (safe_id, Some(raw_trimmed.to_string()))
+            (safe_id, Some(model_label(raw_trimmed)))
         };
 
         let supports_1m = !route_id.to_ascii_lowercase().contains("haiku");
@@ -1924,17 +1691,6 @@ fn build_claude_desktop_models(harness_models: &[String]) -> (Vec<Value>, Vec<(S
     (items, aliases)
 }
 
-fn read_json_object_or_empty(path: &Path) -> serde_json::Map<String, Value> {
-    if !path.exists() {
-        return serde_json::Map::new();
-    }
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
-}
-
 fn write_json_object_atomic(
     path: &Path,
     obj: &serde_json::Map<String, Value>,
@@ -1959,7 +1715,7 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
 
     // 1. Set deploymentMode = "3p" in both Claude and Claude-3p configs (preserving mcpServers, etc.)
     for cfg_path in [&normal_cfg_path, &threep_cfg_path] {
-        let mut obj = read_json_object_or_empty(cfg_path);
+        let mut obj = read_json_obj(cfg_path)?;
         obj.insert("deploymentMode".to_string(), json!("3p"));
         write_json_object_atomic(cfg_path, &obj)?;
     }
@@ -1970,7 +1726,7 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
     crate::proxy::register_claude_model_aliases(&aliases);
 
     // 3. Write gateway profile in configLibrary/<EXO_CLAUDE_DESKTOP_PROFILE_ID>.json
-    let mut profile = read_json_object_or_empty(&profile_path);
+    let mut profile = read_json_obj(&profile_path)?;
     profile.insert("coworkEgressAllowedHosts".to_string(), json!(["*"]));
     profile.insert("disableDeploymentModeChooser".to_string(), json!(true));
     profile.insert("inferenceGatewayApiKey".to_string(), json!("exo-local-key"));
@@ -1984,7 +1740,7 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
     write_json_object_atomic(&profile_path, &profile)?;
 
     // 4. Register Exo Switch profile in configLibrary/_meta.json and set appliedId
-    let mut meta = read_json_object_or_empty(&meta_path);
+    let mut meta = read_json_obj(&meta_path)?;
     let mut entries = meta
         .get("entries")
         .and_then(Value::as_array)
@@ -2015,49 +1771,68 @@ fn wire_claude_desktop_3p(local_url: &str, harness_models: &[String]) -> Result<
     Ok(model_count)
 }
 
+/// Without this choice Gemini CLI asks for a Google sign-in and never reaches Exo.
+fn use_gemini_api_key() -> Result<(), String> {
+    let path = crate::config::gemini_settings_path();
+    let text = if path.exists() {
+        fs::read_to_string(&path).map_err(|e| format!("read {} failed: {e}", path.display()))?
+    } else {
+        String::new()
+    };
+    let mut settings = crate::app_settings::merge::parse_json(&text)
+        .map_err(|e| format!("Exo can't change {}: {e}.", path.display()))?;
+    let auth = crate::harnesses::ensure_obj(
+        crate::harnesses::ensure_obj(&mut settings, "security"),
+        "auth",
+    );
+    auth.insert("selectedType".to_string(), json!("gemini-api-key"));
+    crate::harnesses::write_json_obj(&path, &settings)
+}
+
 pub fn wire_gemini_cli(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    _restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "Gemini CLI")?;
+    check_wiring(cfg, &pid, entry, "gemini", true)?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models = filter_harness_models("gemini", entry, available_models, requested_model);
     let target_model = harness_models
         .first()
         .cloned()
         .or_else(|| resolve_target_model(entry, requested_model));
-    let local_url = format!("{}/p/{}/v1", base_local_url(), pid);
+    // Google's own client adds the version to the address itself.
+    let local_url = format!("{}/p/{}", base_local_url(), pid);
     let path = gemini_env_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create .gemini dir failed: {}", e))?;
     }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_optional_text(&path)?;
     let has_model = target_model.is_some();
     let mut lines: Vec<String> = existing
         .lines()
         .filter(|l| {
             let t = l.trim();
-            if t.starts_with("OPENAI_BASE_URL=") || t.starts_with("OPENAI_API_KEY=") {
-                return false;
-            }
-            if has_model && (t.starts_with("GEMINI_MODEL=") || t.starts_with("OPENAI_MODEL=")) {
-                return false;
-            }
-            true
+            // Older Exo versions wrote OpenAI's names, which Gemini CLI doesn't read.
+            let old_exo = t.starts_with("OPENAI_")
+                && (crate::app_settings::mentions_exo(t) || t.starts_with("OPENAI_MODEL=exo/"));
+            let replaced = t.starts_with("GOOGLE_GEMINI_BASE_URL=")
+                || t.starts_with("GEMINI_API_KEY=")
+                || (has_model && t.starts_with("GEMINI_MODEL="));
+            !old_exo && !replaced
         })
         .map(|l| l.to_string())
         .collect();
-    lines.push(format!("OPENAI_BASE_URL={}", local_url));
-    lines.push("OPENAI_API_KEY=exo-local-key".to_string());
+    lines.push(format!("GOOGLE_GEMINI_BASE_URL={}", local_url));
+    lines.push("GEMINI_API_KEY=exo-local-key".to_string());
     if let Some(ref m) = target_model {
         lines.push(format!("GEMINI_MODEL={}", m));
-        lines.push(format!("OPENAI_MODEL={}", m));
     }
+    use_gemini_api_key()?;
     crate::config::atomic_write_file(&path, format!("{}\n", lines.join("\n")).as_bytes())
         .map_err(|e| format!("write ~/.gemini/.env failed: {}", e))?;
     trace_line(&format!(
@@ -2092,7 +1867,7 @@ fn update_dsh_credentials_yaml(
 ) -> Result<(), String> {
     fs::create_dir_all(dsh_home).map_err(|e| format!("create .dsh dir failed: {}", e))?;
     let creds_path = dsh_home.join(".credentials.yaml");
-    let existing = fs::read_to_string(&creds_path).unwrap_or_default();
+    let existing = read_optional_text(&creds_path)?;
     let prefix = format!("{}:", key_name);
     let mut lines: Vec<String> = existing
         .trim_start_matches('\u{feff}')
@@ -2120,7 +1895,7 @@ fn update_dsh_cordis_patch(
         fs::create_dir_all(parent).map_err(|e| format!("create dsh profile dir failed: {}", e))?;
     }
 
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = read_optional_text(path)?;
     let clean = existing
         .trim_start_matches('\u{feff}')
         .replace("\r\n", "\n")
@@ -2179,7 +1954,11 @@ fn update_dsh_cordis_patch(
         pi_block.push_str("\n        models:");
         for m in harness_models {
             let q = yaml_quote(m);
-            pi_block.push_str(&format!("\n          - id: {}\n            name: {}", q, q));
+            let name = yaml_quote(&model_label(m));
+            pi_block.push_str(&format!(
+                "\n          - id: {}\n            name: {}",
+                q, name
+            ));
         }
     }
     new_blocks.push(pi_block);
@@ -2195,17 +1974,36 @@ fn update_dsh_cordis_patch(
         .map_err(|e| format!("write cordis.patch.yml failed: {}", e))
 }
 
+/// The DeepSeek Harness Desktop profile, plus web and any other existing profiles.
+pub fn dsh_patch_targets() -> Vec<std::path::PathBuf> {
+    let profiles_dir = dsh_home_dir().join("profiles");
+    let mut patch_targets = vec![profiles_dir.join("desktop").join("cordis.patch.yml")];
+    let web_dir = profiles_dir.join("web");
+    if web_dir.exists() {
+        patch_targets.push(web_dir.join("cordis.patch.yml"));
+    }
+    if let Ok(rd) = fs::read_dir(&profiles_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path().join("cordis.patch.yml");
+            if p.exists() && !patch_targets.contains(&p) {
+                patch_targets.push(p);
+            }
+        }
+    }
+    patch_targets
+}
+
 pub fn wire_deepseek_harness(
     cfg: &ProxyConfig,
     target_pid: Option<&str>,
     requested_model: Option<&str>,
-    restart_app: bool,
     available_models: &[String],
 ) -> Result<String, String> {
     let Some((pid, entry, display_name)) = resolve_active_provider(cfg, target_pid) else {
         return Err("Add a provider with an API key first.".to_string());
     };
-    reject_session_only(cfg, &pid, entry, "DeepSeek Harness")?;
+    check_wiring(cfg, &pid, entry, "deepseek", true)?;
+    let display_name = connection_name(display_name, available_models);
     let harness_models =
         filter_harness_models("deepseek", entry, available_models, requested_model);
     let target_model = harness_models
@@ -2215,27 +2013,11 @@ pub fn wire_deepseek_harness(
     let local_url = format!("{}/p/{}/v1", base_local_url(), pid);
 
     // Ensure EXO_PROXY_KEY is available both in Windows User Env and ~/.dsh/.credentials.yaml
-    if get_user_env_var("EXO_PROXY_KEY").is_empty() {
-        set_user_env_var("EXO_PROXY_KEY", "exo-local-key");
-    }
+    ensure_local_proxy_key()?;
     let dsh_home = dsh_home_dir();
     update_dsh_credentials_yaml(&dsh_home, "EXO_PROXY_KEY", "exo-local-key")?;
 
-    // Update DeepSeek Harness Desktop profile (and web / any other existing profiles)
-    let profiles_dir = dsh_home.join("profiles");
-    let mut patch_targets = vec![profiles_dir.join("desktop").join("cordis.patch.yml")];
-    let web_dir = profiles_dir.join("web");
-    if web_dir.exists() {
-        patch_targets.push(web_dir.join("cordis.patch.yml"));
-    }
-    if let Ok(rd) = fs::read_dir(&profiles_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path().join("cordis.patch.yml");
-            if p.exists() && !patch_targets.iter().any(|x| x == &p) {
-                patch_targets.push(p);
-            }
-        }
-    }
+    let patch_targets = dsh_patch_targets();
     for target in &patch_targets {
         update_dsh_cordis_patch(
             target,
@@ -2248,21 +2030,7 @@ pub fn wire_deepseek_harness(
 
     // Also keep legacy ~/.deepseek/config.json in sync
     let legacy_path = deepseek_config_path();
-    if let Some(parent) = legacy_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut data: Value = if legacy_path.exists() {
-        fs::read_to_string(&legacy_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
-    };
-    if !data.is_object() {
-        data = json!({});
-    }
-    let map = data.as_object_mut().unwrap();
+    let mut map = read_json_obj(&legacy_path)?;
     map.insert("base_url".into(), json!(local_url));
     map.insert("api_key".into(), json!("exo-local-key"));
     if let Some(ref m) = target_model {
@@ -2271,9 +2039,7 @@ pub fn wire_deepseek_harness(
     if !harness_models.is_empty() {
         map.insert("models".into(), json!(harness_models));
     }
-    if let Ok(body) = serde_json::to_string_pretty(&data) {
-        let _ = crate::config::atomic_write_file(&legacy_path, format!("{}\n", body).as_bytes());
-    }
+    write_json_object_atomic(&legacy_path, &map)?;
 
     trace_line(&format!(
         "WIRE_DEEPSEEK   | pid={:<11} | model={} | models={} | profiles={} | url={}",
@@ -2283,11 +2049,6 @@ pub fn wire_deepseek_harness(
         patch_targets.len(),
         local_url
     ));
-    let restarted = if restart_app {
-        restart_harness_desktop_app("deepseek")
-    } else {
-        false
-    };
     let model_note = target_model
         .as_deref()
         .map(|m| {
@@ -2298,13 +2059,63 @@ pub fn wire_deepseek_harness(
             }
         })
         .unwrap_or_default();
-    let restart_note = if restarted {
-        " · restarting if open"
-    } else {
-        ""
-    };
     Ok(format!(
-        "Wired DeepSeek Harness to {}{}{}.",
-        display_name, model_note, restart_note
+        "Wired DeepSeek Harness to {}{}.",
+        display_name, model_note
     ))
+}
+
+#[cfg(test)]
+mod opencode_route_tests {
+    use super::same_opencode_route;
+
+    #[test]
+    fn route_identity_ignores_local_listener_port_and_alias() {
+        assert!(same_opencode_route(
+            "http://127.0.0.1:8791/p/provider/v1",
+            "http://localhost:18891/p/provider/v1/"
+        ));
+        assert!(same_opencode_route(
+            "http://[::1]:8791/p/provider/v1",
+            "http://127.0.0.1:18891/p/provider/v1"
+        ));
+        assert!(!same_opencode_route(
+            "http://127.0.0.1:8791/p/provider-a/v1",
+            "http://localhost:18891/p/provider-b/v1"
+        ));
+        assert!(!same_opencode_route(
+            "https://api.example.test/p/provider/v1",
+            "https://api.example.test:8443/p/provider/v1"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod codex_template_tests {
+    use super::*;
+
+    #[test]
+    fn only_codex_own_models_get_its_special_tool_format() {
+        let special = json!({"slug":"gpt-new","visibility":"list","supported_in_api":true,"tool_mode":"code_mode_only","use_responses_lite":true,"supports_search_tool":true});
+        let plain = json!({"slug":"gpt-old","visibility":"list","supported_in_api":true,"tool_mode":null,"use_responses_lite":false,"supports_search_tool":true});
+        let known = [special.clone(), plain];
+        assert_eq!(codex_template(&known, "exo/one/gpt-new"), special);
+        for slug in [
+            "exo/two/claude-sonnet-5-6",
+            "deepseek-v4",
+            "exo/one/org/other:free",
+        ] {
+            let got = codex_template(&known, slug);
+            assert_eq!(
+                (&got["slug"], &got["supports_search_tool"]),
+                (&json!("gpt-old"), &json!(false))
+            );
+        }
+        // A Codex that only knows special models still gives a usable description.
+        let got = codex_template(&known[..1], "deepseek-v4");
+        assert!(
+            got.get("tool_mode").is_none() && got["use_responses_lite"] == false,
+            "{got}"
+        );
+    }
 }

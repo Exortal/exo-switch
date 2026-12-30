@@ -6,20 +6,9 @@ set -euo pipefail
 #   sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-USER_UID="$(id -u)"
 cd "$SCRIPT_DIR"
 
-echo "Stopping any running Exo Switch process..."
-pkill -u "$USER_UID" -TERM -x exo-switch-ui 2>/dev/null || true
-pkill -u "$USER_UID" -TERM -x exo-switch 2>/dev/null || true
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if ! pgrep -u "$USER_UID" -x exo-switch >/dev/null 2>&1 && ! pgrep -u "$USER_UID" -x exo-switch-ui >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.2
-done
-pkill -u "$USER_UID" -KILL -x exo-switch-ui 2>/dev/null || true
-pkill -u "$USER_UID" -KILL -x exo-switch 2>/dev/null || true
+source scripts/release-env.sh
 
 echo "Building Exo Switch backend (Rust Release - LTO Optimized)..."
 cargo build --release --locked

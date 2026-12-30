@@ -51,6 +51,8 @@ pub fn shutdown_tray() {
 pub fn shutdown_tray() {}
 
 #[cfg(windows)]
+// Match the Win32 declarations so the layout can be checked against the SDK.
+#[allow(clippy::upper_case_acronyms)]
 mod win_tray {
     use std::ffi::c_void;
     use std::ptr;
@@ -546,12 +548,12 @@ mod win_tray {
 
 #[cfg(target_os = "linux")]
 mod linux_tray {
+    use ksni::menu::StandardItem;
+    use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use ksni::menu::StandardItem;
-    use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
     use tokio::sync::Notify;
 
     use crate::proxy::AppState;
@@ -640,10 +642,7 @@ mod linux_tray {
             } else {
                 "Paused"
             };
-            format!(
-                "Proxy {status} ({})",
-                crate::config::base_local_url()
-            )
+            format!("Proxy {status} ({})", crate::config::base_local_url())
         }
     }
 
@@ -694,10 +693,8 @@ mod linux_tray {
                     activate: Box::new(|this: &mut Self| {
                         let prev = this.state.enabled.load(Ordering::Relaxed);
                         this.state.enabled.store(!prev, Ordering::Relaxed);
-                        this.state.emit_event(
-                            "proxy_toggle",
-                            serde_json::json!({ "enabled": !prev }),
-                        );
+                        this.state
+                            .emit_event("proxy_toggle", serde_json::json!({ "enabled": !prev }));
                     }),
                     ..Default::default()
                 }),

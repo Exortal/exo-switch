@@ -17,7 +17,19 @@ static SHOWN: AtomicI64 = AtomicI64::new(0);
 
 pub fn window_exe() -> Option<PathBuf> {
     let name = format!("exo-switch-ui{}", std::env::consts::EXE_SUFFIX);
-    Some(std::env::current_exe().ok()?.with_file_name(name)).filter(|p| p.exists())
+    let exe = std::env::current_exe().ok()?;
+    let beside = exe.with_file_name(&name);
+    if beside.exists() {
+        return Some(beside);
+    }
+    // Started from the source folder: target/<profile>/ here, src-tauri/target/<profile>/ there.
+    let (profile, target) = (exe.parent()?, exe.parent()?.parent()?);
+    let built = target
+        .parent()?
+        .join("src-tauri/target")
+        .join(profile.file_name()?)
+        .join(name);
+    (target.file_name()? == "target" && built.exists()).then_some(built)
 }
 
 /// Not over a full-screen game, video or presentation (and requires a display on Linux).
@@ -58,6 +70,9 @@ pub fn dismiss() {
 
 /// Ensures at most one overlay process is active at any time (atomic check + spawn).
 fn ensure_running(id: i64) -> bool {
+    if crate::config::sandboxed() {
+        return false;
+    }
     let Ok(mut slot) = CHILD.lock() else {
         return false;
     };

@@ -1,16 +1,20 @@
+mod protocol;
+pub(crate) use protocol::unsupported as unsupported_endpoint;
+pub(crate) mod streams;
+
 use crate::anti_luna::{
     blocked, blocked_protocol_model, extract_model_from_value, luna_block_response, scan_sse_lines,
     strip_blocked_models,
 };
+use crate::codex_tools::CallShapes;
 use crate::config::{
     normalize_base_url, resolve_active_provider, resolve_provider_display_name, trace_line,
     ProviderEntry, ProxyConfig,
 };
 use crate::features::{
-    anthropic_json_to_responses_json, chat_json_to_responses_json, extract_tokens_from_sse_line,
-    extract_usage_tokens_full, load_usage_stats, pick_failover_candidates,
-    responses_to_anthropic_messages, responses_to_chat_completions, save_usage_stats,
-    AnthropicToResponsesSse, ChatToResponsesSse, CircuitBreaker, DailyTokenBucket,
+    anthropic_json_to_responses_json, chat_json_to_responses_json, extract_usage_tokens_full,
+    load_usage_stats, pick_failover_candidates, responses_to_anthropic_messages,
+    responses_to_chat_completions, save_usage_stats, CircuitBreaker, DailyTokenBucket,
     PersistedUsageStats, TokenUsage,
 };
 use crate::wire::gemini;
@@ -39,6 +43,35 @@ fn claude_alias_map() -> &'static Mutex<HashMap<String, String>> {
         }
         Mutex::new(initial)
     })
+}
+
+/// Reads the saved names again after they were put back by an undo.
+pub fn reload_claude_model_aliases() {
+    let saved = std::fs::read_to_string(crate::config::claude_desktop_aliases_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    if let Ok(mut map) = claude_alias_map().lock() {
+        *map = saved;
+    }
+}
+
+/// The combined-list ID behind the model name an app sent. `Err` if the name was
+/// Exo's but no longer stands for a model.
+pub fn combined_model_id(model: &str) -> Result<Option<String>, ()> {
+    let base = strip_one_m_suffix(model);
+    if let Some(id) = crate::aggregation::canonical(base) {
+        return Ok(Some(id));
+    }
+    let known = claude_alias_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(base).cloned());
+    match known.as_deref().and_then(crate::aggregation::canonical) {
+        Some(id) => Ok(Some(id)),
+        None if crate::wiring::is_lasting_claude_route(base) => Err(()),
+        None => Ok(None),
+    }
 }
 
 pub fn register_claude_model_aliases(aliases: &[(String, String)]) {
@@ -81,7 +114,7 @@ fn normalize_claude_model_id(raw_id: &str) -> String {
     let clean = re.replace_all(raw_id, "$1-$2").to_string();
     if clean != raw_id {
         if let Ok(mut map) = claude_alias_map().lock() {
-            if map.len() >= 256 && !map.contains_key(&clean) {
+            if map.len() >= 4096 && !map.contains_key(&clean) {
                 map.clear();
             }
             map.insert(clean.clone(), raw_id.to_string());
@@ -144,9 +177,16 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 const DEFAULT_CODEX_UA: &str = "codex_cli_rs/0.164.0 (Windows 10.0.22631; x86_64)";
 const DEFAULT_CLAUDE_UA: &str = "claude-cli/2.1.0 (external, cli)";
 
-fn observed_ua_store() -> &'static Mutex<(Option<String>, Option<String>, Option<String>)> {
-    static STORE: OnceLock<Mutex<(Option<String>, Option<String>, Option<String>)>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new((None, None, None)))
+#[derive(Default)]
+struct ObservedAgents {
+    codex: Option<String>,
+    claude: Option<String>,
+    last: Option<String>,
+}
+
+fn observed_ua_store() -> &'static Mutex<ObservedAgents> {
+    static STORE: OnceLock<Mutex<ObservedAgents>> = OnceLock::new();
+    STORE.get_or_init(Default::default)
 }
 
 pub(crate) fn record_observed_ua(ua: &str) {
@@ -157,11 +197,11 @@ pub(crate) fn record_observed_ua(ua: &str) {
     let low = trimmed.to_ascii_lowercase();
     if let Ok(mut g) = observed_ua_store().lock() {
         if low.contains("codex") {
-            g.0 = Some(trimmed.to_string());
+            g.codex = Some(trimmed.to_string());
         } else if low.contains("claude") {
-            g.1 = Some(trimmed.to_string());
+            g.claude = Some(trimmed.to_string());
         }
-        g.2 = Some(trimmed.to_string());
+        g.last = Some(trimmed.to_string());
     }
 }
 
@@ -169,7 +209,7 @@ pub(crate) fn last_codex_ua() -> String {
     observed_ua_store()
         .lock()
         .ok()
-        .and_then(|g| g.0.clone())
+        .and_then(|g| g.codex.clone())
         .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
 }
 
@@ -177,7 +217,7 @@ pub(crate) fn last_claude_ua() -> String {
     observed_ua_store()
         .lock()
         .ok()
-        .and_then(|g| g.1.clone())
+        .and_then(|g| g.claude.clone())
         .unwrap_or_else(|| DEFAULT_CLAUDE_UA.to_string())
 }
 
@@ -185,7 +225,7 @@ pub(crate) fn last_any_ua() -> String {
     observed_ua_store()
         .lock()
         .ok()
-        .and_then(|g| g.2.clone().or_else(|| g.0.clone()).or_else(|| g.1.clone()))
+        .and_then(|g| g.last.clone())
         .unwrap_or_else(|| DEFAULT_CODEX_UA.to_string())
 }
 
@@ -236,16 +276,6 @@ fn apply_anthropic_compat_headers(
     }
 }
 
-fn should_bridge_responses_error(status_u16: u16, err_lower: &str) -> bool {
-    matches!(status_u16, 404 | 405 | 501)
-        || (status_u16 == 400
-            && (err_lower.contains("not supported")
-                || err_lower.contains("unsupported")
-                || err_lower.contains("chat/completions")
-                || err_lower.contains("/messages")
-                || err_lower.contains("invalid url")
-                || err_lower.contains("unknown endpoint")))
-}
 use crate::probe::{ModelProbeResult, ProviderProbeState};
 use crate::usage_sync::{append_proxy_event, clear_proxy_events_log, UsageSyncStore};
 use crate::wiring::CodexSyncWatcher;
@@ -331,6 +361,13 @@ pub struct KeySlot {
     streams: AtomicUsize,
 }
 
+#[cfg(test)]
+impl KeySlot {
+    pub fn active_streams(&self) -> usize {
+        self.streams.load(Ordering::Relaxed)
+    }
+}
+
 /// Counts one running stream on a key for as long as it is held.
 struct StreamSeat(Arc<KeySlot>);
 
@@ -403,9 +440,14 @@ pub struct AppState {
     pub enabled: AtomicBool,
     /// Copy-on-write Arc<ProxyConfig> for O(1) zero-allocation hot-path reads.
     pub cfg: RwLock<Arc<ProxyConfig>>,
+    // Updated under the configuration writer lock. Preview callers can
+    // detect edits without sending hashes of stored credentials to the UI.
+    pub config_revision: AtomicU64,
     pub client: reqwest::Client,
-    session_client: reqwest::Client,
+    pub(crate) session_client: reqwest::Client,
+    pub(crate) balances: crate::balance::Store,
     pub circuit_breaker: CircuitBreaker,
+    protocols: protocol::Learned,
     pub slots: Mutex<HashMap<String, Vec<Arc<KeySlot>>>>,
     pub pacers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<f64>>>>,
     pub activity: Mutex<VecDeque<ActivityRecord>>,
@@ -429,6 +471,8 @@ pub struct AppState {
     pub luna_blocks: AtomicU64,
     pub model_upgrades: AtomicU64,
     pub turns_folded: AtomicU64,
+    pub text_truncations: AtomicU64,
+    pub omitted_attachments: AtomicU64,
     pub decrypt_repairs: AtomicU64,
     pub session_rotations: AtomicU64,
     pub auto_compactions: AtomicU64,
@@ -462,13 +506,21 @@ impl AppState {
             .build()
             .expect("build session client");
         // Never redirect a provider's custom API-key headers to another origin.
-        let client = client_builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() < 10 && attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        })).build().expect("build reqwest client");
+        let client = client_builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 10
+                    && attempt
+                        .previous()
+                        .first()
+                        .is_some_and(|first| first.origin() == attempt.url().origin())
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()
+            .expect("build reqwest client");
 
         let (events_tx, _) = broadcast::channel(256);
 
@@ -491,10 +543,14 @@ impl AppState {
 
         Arc::new(Self {
             enabled: AtomicBool::new(true),
+            usage_sync: UsageSyncStore::with_sources(&cfg.history_sources),
             cfg: RwLock::new(Arc::new(cfg)),
+            config_revision: AtomicU64::new(0),
             client,
             session_client,
+            balances: Default::default(),
             circuit_breaker: CircuitBreaker::default(),
+            protocols: protocol::Learned::default(),
             slots: Mutex::new(HashMap::new()),
             pacers: Mutex::new(HashMap::new()),
             activity: Mutex::new(VecDeque::with_capacity(100)),
@@ -518,6 +574,8 @@ impl AppState {
             luna_blocks: AtomicU64::new(persisted.luna_blocks),
             model_upgrades: AtomicU64::new(0),
             turns_folded: AtomicU64::new(0),
+            text_truncations: AtomicU64::new(0),
+            omitted_attachments: AtomicU64::new(0),
             decrypt_repairs: AtomicU64::new(0),
             session_rotations: AtomicU64::new(0),
             auto_compactions: AtomicU64::new(0),
@@ -527,7 +585,6 @@ impl AppState {
             total_cached_tokens: AtomicU64::new(persisted.total_cached_tokens),
             daily_buckets: Mutex::new(daily_map),
             usage_dirty: AtomicBool::new(false),
-            usage_sync: UsageSyncStore::new(),
             plugins: Mutex::new(crate::plugins::Catalog::load()),
             external_cache_hits: AtomicU64::new(0),
             external_cache_misses: AtomicU64::new(0),
@@ -540,6 +597,51 @@ impl AppState {
         Arc::clone(&self.cfg.read().unwrap())
     }
 
+    // A provider ID survives edits, imports and mirror promotion. A probe
+    // of an old destination or account must not authorize the new one for
+    // automatic failover. Callers hold the configuration lock before probes.
+    fn same_target(before: &ProxyConfig, after: &ProxyConfig, pid: &str) -> bool {
+        let (Some(a), Some(b)) = (before.providers.get(pid), after.providers.get(pid)) else {
+            return false;
+        };
+        a.base_url == b.base_url
+            && a.protocol == b.protocol
+            && a.keys == b.keys
+            && a.extra_headers == b.extra_headers
+            && a.user_agent == b.user_agent
+            && before.sessions.slots(pid, a) == after.sessions.slots(pid, b)
+    }
+
+    fn publish_config(&self, current: &mut Arc<ProxyConfig>, draft: ProxyConfig) {
+        for pid in current
+            .providers
+            .keys()
+            .filter(|pid| !Self::same_target(current, &draft, pid))
+        {
+            self.probe_states.lock().unwrap().remove(pid);
+            self.slots.lock().unwrap().remove(pid);
+            self.pacers.lock().unwrap().remove(pid);
+            self.balances.forget(pid);
+            self.circuit_breaker.forget(pid);
+        }
+        *current = Arc::new(draft);
+        self.config_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Check the snapshot after each await, then take the result lock before
+    /// allowing a new configuration to be published.
+    pub(crate) fn current_probes(
+        &self,
+        pid: &str,
+        snapshot: &ProxyConfig,
+    ) -> Option<std::sync::MutexGuard<'_, HashMap<String, ProviderProbeState>>> {
+        let current = self.cfg.read().unwrap();
+        if !std::ptr::eq(snapshot, &**current) && !Self::same_target(snapshot, &current, pid) {
+            return None;
+        }
+        self.probe_states.lock().ok()
+    }
+
     pub fn update_config<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut ProxyConfig) -> R,
@@ -547,8 +649,23 @@ impl AppState {
         let mut w = self.cfg.write().unwrap();
         let mut next = (**w).clone();
         let res = f(&mut next);
-        *w = Arc::new(next);
+        self.publish_config(&mut w, next);
         res
+    }
+
+    /// Persist a draft under the same writer lock as in-memory changes. A failed
+    /// write must not publish the draft or trigger work based on unsaved settings.
+    pub fn persist_config<R>(
+        &self,
+        change: impl FnOnce(&mut ProxyConfig) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut current = self.cfg.write().unwrap();
+        let mut draft = (**current).clone();
+        let result = change(&mut draft)?;
+        crate::config::save_config(&draft)?;
+        self.usage_sync.set_sources(&draft.history_sources);
+        self.publish_config(&mut current, draft);
+        Ok(result)
     }
 
     pub fn emit_event(&self, kind: &str, payload: Value) {
@@ -560,7 +677,7 @@ impl AppState {
     }
 
     /// Zero-allocation steady-state key slot picker (only resyncs when keys change).
-    pub fn pick_best_slot(
+    fn pick_best_slot(
         &self,
         pid: &str,
         entry_keys: &[String],
@@ -580,7 +697,8 @@ impl AppState {
                 existing.drain(..).map(|s| (s.key.clone(), s)).collect();
             for raw_k in entry_keys {
                 let k = raw_k.trim();
-                if k.is_empty() {
+                // The caller supplies a single empty slot only for loopback.
+                if k.is_empty() && entry_keys.len() > 1 {
                     continue;
                 }
                 let slot = by_key.remove(k).unwrap_or_else(|| {
@@ -803,6 +921,8 @@ impl AppState {
         self.luna_blocks.store(0, Ordering::Relaxed);
         self.model_upgrades.store(0, Ordering::Relaxed);
         self.turns_folded.store(0, Ordering::Relaxed);
+        self.text_truncations.store(0, Ordering::Relaxed);
+        self.omitted_attachments.store(0, Ordering::Relaxed);
         self.decrypt_repairs.store(0, Ordering::Relaxed);
         self.session_rotations.store(0, Ordering::Relaxed);
         self.auto_compactions.store(0, Ordering::Relaxed);
@@ -833,6 +953,8 @@ impl AppState {
                 "luna_blocks": 0,
                 "model_upgrades": 0,
                 "turns_folded": 0,
+                "text_truncations": 0,
+                "omitted_attachments": 0,
                 "decrypt_repairs": 0,
                 "session_rotations": 0,
                 "auto_compactions": 0,
@@ -846,6 +968,16 @@ impl AppState {
         );
     }
 
+    fn record_fold(&self, stats: crate::session_filter::FoldStats) {
+        self.turns_folded
+            .fetch_add(stats.steps as u64, Ordering::Relaxed);
+        self.text_truncations
+            .fetch_add(stats.truncations as u64, Ordering::Relaxed);
+        self.omitted_attachments
+            .fetch_add(stats.omitted_attachments as u64, Ordering::Relaxed);
+        self.emit_usage_snapshot();
+    }
+
     pub fn emit_usage_snapshot(&self) {
         self.emit_event(
             "usage",
@@ -857,6 +989,8 @@ impl AppState {
                 "luna_blocks": self.luna_blocks.load(Ordering::Relaxed),
                 "model_upgrades": self.model_upgrades.load(Ordering::Relaxed),
                 "turns_folded": self.turns_folded.load(Ordering::Relaxed),
+                "text_truncations": self.text_truncations.load(Ordering::Relaxed),
+                "omitted_attachments": self.omitted_attachments.load(Ordering::Relaxed),
                 "decrypt_repairs": self.decrypt_repairs.load(Ordering::Relaxed),
                 "session_rotations": self.session_rotations.load(Ordering::Relaxed),
                 "auto_compactions": self.auto_compactions.load(Ordering::Relaxed),
@@ -872,22 +1006,32 @@ impl AppState {
 
     /// Feeds real-time proxy 200 OK / failure outcomes back into `probe_states` so
     /// dead failover providers are immediately excluded and live working models stay marked healthy.
-    pub fn record_live_model_health(
+    fn record_live_model_health(
         &self,
-        pid: &str,
-        model: &str,
-        ok: bool,
+        snapshot: &ProxyConfig,
+        (pid, model): (&str, &str),
         code: u16,
         latency_ms: u64,
         served: &str,
-        detail: &str,
         force_provider_down: bool,
     ) {
+        if code == 499 {
+            // A client leaving early says nothing about the provider.
+            return;
+        }
+        let Some(mut map) = self.current_probes(pid, snapshot) else {
+            return;
+        };
+        let ok = code == 200;
+        let detail = if ok {
+            self.circuit_breaker.record_success(pid);
+            String::new()
+        } else {
+            format!("Live proxy failure (HTTP {code})")
+        };
         let model_clean = model.trim();
         let now_str = Local::now().format("%H:%M:%S").to_string();
-        let updated_probe: Option<ProviderProbeState> = if let Ok(mut map) =
-            self.probe_states.lock()
-        {
+        let updated_probe: Option<ProviderProbeState> = {
             let pr = map.entry(pid.to_string()).or_default();
             if ok {
                 let mut changed = false;
@@ -973,10 +1117,8 @@ impl AppState {
                 }
                 Some(pr.clone())
             }
-        } else {
-            None
         };
-
+        drop(map);
         if let Some(st) = updated_probe {
             self.emit_event("probe_update", json!({ "pid": pid, "probe": st }));
         }
@@ -984,26 +1126,6 @@ impl AppState {
 
     pub fn finish_request(&self, rec_id: Option<u64>, status: u16, actual_model: &str) {
         self.finish_request_usage(rec_id, status, actual_model, TokenUsage::default());
-    }
-
-    pub fn finish_request_with_tokens(
-        &self,
-        rec_id: Option<u64>,
-        status: u16,
-        actual_model: &str,
-        in_tok: u64,
-        out_tok: u64,
-    ) {
-        self.finish_request_usage(
-            rec_id,
-            status,
-            actual_model,
-            TokenUsage {
-                input: in_tok,
-                output: out_tok,
-                cached: 0,
-            },
-        );
     }
 
     pub fn finish_request_usage(
@@ -1139,15 +1261,9 @@ impl AppState {
                 }
                 entry.last_call = now_ts;
             }
-            append_proxy_event(
-                &snap.provider,
-                &credited_model,
-                in_tok,
-                cached_tok,
-                out_tok,
-                snap.ttft_ms,
-                status,
-            );
+            if self.config_snapshot().log_proxy_events {
+                append_proxy_event(&snap.provider, &credited_model, usage, snap.ttft_ms, status);
+            }
             self.usage_dirty.store(true, Ordering::Relaxed);
             self.emit_event("activity", serde_json::to_value(&snap).unwrap_or_default());
             self.emit_event(
@@ -1308,31 +1424,14 @@ impl AppState {
 }
 
 pub fn is_gemini_path(clean_sub: &str) -> bool {
-    let path = clean_sub.trim_matches('/').to_ascii_lowercase();
-    path.contains("models/")
-        && [":generatecontent", ":streamgeneratecontent", ":counttokens"]
-            .iter()
-            .any(|suffix| path.ends_with(suffix))
-}
-
-fn gemini_model_from_path(clean_sub: &str) -> String {
-    let path = clean_sub.trim_matches('/');
-    let Some(models) = path.find("models/") else {
-        return String::new();
-    };
-    path[models + 7..]
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    gemini::model_action(clean_sub).is_some()
 }
 
 pub fn is_inference_path(clean_sub: &str) -> bool {
     matches!(
         clean_sub.trim_matches('/').to_lowercase().as_str(),
         "responses" | "chat/completions" | "completions" | "messages"
-    ) || is_gemini_path(clean_sub)
+    ) || (is_gemini_path(clean_sub) && !gemini::is_count_tokens(clean_sub))
 }
 
 #[derive(Deserialize, Default)]
@@ -1345,6 +1444,13 @@ struct RequestMeta {
 
 /// Zero-DOM-allocation extraction of (model, is_stream) from large JSON payloads.
 fn extract_request_meta(body: &[u8], query: Option<&str>, path: &str) -> (String, bool) {
+    if let Some((model, action)) = gemini::model_action(path) {
+        // Gemini takes its model from the URL, not the body or query. Without
+        // alt=sse a streaming call returns an array, not an event stream.
+        let sse = action.eq_ignore_ascii_case("streamGenerateContent")
+            && query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")));
+        return (model.to_string(), sse);
+    }
     let mut model = String::new();
     let mut stream = false;
     if !body.is_empty() {
@@ -1371,16 +1477,6 @@ fn extract_request_meta(body: &[u8], query: Option<&str>, path: &str) -> (String
             }
         }
     }
-    if is_gemini_path(path) {
-        model = gemini_model_from_path(path);
-    }
-    if is_gemini_path(path)
-        && path
-            .to_ascii_lowercase()
-            .ends_with(":streamgeneratecontent")
-    {
-        stream = query.is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("alt=sse")));
-    }
     (model, stream)
 }
 
@@ -1402,7 +1498,7 @@ fn extract_model_from_reqwest_headers(headers: &reqwest::header::HeaderMap) -> S
     String::new()
 }
 
-fn rewrite_request_model(body: &Bytes, new_model: &str) -> Bytes {
+pub fn rewrite_request_model(body: &Bytes, new_model: &str) -> Bytes {
     if body.is_empty() || new_model.is_empty() {
         return body.clone();
     }
@@ -1418,6 +1514,55 @@ fn rewrite_request_model(body: &Bytes, new_model: &str) -> Bytes {
         }
     }
     body.clone()
+}
+
+// Only remove the parameter introduced by the bridge. A tool schema may
+// independently define a property with exactly the same name.
+fn chat_without_unsupported_effort(
+    mode: BridgeMode,
+    status: u16,
+    error: &str,
+    body: &Bytes,
+) -> Option<Bytes> {
+    if mode != BridgeMode::Chat || status != 400 || !error.contains("reasoning_effort") {
+        return None;
+    }
+    let error = error.replace(['"', '\'', '_'], " ");
+    let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if ![
+        "unsupported parameter",
+        "unknown parameter",
+        "unknown field",
+        "unrecognized request argument",
+        "unrecognized parameter",
+        "unexpected keyword argument",
+        "reasoning effort is not supported",
+        "does not support reasoning effort",
+    ]
+    .iter()
+    .any(|message| error.contains(message))
+    {
+        return None;
+    }
+    let mut chat: Value = serde_json::from_slice(body).ok()?;
+    chat.as_object_mut()?.remove("reasoning_effort")?;
+    serde_json::to_vec(&chat).ok().map(Bytes::from)
+}
+
+#[test]
+fn effort_retry_requires_a_bridged_chat_parameter_error() {
+    let body = Bytes::from_static(br#"{"reasoning_effort":"high"}"#);
+    let unsupported = "unsupported parameter: 'reasoning_effort'";
+    assert!(chat_without_unsupported_effort(BridgeMode::None, 400, unsupported, &body).is_none());
+    assert!(chat_without_unsupported_effort(BridgeMode::Chat, 429, unsupported, &body).is_none());
+    for message in [
+        "unknown parameter: temperature",
+        "unsupported value for reasoning_effort: high",
+    ] {
+        assert!(chat_without_unsupported_effort(BridgeMode::Chat, 400, message, &body).is_none());
+    }
+    let retry = chat_without_unsupported_effort(BridgeMode::Chat, 400, unsupported, &body).unwrap();
+    assert!(chat_without_unsupported_effort(BridgeMode::Chat, 400, unsupported, &retry).is_none());
 }
 
 /// Strips fields rejected by stateless /v1/responses relays (e.g. input.additional_tools,
@@ -1504,7 +1649,7 @@ struct SsePeekInspect {
 
 fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
     let mut out = SsePeekInspect::default();
-    let mut current_event = String::new();
+    let mut error_event = false;
     let mut err_data_seen = false;
     for raw_line in peek_text.lines() {
         let line = raw_line.trim();
@@ -1512,13 +1657,12 @@ fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
             if err_data_seen {
                 out.has_err_payload = true;
             }
-            current_event.clear();
+            error_event = false;
             continue;
         }
-        if let Some(ev) = line.strip_prefix("event:") {
-            let ev_t = ev.trim();
-            current_event = ev_t.to_string();
-            if ev_t == "error" || ev_t == "response.failed" {
+        if line.starts_with("event:") {
+            error_event = streams::failure_event(line);
+            if error_event {
                 out.has_err = true;
             }
             continue;
@@ -1532,15 +1676,14 @@ fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
             }
             if let Ok(v) = serde_json::from_str::<Value>(payload) {
                 let typ = v.get("type").and_then(Value::as_str).unwrap_or("");
-                if typ == "error"
-                    || typ == "response.failed"
-                    || current_event == "error"
-                    || current_event == "response.failed"
-                {
+                if error_event || streams::failed(&v) {
                     out.has_err = true;
                     out.has_err_payload = true;
                     err_data_seen = true;
-                } else if typ == "response.completed" || typ == "response.done" {
+                } else if matches!(
+                    typ,
+                    "response.completed" | "response.done" | "response.incomplete"
+                ) {
                     out.has_done = true;
                     out.has_real_output = true;
                 } else if typ == "response.output_text.delta"
@@ -1561,7 +1704,7 @@ fn inspect_sse_peek(peek_text: &str) -> SsePeekInspect {
                         out.has_real_output = true;
                     }
                 }
-            } else if current_event == "error" || current_event == "response.failed" {
+            } else if error_event {
                 err_data_seen = true;
             }
         }
@@ -1650,8 +1793,7 @@ async fn try_reactive_session_rescue(
                 );
                 *base_body = fold.body;
                 *req_body = rebridge_body(bridge_mode, base_body, sent_model);
-                state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                state.emit_usage_snapshot();
+                state.record_fold(fold.stats);
                 trace_line(&format!(
                     "SILENT_COMPACT  | pid={:<11} | reactive fold {} -> {} items (dual {} -> {}, keep={})",
                     cand_pid,
@@ -1694,19 +1836,13 @@ async fn try_reactive_session_rescue(
                     return true;
                 }
             }
-            // Fallback when provider lacks /responses/compact or escalation is off: tighter lossless fold (keep=6)
+            // Fallback when provider lacks /responses/compact or escalation is off: tighter bounded fold (keep=6)
             let tight = fold_body_reactive(raw_unfolded_body, sf_session_key, 6);
             if tight.changed {
-                mark_fold_sticky(
-                    sf_session_key,
-                    6,
-                    tight.dual_before,
-                    tight.new_boundary,
-                );
+                mark_fold_sticky(sf_session_key, 6, tight.dual_before, tight.new_boundary);
                 *base_body = tight.body;
                 *req_body = rebridge_body(bridge_mode, base_body, sent_model);
-                state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                state.emit_usage_snapshot();
+                state.record_fold(tight.stats);
                 trace_line(&format!(
                     "SILENT_COMPACT  | pid={:<11} | tight fold {} -> {} items (dual {} -> {}, keep=6)",
                     cand_pid, tight.orig_items, tight.new_items, tight.dual_before, tight.dual_after
@@ -1854,6 +1990,9 @@ fn parse_duration_hint_secs(raw: &str) -> Option<f64> {
     None
 }
 
+/// With a backup provider ready, a rate limit longer than this isn't waited out.
+const SHORT_WAIT_SECS: f64 = 5.0;
+
 fn parse_429_delay_secs(
     retry_after_ms: &str,
     retry_after: &str,
@@ -1912,51 +2051,6 @@ fn retry_delay(attempt: usize) -> Duration {
     safe_secs(base * (0.75 + now_secs().fract().abs() * 0.5))
 }
 
-/// Cuts a stream into lines as bytes, so a character that is split between two
-/// chunks stays whole.
-#[derive(Default)]
-struct Lines(Vec<u8>);
-
-impl Lines {
-    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.0.extend_from_slice(chunk);
-        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else {
-            return Vec::new();
-        };
-        let rest = self.0.split_off(end + 1);
-        let whole = std::mem::replace(&mut self.0, rest);
-        String::from_utf8_lossy(&whole)
-            .lines()
-            .map(String::from)
-            .collect()
-    }
-    fn rest(&mut self) -> String {
-        String::from_utf8_lossy(&std::mem::take(&mut self.0)).into_owned()
-    }
-}
-
-fn remember_format(pid: &str, model: &str, sub: &str, mode: BridgeMode) {
-    if mode != BridgeMode::None && sub.eq_ignore_ascii_case("responses") {
-        if let Ok(mut s) = spoken().lock() {
-            s.insert(format!("{pid} {model}"), mode);
-        }
-    }
-}
-fn forget_format(pid: &str, model: &str, status: u16) {
-    if matches!(status, 400 | 404 | 405 | 415 | 422 | 501) {
-        if let Ok(mut s) = spoken().lock() {
-            s.remove(&format!("{pid} {model}"));
-        }
-    }
-}
-
-/// Which format a provider turned out to speak for a model, so that the wrong
-/// one is not tried first on every request.
-fn spoken() -> &'static Mutex<HashMap<String, BridgeMode>> {
-    static S: OnceLock<Mutex<HashMap<String, BridgeMode>>> = OnceLock::new();
-    S.get_or_init(Default::default)
-}
-
 fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::with_capacity(req_headers.len() + 4);
     let mut has_ua = false;
@@ -1972,7 +2066,11 @@ fn build_upstream_headers(req_headers: &HeaderMap, api_key: &str) -> reqwest::he
             client_had_x_api_key = true;
             continue; // Preserve the auth scheme, never the client's credential.
         }
-        if matches!(kl.as_str(), "x-goog-api-key" | "cookie" | "chatgpt-account-id")
+        if kl.starts_with("x-exo-")
+            || matches!(
+                kl.as_str(),
+                "x-goog-api-key" | "cookie" | "chatgpt-account-id"
+            )
             || REQ_STRIP_HEADERS.contains(&kl.as_str())
         {
             continue;
@@ -2104,9 +2202,7 @@ impl ReasoningLoopGuard {
                 return None;
             }
             "response.output_item.done" => {
-                let Some(item) = val.get("item") else {
-                    return None;
-                };
+                let item = val.get("item")?;
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if item_type != "reasoning" {
                     self.reset();
@@ -2184,97 +2280,21 @@ impl ReasoningLoopGuard {
     // entire loop arrived in the initial peek or the server forced SSE.
     fn end_event(&mut self, bytes: &[u8]) -> Option<Bytes> {
         let trigger = self.feed(&String::from_utf8_lossy(bytes), Instant::now())?;
-        trace_line(&format!("REASONING_LOOP  | count={} | same_len={} ({}x)", trigger.count, trigger.dominant_len, trigger.dominant_count));
+        trace_line(&format!(
+            "REASONING_LOOP  | count={} | same_len={} ({}x)",
+            trigger.count, trigger.dominant_len, trigger.dominant_count
+        ));
         let error = json!({"type":"error","error":{"type":"reasoning_loop_detected","message":
             format!("Stopped runaway upstream reasoning loop ({} empty items in 30 seconds). Retry manually.", trigger.count)}});
         Some(Bytes::from(format!("\n\nevent: error\ndata: {error}\n\n")))
     }
 }
 
-fn feed_sse_token_buffer(buf: &mut String, chunk_txt: &str, acc: &mut TokenUsage) {
-    buf.push_str(chunk_txt);
-    while let Some(pos) = buf.find('\n') {
-        {
-            let line = &buf[..pos];
-            extract_tokens_from_sse_line(line, acc);
-        }
-        buf.drain(..=pos);
-    }
-    // Guard against unbounded growth on malformed streams with no newlines
-    if buf.len() > 512 * 1024 {
-        extract_tokens_from_sse_line(buf, acc);
-        buf.clear();
-    }
-}
-
-fn flush_sse_token_buffer(buf: &mut String, acc: &mut TokenUsage) {
-    if !buf.trim().is_empty() {
-        extract_tokens_from_sse_line(buf, acc);
-    }
-    buf.clear();
-}
-
-/// How long a tool waits before it hears something, and how often after that.
 const FIRST_SIGN: Duration = Duration::from_secs(3);
 const NEXT_SIGN: Duration = Duration::from_secs(5);
 
-fn wants_stream(body: &[u8]) -> bool {
-    // Inside a JSON string the quotes would be escaped, so this only finds the real field.
-    let mut rest = body;
-    while let Some(i) = rest.windows(8).position(|w| w == b"\"stream\"") {
-        rest = &rest[i + 8..];
-        let mut after = rest.iter().filter(|b| !b.is_ascii_whitespace());
-        if after.next() == Some(&b':') && after.next() == Some(&b't') {
-            return true;
-        }
-    }
-    false
-}
-
-/// An error, in the way a stream of this format reports one.
-fn stream_error(sub: &str, status: u16, body: &[u8]) -> String {
-    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let err = v.get("error").unwrap_or(&v);
-    let message = err
-        .get("message")
-        .and_then(Value::as_str)
-        .or(err.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| {
-            let t: String = String::from_utf8_lossy(body).chars().take(300).collect();
-            if t.trim().is_empty() || t.trim_start().starts_with('<') {
-                "The provider sent no details.".into()
-            } else {
-                t
-            }
-        });
-    let message = format!("HTTP {status}: {message}");
-    let code = err
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or(match status {
-            429 => "rate_limit_exceeded",
-            503 | 529 => "server_is_overloaded",
-            400..=499 => "invalid_request_error",
-            _ => "server_error",
-        });
-    if sub.starts_with("messages") {
-        let ev = json!({ "type": "error", "error": { "type": if status == 429 { "rate_limit_error" } else { "api_error" }, "message": message } });
-        format!("event: error\ndata: {ev}\n\n")
-    } else if sub.starts_with("responses") {
-        let ev = json!({ "type": "response.failed", "response": { "id": format!("resp_{}", uuid::Uuid::new_v4().simple()), "object": "response", "status": "failed", "error": { "code": code, "message": message }, "output": [] } });
-        format!("event: response.failed\ndata: {ev}\n\n")
-    } else {
-        format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({ "error": { "message": message, "type": code, "code": code } })
-        )
-    }
-}
-
-/// Answers a tool. When a provider stays silent for a few seconds, the stream is
-/// opened anyway and kept alive with comment lines, so the tool does not give up
-/// while Exo waits or retries.
+/// A request can still fail, negotiate a protocol or use a queued backup
+/// until we have upstream headers. Do not manufacture HTTP 200 before then.
 pub async fn proxy_forward(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
@@ -2284,20 +2304,7 @@ pub async fn proxy_forward(
     headers: HeaderMap,
     body_bytes: Bytes,
 ) -> Response {
-    let sub = subpath.trim_start_matches('/').to_ascii_lowercase();
-    if method != Method::POST || !is_inference_path(&sub) || !wants_stream(&body_bytes) {
-        return forward(
-            state,
-            explicit_pid,
-            subpath,
-            method,
-            uri,
-            headers,
-            body_bytes,
-        )
-        .await;
-    }
-    let mut work = Box::pin(forward(
+    let res = forward(
         state,
         explicit_pid,
         subpath,
@@ -2305,63 +2312,21 @@ pub async fn proxy_forward(
         uri,
         headers,
         body_bytes,
-    ));
-    if let Ok(res) = tokio::time::timeout(FIRST_SIGN, &mut work).await {
-        let streams = res.status() == StatusCode::OK
-            && res
-                .headers()
-                .get(axum::http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|c| c.contains("event-stream"));
-        if !streams {
-            return res;
-        }
-        let (parts, body) = res.into_parts();
-        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-        tokio::spawn(async move { keep_alive(body, &tx).await });
-        return Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)));
+    )
+    .await;
+    if res.status() != StatusCode::OK
+        || !res
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.to_ascii_lowercase().contains("text/event-stream"))
+    {
+        return res;
     }
+    let (parts, body) = res.into_parts();
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    tokio::spawn(async move {
-        let sign = || Ok(Bytes::from_static(b": exo is waiting for the provider\n\n"));
-        if tx.send(sign()).await.is_err() {
-            return;
-        }
-        let res = loop {
-            tokio::select! {
-                r = &mut work => break r,
-                _ = tx.closed() => return,
-                _ = tokio::time::sleep(NEXT_SIGN) => {
-                    if tx.send(sign()).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        };
-        let status = res.status().as_u16();
-        if status == 200 {
-            keep_alive(res.into_body(), &tx).await;
-        } else {
-            let body = axum::body::to_bytes(res.into_body(), 1 << 20)
-                .await
-                .unwrap_or_default();
-            let _ = tx
-                .send(Ok(Bytes::from(stream_error(&sub, status, &body))))
-                .await;
-        }
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(
-            axum::http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/event-stream"),
-        )
-        .header(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-cache"),
-        )
-        .body(Body::from_stream(ReceiverStream::new(rx)))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    tokio::spawn(async move { keep_alive(body, &tx).await });
+    Response::from_parts(parts, Body::from_stream(ReceiverStream::new(rx)))
 }
 
 /// Passes a stream on unchanged, with a comment line whenever it goes quiet
@@ -2370,7 +2335,11 @@ async fn keep_alive(body: Body, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>
     let mut stream = body.into_data_stream();
     let mut between = true;
     loop {
-        match tokio::time::timeout(NEXT_SIGN, stream.next()).await {
+        let next = tokio::select! {
+            _ = tx.closed() => return,
+            next = tokio::time::timeout(NEXT_SIGN, stream.next()) => next,
+        };
+        match next {
             Ok(None) => return,
             Ok(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
@@ -2398,6 +2367,12 @@ async fn keep_alive(body: Body, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>
     }
 }
 
+#[derive(Default)]
+struct OutputRoute {
+    cache: Option<(String, String)>,
+    translate: Option<crate::wire::Inbound>,
+}
+
 async fn forward(
     state: Arc<AppState>,
     explicit_pid: Option<String>,
@@ -2407,12 +2382,23 @@ async fn forward(
     headers: HeaderMap,
     body_bytes: Bytes,
 ) -> Response {
-    let mut pending = None;
+    let mut pending = OutputRoute::default();
     let response = forward_routed(
-        state.clone(), explicit_pid, subpath, method, uri, headers, body_bytes, &mut pending,
+        state.clone(),
+        explicit_pid,
+        subpath,
+        method,
+        uri,
+        headers,
+        body_bytes,
+        &mut pending,
     )
     .await;
-    match pending {
+    let response = match pending.translate {
+        Some(inbound) => crate::wire::answer(response, &inbound).await,
+        None => response,
+    };
+    match pending.cache {
         Some(key) => crate::external_cache::capture(state, key, response).await,
         None => response,
     }
@@ -2427,7 +2413,7 @@ async fn forward_routed(
     uri: Uri,
     headers: HeaderMap,
     mut body_bytes: Bytes,
-    pending: &mut Option<String>,
+    pending: &mut OutputRoute,
 ) -> Response {
     if !state.enabled.load(Ordering::Relaxed) {
         return (
@@ -2446,14 +2432,14 @@ async fn forward_routed(
     let cfg_snap = state.config_snapshot();
 
     let clean_sub = subpath.trim_start_matches('/');
+    let incoming = crate::wire::inbound(clean_sub, &method, uri.query());
     let is_post = method == Method::POST;
     let track_inference = is_post && is_inference_path(clean_sub);
-    let (mut req_model_any, is_stream) =
-        if is_post && (!body_bytes.is_empty() || uri.query().is_some()) {
-            extract_request_meta(&body_bytes, uri.query(), clean_sub)
-        } else {
-            (String::new(), false)
-        };
+    let (mut req_model_any, is_stream) = if is_post {
+        extract_request_meta(&body_bytes, uri.query(), clean_sub)
+    } else {
+        (String::new(), false)
+    };
     if method == Method::GET
         && explicit_pid.is_none()
         && clean_sub.trim_end_matches('/') == "models"
@@ -2461,76 +2447,48 @@ async fn forward_routed(
     {
         return Json(crate::aggregation::model_list(&cfg_snap)).into_response();
     }
-    // Never let a stale aggregate selection silently use a different provider on normal inference.
-    // Exception: Codex `/v1/responses/compact` can still carry a stale `exo/<pid>/<model>` ID
-    // after aggregation is cleared; resolve it to the named provider if still usable, or fall
-    // back to the active provider so session compaction never gets permanently wedged.
-    let is_compact_path = clean_sub
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case("responses/compact");
-    let mut qualified = is_post && req_model_any.starts_with("exo/");
-    let (synced_pid, sync_target) = if qualified {
+    // The same destination rules apply to compaction: it contains the conversation too.
+    let qualified =
+        is_post && (req_model_any.starts_with("exo/") || req_model_any.starts_with("exo-claude/"));
+    // Picked in Exo with the model, so it counts more than what the app asks for.
+    let thinking =
+        crate::aggregation::thinking(&req_model_any).filter(|_| qualified && track_inference);
+    let qualified_id = qualified.then(|| req_model_any.clone());
+    let synced_pid = if qualified {
         if let Some((pid, model)) = crate::aggregation::resolve(&cfg_snap, &req_model_any) {
             let pid = pid.to_owned();
             if !is_gemini_path(clean_sub) {
                 body_bytes = rewrite_request_model(&body_bytes, model);
             }
             req_model_any = model.to_owned();
-            (Some(pid), None)
-        } else if is_compact_path {
-            qualified = false;
-            let usable_parsed = crate::aggregation::parse(&req_model_any).and_then(|(pid, model)| {
-                let m = model.trim();
-                let ok = !m.is_empty()
-                    && !blocked(m, &cfg_snap.blocked_models)
-                    && cfg_snap.providers.get(pid).is_some_and(|e| {
-                        !e.base_url.trim().is_empty()
-                            && (e.keys.iter().any(|k| !k.trim().is_empty())
-                                || cfg_snap.sessions.slots(pid, e).is_some())
-                    });
-                ok.then(|| (pid.to_owned(), m.to_owned()))
-            });
-            if let Some((pid_owned, model_owned)) = usable_parsed {
-                body_bytes = rewrite_request_model(&body_bytes, &model_owned);
-                req_model_any = model_owned;
-                (Some(pid_owned), None)
-            } else {
-                let mut watcher = state.codex_watcher.lock().unwrap();
-                let res = watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref());
-                let valid_fallback = |m: &str| {
-                    let t = m.trim();
-                    !t.is_empty()
-                        && !t.starts_with("exo/")
-                        && !blocked(t, &cfg_snap.blocked_models)
-                };
-                let fallback_m = resolve_active_provider(&cfg_snap, res.0.as_deref())
-                    .map(|(_, e, _)| e.default_model.trim().to_string())
-                    .filter(|m| valid_fallback(m))
-                    .or_else(|| {
-                        let c = crate::wiring::read_codex_root_value("model", "");
-                        valid_fallback(&c).then_some(c)
-                    })
-                    .unwrap_or_else(|| "gpt-6.3-astra".to_string());
-                body_bytes = rewrite_request_model(&body_bytes, &fallback_m);
-                req_model_any = fallback_m;
-                res
-            }
+            Some(pid)
         } else {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error":{"message":"Unknown or unavailable aggregated model."}})),
+                Json(json!({"error":{"message":crate::aggregation::unavailable(&req_model_any)}})),
             )
                 .into_response();
         }
-    } else {
-        let mut watcher = state.codex_watcher.lock().unwrap();
-        watcher.sync_codex_provider(&headers, &cfg_snap, explicit_pid.as_deref())
-    };
-    if let Some(target) = sync_target {
-        if cfg_snap.default_provider != target {
-            state.update_config(|c| c.default_provider = target);
+    } else if explicit_pid.is_some() {
+        // A caller cannot change the saved default, or override a named URL by
+        // sending a Codex user agent while a different client is being rewired.
+        if !cfg_snap
+            .providers
+            .contains_key(explicit_pid.as_deref().unwrap_or_default())
+        {
+            return crate::wire::unknown_provider();
         }
-    }
+        explicit_pid
+    } else if crate::wiring::is_codex_request(&headers) {
+        state
+            .codex_watcher
+            .lock()
+            .unwrap()
+            .read_codex_provider(&cfg_snap)
+            .0
+    } else {
+        None
+    };
 
     let plugin_route = if track_inference && !qualified {
         crate::plugins::route(&state, &cfg_snap, &req_model_any, clean_sub)
@@ -2538,6 +2496,9 @@ async fn forward_routed(
         None
     };
     if let Some(decision) = plugin_route.as_ref() {
+        if !cfg_snap.providers.contains_key(&decision.provider) {
+            return crate::wire::unknown_provider();
+        }
         if let Some(model) = decision.model.as_ref() {
             if !is_gemini_path(clean_sub) {
                 body_bytes = rewrite_request_model(&body_bytes, model);
@@ -2549,6 +2510,8 @@ async fn forward_routed(
         .as_ref()
         .map(|decision| decision.provider.as_str())
         .or(synced_pid.as_deref());
+    // An installed routing rule is a pin, not a hint for model substitution or failover.
+    let pinned = qualified || plugin_route.is_some();
     let Some((primary_pid, primary_entry, primary_name)) =
         resolve_active_provider(&cfg_snap, routed_pid)
     else {
@@ -2572,15 +2535,24 @@ async fn forward_routed(
         &state.client
     };
     if session.is_some()
-        && (!(matches!(clean_sub.trim_end_matches('/'), "responses" | "chat/completions")
-            || (primary_pid == crate::auth_import::ANTHROPIC && clean_sub == "messages")) || (primary_pid == crate::auth_import::CODEX
-            && (!is_stream || clean_sub.trim_end_matches('/') != "responses")))
+        && (!is_post
+            || !match (primary_pid.as_str(), clean_sub.trim_end_matches('/')) {
+                (crate::auth_import::CODEX, path) => is_stream && path == "responses",
+                (crate::auth_import::ANTHROPIC, path) => {
+                    matches!(path, "messages" | "messages/count_tokens")
+                }
+                (_, "responses") => true,
+                _ => incoming.is_some(),
+            })
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Session imports are for inference only. Codex OAuth requires streaming Responses."}}))).into_response();
+        let message = "Use streaming Responses for Codex OAuth or native Messages for Anthropic OAuth. Imports cannot access other endpoints.";
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{"message":message}})),
+        )
+            .into_response();
     }
-    if primary_base.is_empty()
-        || (session.is_none() && !primary_entry.keys.iter().any(|k| !k.trim().is_empty()))
-    {
+    if primary_base.is_empty() || (session.is_none() && primary_entry.relay_key().is_none()) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -2593,7 +2565,7 @@ async fn forward_routed(
             .into_response();
     }
 
-    let mut selected_model = if track_inference {
+    let mut selected_model = if track_inference || gemini::is_count_tokens(clean_sub) {
         req_model_any.clone()
     } else {
         String::new()
@@ -2603,13 +2575,18 @@ async fn forward_routed(
     }
 
     if blocked(&req_model_any, &cfg_snap.blocked_models) {
-        if !crate::anti_luna::is_luna_model(&req_model_any) {
+        if pinned || !crate::anti_luna::is_luna_model(&req_model_any) {
             // An operator's explicit deny list is not a request to silently
             // substitute a different (possibly more expensive) model.
             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
             state.usage_dirty.store(true, Ordering::Relaxed);
             state.emit_usage_snapshot();
-            return luna_block_response(&req_model_any, &primary_pid, "outbound", StatusCode::BAD_REQUEST);
+            return luna_block_response(
+                &req_model_any,
+                &primary_pid,
+                "outbound",
+                StatusCode::BAD_REQUEST,
+            );
         }
         let Some(upgrade_target) = [
             primary_entry.default_model.trim().to_string(),
@@ -2640,7 +2617,7 @@ async fn forward_routed(
             "LUNA_UPGRADED   | pid={:<11} | dir=outbound       | {} -> {}",
             primary_pid, req_model_any, upgrade_target
         ));
-    } else if !qualified
+    } else if !pinned
         && cfg_snap.model_upgrader_enabled
         && !req_model_any.is_empty()
         && (track_inference || clean_sub.ends_with("count_tokens"))
@@ -2653,7 +2630,7 @@ async fn forward_routed(
         if let Some(dec) = crate::upgrader::evaluate_upgrade(
             &cfg_snap,
             &primary_pid,
-            &primary_entry,
+            primary_entry,
             probe_snap.as_ref(),
             &req_model_any,
         )
@@ -2681,12 +2658,18 @@ async fn forward_routed(
     if track_inference {
         crate::live::note_route(&primary_pid, &selected_model);
         if let Some(key) = crate::external_cache::cache_key(
-            &cfg_snap, &primary_pid, &selected_model, clean_sub, &uri, &headers, &body_bytes,
+            &cfg_snap,
+            &primary_pid,
+            qualified_id.as_deref().unwrap_or(&selected_model),
+            clean_sub,
+            &uri,
+            &headers,
+            &body_bytes,
         ) {
-            if let Some(hit) = crate::external_cache::lookup(&state, &cfg_snap, &key) {
+            if let Some(hit) = crate::external_cache::lookup(&state, &cfg_snap, &key).await {
                 return hit;
             }
-            *pending = Some(key);
+            pending.cache = Some((key, cfg_snap.external_cache_dir.clone()));
         }
     }
 
@@ -2707,7 +2690,7 @@ async fn forward_routed(
     };
 
     // Build strict model-aware failover candidates
-    let candidates: Vec<String> = if track_inference && !qualified && session.is_none() {
+    let candidates: Vec<String> = if track_inference && !pinned && session.is_none() {
         let probes_snap = state
             .probe_states
             .lock()
@@ -2731,31 +2714,87 @@ async fn forward_routed(
         2
     };
     let shaped_raw = body_bytes;
-    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
-        .unwrap_or(reqwest::Method::POST);
+    let req_method =
+        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_body =
         Bytes::from_static(br#"{"error":{"message":"Upstream unavailable","type":"proxy_error"}}"#);
     let mut last_ct = "application/json".to_string();
 
-    for (cand_idx, cand_pid) in candidates.iter().enumerate() {
+    // Keep the original protected client request for each candidate. A failed
+    // provider's transformations, credentials and plugin choices never become
+    // the input to another provider.
+    let mut queue: VecDeque<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (index, id, None))
+        .collect();
+    'routes: while let Some((cand_idx, cand_pid, retry)) = queue.pop_front() {
         let Some(entry) = cfg_snap.providers.get(cand_pid) else {
             continue;
         };
-        if track_inference
-            && (is_gemini_path(clean_sub) || matches!(clean_sub, "messages" | "chat/completions"))
-            && !crate::wire::passthrough_path(clean_sub, entry)
-        {
-            continue;
-        }
+        let can_translate = track_inference
+            && (incoming.is_some() || clean_sub.trim_end_matches('/') == "responses");
+        let mut plan = retry.unwrap_or_else(|| {
+            state.protocols.plan(
+                cand_pid,
+                entry,
+                &selected_model,
+                incoming.as_ref(),
+                is_stream,
+                can_translate,
+            )
+        });
+        let inbound = incoming.as_ref().filter(|_| plan.translate());
+        let translated;
+        let translated_headers;
+        let translated_uri;
+        let (shaped_raw, clean_sub, headers, uri) = if let Some(source) = inbound {
+            let Some(body) = source.to_responses(&shaped_raw, &selected_model) else {
+                if cand_idx > 0 {
+                    continue;
+                }
+                state.finish_request(rec_id, 400, "");
+                pending.translate = Some(source.clone());
+                let message = "Unsupported or invalid request for this cross-protocol bridge. Use a matching native provider for vendor-specific input.";
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":message}})),
+                )
+                    .into_response();
+            };
+            translated = body;
+            translated_headers = protocol::translated_headers(&headers);
+            translated_uri = Uri::from_static("/v1/responses");
+            (
+                &translated,
+                "responses",
+                &translated_headers,
+                &translated_uri,
+            )
+        } else {
+            (&shaped_raw, clean_sub, &headers, &uri)
+        };
+        let is_stream = is_stream
+            || matches!(inbound,Some(crate::wire::Inbound::Gemini{call,..}) if call.stream);
+        pending.translate = inbound.cloned();
         let base_url = normalize_base_url(&entry.base_url);
-        let keys = session.as_deref().unwrap_or(&entry.keys);
-        if base_url.is_empty() || !keys.iter().any(|k| !k.trim().is_empty()) {
-            continue;
-        }
+        let local = [String::new()];
+        let keys = match session.as_deref() {
+            Some(slots) if cand_pid == &primary_pid => slots,
+            Some(_) => continue,
+            None => match entry.relay_key() {
+                None => continue,
+                Some("") => &local[..],
+                Some(_) => &entry.keys,
+            },
+        };
         let provider_name = resolve_provider_display_name(cand_pid, Some(entry));
-        let is_failover = cand_idx > 0 || cand_pid != &primary_pid;
+        let is_failover = cand_pid != &primary_pid;
+        if plan.translate() {
+            state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+        }
         if is_failover {
             trace_line(&format!(
                 "FAILOVER_ROUTE  | from={:<10} -> to={:<10} | model={}",
@@ -2765,11 +2804,11 @@ async fn forward_routed(
         }
 
         let mut fallback_model = entry.fallback_model.trim().to_string();
-        if qualified || blocked(&fallback_model, &cfg_snap.blocked_models) {
+        if pinned || blocked(&fallback_model, &cfg_snap.blocked_models) {
             fallback_model.clear();
         }
 
-        let (mut sent_model, mut req_body) = if qualified {
+        let (mut sent_model, mut req_body) = if pinned {
             (req_model_any.clone(), shaped_raw.clone())
         } else if track_inference && is_gemini_path(clean_sub) {
             (selected_model.clone(), shaped_raw.clone())
@@ -2784,6 +2823,11 @@ async fn forward_routed(
         } else {
             (selected_model.clone(), shaped_raw.clone())
         };
+        if let Some(level) = thinking {
+            // Apply after translating the client: a small Anthropic output
+            // budget cannot express every level the destination accepts.
+            req_body = crate::thinking::set(&req_body, clean_sub, &sent_model, level);
+        }
         let note_format = crate::agents_md::WireFormat::from_subpath(clean_sub);
         let decache_mode = crate::decache::effective_mode(&cfg_snap, entry);
         let decache = (decache_mode != crate::decache::Mode::Off).then(crate::decache::Fresh::new);
@@ -2803,9 +2847,8 @@ async fn forward_routed(
             if !track_inference {
                 return None;
             }
-            crate::agents_md::compose(entry, requested, sent).map(|notes| {
-                crate::privacy::Guard::from_config(&cfg_snap).protect_note(notes.text)
-            })
+            crate::agents_md::compose(entry, requested, sent)
+                .map(|notes| crate::privacy::Guard::from_config(&cfg_snap).protect_note(notes.text))
         };
         let mut current_notes = note_for(&selected_model, &sent_model);
         if let Some(text) = current_notes.as_deref() {
@@ -2824,7 +2867,7 @@ async fn forward_routed(
         let sf_session_key = if track_inference && sf_mode != crate::session_filter::FilterMode::Off
         {
             crate::session_filter::extract_session_key(
-                &headers,
+                headers,
                 pre_decacher_body.as_ref().unwrap_or(&base_body),
                 cand_pid,
             )
@@ -2847,7 +2890,8 @@ async fn forward_routed(
             req_body = base_body.clone();
             active_session_alias = pf.session_alias;
             if pf.decrypt_repaired {
-                let (rep, ch) = crate::session_filter::strip_undecryptable_content(&raw_unfolded_body);
+                let (rep, ch) =
+                    crate::session_filter::strip_undecryptable_content(&raw_unfolded_body);
                 if ch {
                     raw_unfolded_body = rep;
                 }
@@ -2861,8 +2905,7 @@ async fn forward_routed(
             }
             if pf.folded {
                 rescue_guards.preflight_folded = true;
-                state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                state.emit_usage_snapshot();
+                state.record_fold(pf.fold_stats);
                 trace_line(&format!(
                     "SILENT_COMPACT  | pid={:<11} | folded {} -> {} items (dual {} -> {}, mode={})",
                     cand_pid,
@@ -2893,69 +2936,39 @@ async fn forward_routed(
             }
         }
 
-        let is_gemini_provider = crate::wire::native_path("models", entry);
-        let mut bridge_mode = if track_inference
-            && clean_sub
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case("responses")
-        {
-            let base_l = base_url.to_ascii_lowercase();
-            match entry.protocol.as_str() {
-                "gemini" => BridgeMode::Gemini,
-                "anthropic" => BridgeMode::Anthropic,
-                "chat_completions" => BridgeMode::Chat,
-                "responses" => BridgeMode::None,
-                // Preserve v2.0.2 auto-bridging for known native non-Responses endpoints
-                // even when Stealth Mode is ON; only speculative probing/bridging stays disabled.
-                _ if is_gemini_provider => BridgeMode::Gemini,
-                _ if crate::wire::native_path("messages", entry)
-                    || base_l.contains("anthropic.com")
-                    || base_l.contains("routixai") =>
-                {
-                    BridgeMode::Anthropic
+        // A /v1beta relay may have negotiated an OpenAI endpoint. Only
+        // native Google requests use x-goog-api-key and Google's query list.
+        let is_gemini_provider = plan.gemini()
+            || (!can_translate
+                && (crate::wire::native_path("models", entry)
+                    || is_gemini_path(clean_sub)
+                    || uri.path().contains("/v1beta/")));
+        let bridge_mode = plan.bridge();
+        if bridge_mode != BridgeMode::None {
+            let bridged = match bridge_mode {
+                BridgeMode::Anthropic => responses_to_anthropic_messages(&base_body),
+                BridgeMode::Chat => responses_to_chat_completions(&base_body),
+                BridgeMode::Gemini => gemini::from_responses(&base_body, &sent_model),
+                BridgeMode::None => unreachable!(),
+            };
+            let Some(body) = bridged else {
+                if cand_idx > 0 {
+                    continue;
                 }
-                _ if base_l.contains("deepseek.com") => BridgeMode::Chat,
-                _ if entry.stealth_mode => BridgeMode::None,
-                _ => spoken()
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.get(&format!("{cand_pid} {sent_model}")).copied())
-                    .unwrap_or(BridgeMode::None),
-            }
-        } else {
-            BridgeMode::None
-        };
-
-        match bridge_mode {
-            BridgeMode::Anthropic => {
-                if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
-                    req_body = bridged;
-                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
-                } else {
-                    bridge_mode = BridgeMode::None;
-                }
-            }
-            BridgeMode::Chat => {
-                if let Some(bridged) = responses_to_chat_completions(&base_body) {
-                    req_body = bridged;
-                    state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
-                } else {
-                    bridge_mode = BridgeMode::None;
-                }
-            }
-            BridgeMode::Gemini => {
-                let Some(body) = gemini::from_responses(&base_body, &sent_model) else {
-                    state.finish_request(rec_id, 400, &sent_model);
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"error":{"message":"Cannot translate request to Gemini."}})),
-                    )
-                        .into_response();
-                };
-                req_body = body;
-                state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
-            }
-            BridgeMode::None => {}
+                state.finish_request(rec_id, 400, &sent_model);
+                let message = "This request cannot be translated to the selected protocol.";
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":message}})),
+                )
+                    .into_response();
+            };
+            req_body = body;
+            state.mark_route_flags(rec_id, cand_pid, &provider_name, is_failover, true);
+        }
+        if thinking.is_some() || bridge_mode == BridgeMode::Chat {
+            req_body = crate::thinking::fit(cand_pid, &sent_model, req_body);
+            base_body = crate::thinking::fit(cand_pid, &sent_model, base_body);
         }
 
         // Session consent changes credential selection, not protocol negotiation,
@@ -2979,6 +2992,7 @@ async fn forward_routed(
 
         let mut used_fallback = false;
         let mut stripped_compat = false;
+        let mut retried_effort = false;
         let mut bad_keys: HashSet<String> = HashSet::new();
         let mut provider_failed = false;
         let max_429_hits: u32 = if is_failover {
@@ -2992,9 +3006,10 @@ async fn forward_routed(
         };
         let mut attempt: usize = 0;
         let mut rate_429_hits: u32 = 0;
+        let backup_waiting = cand_idx + 1 < candidates.len();
 
         while attempt <= max_retries {
-            let active_keys: &[String] = if pin_key {
+            let active_keys: &[String] = if pin_key && keys.len() > 1 {
                 if let Some(first_idx) = keys.iter().position(|k| !k.trim().is_empty()) {
                     &keys[first_idx..=first_idx]
                 } else {
@@ -3013,6 +3028,11 @@ async fn forward_routed(
                 .lock()
                 .map(|m| m.cooldown_until - now_secs())
                 .unwrap_or(0.0);
+            if backup_waiting && wait_cd > SHORT_WAIT_SECS {
+                provider_failed = true;
+                last_status = StatusCode::TOO_MANY_REQUESTS;
+                break;
+            }
             if wait_cd > 0.0 {
                 tokio::time::sleep(safe_secs(wait_cd.min(65.0))).await;
             }
@@ -3025,6 +3045,15 @@ async fn forward_routed(
             };
             let mut target_url = if bridge_mode == BridgeMode::Gemini {
                 gemini::generate_url(&base_url, &sent_model, is_stream)
+            } else if plan.gemini() && gemini::is_project_resource_path(eff_sub) {
+                // Preserve native Gemini resource paths, including Vertex
+                // project-scoped models. Reconstructing from just the model
+                // would silently drop the project/location/publisher route.
+                format!(
+                    "{}/{}",
+                    base_url.trim_end_matches('/'),
+                    eff_sub.trim_start_matches('/')
+                )
             } else if gemini::is_count_tokens(eff_sub) {
                 gemini::count_url(&base_url, &sent_model)
             } else if let Some(call) = gemini::parse_call(eff_sub) {
@@ -3040,7 +3069,7 @@ async fn forward_routed(
             if let Some(q) = uri.query() {
                 if !q.is_empty() && bridge_mode != BridgeMode::Gemini {
                     // A Gemini SDK may put its local proxy credential in ?key=.
-                    if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                    if is_gemini_provider {
                         if let Ok(mut url) = reqwest::Url::parse(&target_url) {
                             let mut input = url.clone();
                             input.set_query(Some(q));
@@ -3056,7 +3085,10 @@ async fn forward_routed(
                             let mut input = url.clone();
                             input.set_query(Some(q));
                             for (key, value) in input.query_pairs() {
-                                if !matches!(key.to_ascii_lowercase().as_str(), "key" | "api_key" | "access_token") {
+                                if !matches!(
+                                    key.to_ascii_lowercase().as_str(),
+                                    "key" | "api_key" | "access_token"
+                                ) {
                                     url.query_pairs_mut().append_pair(&key, &value);
                                 }
                             }
@@ -3066,7 +3098,7 @@ async fn forward_routed(
                 }
             }
 
-            let mut up_headers = build_upstream_headers(&headers, &slot.key);
+            let mut up_headers = build_upstream_headers(headers, &slot.key);
             if session.is_some() {
                 if !cfg_snap
                     .sessions
@@ -3075,18 +3107,22 @@ async fn forward_routed(
                     break;
                 }
             } else {
-                apply_anthropic_compat_headers(
-                    &mut up_headers,
-                    &slot.key,
-                    eff_sub,
-                    &base_url,
-                    &sent_model,
-                );
-                if is_gemini_provider || is_gemini_path(eff_sub) || uri.path().contains("/v1beta/") {
+                if !can_translate || eff_sub.trim_end_matches('/') == "messages" {
+                    apply_anthropic_compat_headers(
+                        &mut up_headers,
+                        &slot.key,
+                        eff_sub,
+                        &base_url,
+                        &sent_model,
+                    );
+                }
+                if is_gemini_provider {
                     up_headers.remove("x-api-key");
                     up_headers.remove(reqwest::header::AUTHORIZATION);
-                    if let Ok(value) = HeaderValue::from_str(&slot.key) {
-                        up_headers.insert("x-goog-api-key", value);
+                    if !slot.key.is_empty() {
+                        if let Ok(value) = HeaderValue::from_str(&slot.key) {
+                            up_headers.insert("x-goog-api-key", value);
+                        }
                     }
                 }
                 apply_provider_headers(&mut up_headers, entry, &base_url);
@@ -3109,324 +3145,82 @@ async fn forward_routed(
             }
 
             if is_failover || used_fallback {
-                *pending = None;
+                pending.cache = None;
             }
             if let Some(id) = rec_id {
                 crate::live::note_route(cand_pid, &sent_model);
                 state.record_attempt(id, &sent_model);
             }
 
-            if is_stream && track_inference {
-                {
-                    let _turn = slot.lock.lock().await;
-                    state.pacer_wait(cand_pid).await;
-                    if let Ok(mut m) = slot.meta.lock() {
-                        m.last_used = now_secs();
-                    }
+            // One HTTP attempt and one error policy, whether the client
+            // requested streaming or the provider forced it. A forced event
+            // stream needs the same translator, seat, usage and policy checks.
+            if track_inference {
+                let _turn = slot.lock.lock().await;
+                state.pacer_wait(cand_pid).await;
+                if let Ok(mut m) = slot.meta.lock() {
+                    m.last_used = now_secs();
                 }
+            }
+            let resp_res = client
+                .request(req_method.clone(), &target_url)
+                .headers(up_headers.clone())
+                .body(req_body.clone())
+                .send()
+                .await;
 
-                let resp_res = client
-                    .request(req_method.clone(), &target_url)
-                    .headers(up_headers.clone())
-                    .body(req_body.clone())
-                    .send()
-                    .await;
+            match resp_res {
+                Ok(upstream_resp) => {
+                    let upstream_status = upstream_resp.status().as_u16();
+                    let mut ct = upstream_resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
+                    // Some relay frontends serve their home page for an absent
+                    // API route. It cannot count as a successful inference.
+                    let web_page = track_inference
+                        && upstream_status == 200
+                        && ct.to_ascii_lowercase().starts_with("text/html");
+                    let status_u16 = if web_page { 404 } else { upstream_status };
+                    if web_page {
+                        ct = "application/json".into();
+                    }
+                    let retry_after = upstream_resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let retry_after_ms = upstream_resp
+                        .headers()
+                        .get("retry-after-ms")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let reset_req = upstream_resp
+                        .headers()
+                        .get("x-ratelimit-reset-requests")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let hdr_model = extract_model_from_reqwest_headers(upstream_resp.headers());
+                    let out_headers = copy_response_headers(upstream_resp.headers());
 
-                match resp_res {
-                    Ok(upstream_resp) => {
-                        let status_u16 = upstream_resp.status().as_u16();
-                        if status_u16 != 200 {
-                            let ct = upstream_resp
-                                .headers()
-                                .get("content-type")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("application/json")
-                                .to_string();
-                            let retry_after = upstream_resp
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_string();
-                            let retry_after_ms = upstream_resp
-                                .headers()
-                                .get("retry-after-ms")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_string();
-                            let reset_req = upstream_resp
-                                .headers()
-                                .get("x-ratelimit-reset-requests")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_string();
-                            let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
-
-                            forget_format(cand_pid, &sent_model, status_u16);
-                            last_status =
-                                StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
-                            last_body = err_bytes.clone();
-                            last_ct = ct.clone();
-                            state.total_errors.fetch_add(1, Ordering::Relaxed);
-
-                            let err_lower = String::from_utf8_lossy(&err_bytes).to_lowercase();
-
-                            // Auto-bridge /responses -> /chat/completions or /messages (Claude/DeepSeek)
-                            if !entry.stealth_mode
-                                && clean_sub.eq_ignore_ascii_case("responses")
-                                && !entry.protocol.eq_ignore_ascii_case("responses")
-                                && should_bridge_responses_error(status_u16, &err_lower)
-                            {
-                                let is_claude = sent_model.to_ascii_lowercase().contains("claude");
-                                if bridge_mode == BridgeMode::None {
-                                    if is_claude && err_lower.contains("/messages") {
-                                        if let Some(bridged) =
-                                            responses_to_anthropic_messages(&base_body)
-                                        {
-                                            bridge_mode = BridgeMode::Anthropic;
-                                            req_body = bridged;
-                                            state.mark_route_flags(
-                                                rec_id,
-                                                cand_pid,
-                                                &provider_name,
-                                                is_failover,
-                                                true,
-                                            );
-                                            trace_line(&format!(
-                                                "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to /messages (Anthropic)",
-                                                cand_pid, status_u16
-                                            ));
-                                            continue;
-                                        }
-                                    }
-                                    if let Some(bridged) = responses_to_chat_completions(&base_body)
-                                    {
-                                        bridge_mode = BridgeMode::Chat;
-                                        req_body = bridged;
-                                        state.mark_route_flags(
-                                            rec_id,
-                                            cand_pid,
-                                            &provider_name,
-                                            is_failover,
-                                            true,
-                                        );
-                                        trace_line(&format!(
-                                            "PROTO_BRIDGE    | pid={:<11} | /responses returned {} -> bridging to /chat/completions",
-                                            cand_pid, status_u16
-                                        ));
-                                        continue;
-                                    }
-                                } else if bridge_mode == BridgeMode::Chat && is_claude {
-                                    if let Some(bridged) =
-                                        responses_to_anthropic_messages(&base_body)
-                                    {
-                                        bridge_mode = BridgeMode::Anthropic;
-                                        req_body = bridged;
-                                        state.mark_route_flags(
-                                            rec_id,
-                                            cand_pid,
-                                            &provider_name,
-                                            is_failover,
-                                            true,
-                                        );
-                                        trace_line(&format!(
-                                            "PROTO_BRIDGE    | pid={:<11} | /chat/completions returned {} -> bridging to /messages (Anthropic)",
-                                            cand_pid, status_u16
-                                        ));
-                                        continue;
-                                    }
-                                }
-                            }
-
-                            if status_u16 == 400
-                                && !stripped_compat
-                                && (err_lower.contains("additional_tools")
-                                    || err_lower.contains("previous_response_id")
-                                    || err_lower.contains("stateless responses"))
-                            {
-                                let strip_prev = err_lower.contains("previous_response_id");
-                                let (cleaned, changed) =
-                                    strip_stateless_responses_fields(&req_body, strip_prev);
-                                if changed {
-                                    stripped_compat = true;
-                                    req_body = cleaned.clone();
-                                    base_body = cleaned;
-                                    trace_line(&format!(
-                                        "COMPAT_STRIP    | pid={:<11} | stripped stateless-unsupported fields and retrying",
-                                        cand_pid
-                                    ));
-                                    continue;
-                                }
-                            }
-                            if try_reactive_session_rescue(
-                                &state,
-                                if session.is_some() {
-                                    &state.session_client
-                                } else {
-                                    &state.client
-                                },
-                                &cfg_snap,
-                                sf_mode,
-                                sf_session_key.as_deref(),
-                                cand_pid,
-                                &base_url,
-                                clean_sub,
-                                bridge_mode,
-                                &sent_model,
-                                &up_headers,
-                                status_u16,
-                                &err_lower,
-                                &mut rescue_guards,
-                                &mut raw_unfolded_body,
-                                &mut base_body,
-                                &mut req_body,
-                                &mut active_session_alias,
-                            )
-                            .await
-                            {
-                                continue;
-                            }
-                            if !fallback_model.is_empty()
-                                && !used_fallback
-                                && !(cfg_snap.strict_model_failover
-                                    && cand_idx + 1 < candidates.len())
-                                && fallback_model != sent_model
-                                && matches!(status_u16, 400 | 404)
-                                && (err_lower.contains("model")
-                                    || err_lower.contains("not_found")
-                                    || err_lower.contains("paused"))
-                            {
-                                used_fallback = true;
-                                let previous_notes = current_notes.take();
-                                let rewritten =
-                                    rewrite_request_model(&base_body, &fallback_model);
-                                let (mapped_m, mapped_b) = maybe_append_free_suffix(
-                                    &base_url,
-                                    entry,
-                                    &fallback_model,
-                                    rewritten,
-                                );
-                                let next_notes = note_for(&fallback_model, &mapped_m);
-                                let (mapped_b, base_notes_ok) = match crate::agents_md::replace(
-                                    &mapped_b,
-                                    note_format,
-                                    previous_notes.as_deref(),
-                                    next_notes.as_deref(),
-                                ) {
-                                    Some(body) => (body, true),
-                                    None => (mapped_b, false),
-                                };
-                                let raw_rewritten =
-                                    rewrite_request_model(&raw_unfolded_body, &fallback_model);
-                                let (_, raw_mapped) = maybe_append_free_suffix(
-                                    &base_url,
-                                    entry,
-                                    &fallback_model,
-                                    raw_rewritten,
-                                );
-                                let (raw_mapped, raw_notes_ok) = match crate::agents_md::replace(
-                                    &raw_mapped,
-                                    note_format,
-                                    previous_notes.as_deref(),
-                                    next_notes.as_deref(),
-                                ) {
-                                    Some(body) => (body, true),
-                                    None => (raw_mapped, false),
-                                };
-                                current_notes = if base_notes_ok && raw_notes_ok {
-                                    next_notes
-                                } else {
-                                    previous_notes
-                                };
-                                base_body = mapped_b;
-                                raw_unfolded_body = raw_mapped;
-                                sent_model = mapped_m;
-                                req_body = rebridge_body(bridge_mode, &base_body, &sent_model);
-                                continue;
-                            }
-                            if matches!(status_u16, 401 | 403) {
-                                bad_keys.insert(slot.key.clone());
-                                provider_failed = true;
-                                attempt += 1;
-                                continue;
-                            }
-                            if status_u16 == 429 {
-                                provider_failed = true;
-                                // Some providers allow one request per key at a time. With
-                                // another answer still running, wait for it instead of giving up.
-                                let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
-                                if !key_busy || entry.stealth_mode {
-                                    rate_429_hits = rate_429_hits.saturating_add(1);
-                                }
-                                let delay = parse_429_delay_secs(
-                                    &retry_after_ms,
-                                    &retry_after,
-                                    &reset_req,
-                                    &err_lower,
-                                    rate_429_hits.max(1),
-                                );
-                                let active_keys_count = active_keys
-                                    .iter()
-                                    .map(|k| k.trim())
-                                    .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
-                                    .count();
-                                if is_failover
-                                    || rate_429_hits > max_429_hits
-                                    || (!key_busy && req_started.elapsed().as_secs() >= 180)
-                                {
-                                    break;
-                                }
-                                if active_keys_count > 1 {
-                                    let key_cd = delay.clamp(5.0, cooldown_sec.max(15.0).min(60.0));
-                                    if let Ok(mut m) = slot.meta.lock() {
-                                        m.cooldown_until = now_secs() + key_cd;
-                                    }
-                                    trace_line(&format!(
-                                        "RATE_LIMIT_429  | pid={:<11} | hit=#{} | rotating key (cd={:.1}s)",
-                                        cand_pid, rate_429_hits, key_cd
-                                    ));
-                                } else {
-                                    if let Ok(mut m) = slot.meta.lock() {
-                                        m.cooldown_until = now_secs() + delay;
-                                    }
-                                    state.pacer_backoff(cand_pid, delay).await;
-                                    trace_line(&format!(
-                                        "RATE_LIMIT_429  | pid={:<11} | hit=#{} | waiting {:.1}s before retry",
-                                        cand_pid, rate_429_hits, delay
-                                    ));
-                                    tokio::time::sleep(safe_secs(delay)).await;
-                                }
-                                continue;
-                            }
-                            if is_passing_error(status_u16) {
-                                provider_failed = true;
-                                if attempt < max_retries {
-                                    tokio::time::sleep(retry_delay(attempt)).await;
-                                }
-                                attempt += 1;
-                                continue;
-                            }
-
-                            if is_failover {
-                                provider_failed = true;
-                                break;
-                            }
-                            state.finish_request(rec_id, status_u16, "");
-                            return (
-                                last_status,
-                                [(axum::http::header::CONTENT_TYPE, safe_ct_header(&ct))],
-                                err_bytes,
-                            )
-                                .into_response();
-                        }
-
+                    if status_u16 == 200
+                        && track_inference
+                        && (ct.to_ascii_lowercase().contains("text/event-stream")
+                            || (is_stream && upstream_resp.headers().get("content-type").is_none()))
+                    {
                         // 200 OK streaming
-                        remember_format(cand_pid, &sent_model, clean_sub, bridge_mode);
+                        if !used_fallback {
+                            state.protocols.remember(&plan);
+                        }
                         let seat = StreamSeat::take(&slot);
-                        state.circuit_breaker.record_success(cand_pid);
-                        state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
+                        let latency = req_started.elapsed().as_millis() as u64;
+                        state.mark_ttft(rec_id, latency);
 
-                        let hdr_model = extract_model_from_reqwest_headers(upstream_resp.headers());
                         if blocked(&hdr_model, &cfg_snap.blocked_models) {
                             state.luna_blocks.fetch_add(1, Ordering::Relaxed);
                             state.finish_request(rec_id, 502, &hdr_model);
@@ -3438,401 +3232,81 @@ async fn forward_routed(
                             );
                         }
 
-                        state.record_live_model_health(
-                            cand_pid,
-                            &sent_model,
-                            true,
-                            200,
-                            req_started.elapsed().as_millis() as u64,
-                            &hdr_model,
-                            "",
-                            false,
-                        );
-                        let out_headers = copy_response_headers(upstream_resp.headers());
-                        let mut stream = upstream_resp.bytes_stream();
+                        // Do not mark the model healthy until the final event.
+                        let stream_model = sent_model.clone();
+                        let mut stream = upstream_resp.bytes_stream().fuse();
 
-                        if bridge_mode == BridgeMode::Anthropic {
-                            // Streaming translation: Anthropic /v1/messages SSE -> Responses API SSE
-                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+                        if let Some(mut bridge) = streams::Bridge::new(bridge_mode, &sent_model) {
+                            let mut shapes = CallShapes::of(&base_body);
+                            let (tx, rx) = mpsc::channel(32);
                             let state_bg = state.clone();
-                            let sent_m_bg = sent_model.clone();
                             let pid_bg = cand_pid.clone();
                             let cfg_snap = cfg_snap.clone();
                             tokio::spawn(async move {
                                 let _seat = seat;
-                                let mut conv = AnthropicToResponsesSse::new(&sent_m_bg);
-                                let mut lines = Lines::default();
-                                let mut cut = false;
-                                'abridge: while let Some(chunk_res) = stream.next().await {
-                                    match chunk_res {
-                                        Ok(chunk) => {
-                                            for line in lines.push(&chunk) {
-                                                let out_bytes = conv.push_line(&line);
-                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
-                                                    state_bg
-                                                        .luna_blocks
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    trace_line(&format!(
-                                                        "LUNA_BLOCKED    | pid={:<11} | dir=anth_stream    | model={}",
-                                                        pid_bg, conv.model
-                                                    ));
-                                                    let ev = json!({
-                                                        "type": "error",
-                                                        "error": {
-                                                            "message": format!("Blocked model '{}' by policy", conv.model),
-                                                            "type": "luna_blocked"
-                                                        }
-                                                    });
-                                                    let _ = tx
-                                                        .send(Ok(Bytes::from(format!(
-                                                            "event: error\ndata: {}\n\n",
-                                                            ev
-                                                        ))))
-                                                        .await;
-                                                    state_bg.finish_request(
-                                                        rec_id,
-                                                        502,
-                                                        &conv.model,
-                                                    );
-                                                    return;
-                                                }
-                                                if !out_bytes.is_empty()
-                                                    && tx
-                                                        .send(Ok(Bytes::from(out_bytes)))
-                                                        .await
-                                                        .is_err()
-                                                {
-                                                    state_bg.finish_request_usage(
-                                                        rec_id,
-                                                        200,
-                                                        &conv.model,
-                                                        TokenUsage {
-                                                            input: conv.input_tokens,
-                                                            output: conv.output_tokens,
-                                                            cached: conv.cached_tokens,
-                                                        },
-                                                    );
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {
-                                            cut = true;
-                                            break 'abridge;
-                                        }
-                                    }
+                                let status =
+                                    bridge.forward(stream, &tx, &cfg_snap.blocked_models).await;
+                                if blocked(bridge.model(), &cfg_snap.blocked_models) {
+                                    state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
+                                    trace_line(&format!(
+                                        "LUNA_BLOCKED    | pid={pid_bg:<11} | dir=bridge_stream | model={}",
+                                        bridge.model()
+                                    ));
                                 }
-                                let last = conv.push_line(&lines.rest());
-                                if !cut
-                                    && !last.is_empty()
-                                    && tx.send(Ok(last.into())).await.is_err()
-                                {
-                                    state_bg.finish_request_usage(
-                                        rec_id,
-                                        200,
-                                        &conv.model,
-                                        TokenUsage {
-                                            input: conv.input_tokens,
-                                            output: conv.output_tokens,
-                                            cached: conv.cached_tokens,
-                                        },
-                                    );
-                                    return;
-                                }
-                                let tail = if cut {
-                                    conv.fail(
-                                        "Upstream stream interrupted or blocked by model policy",
-                                    )
-                                } else {
-                                    conv.finish()
-                                };
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                                }
+                                state_bg.record_live_model_health(
+                                    &cfg_snap,
+                                    (&pid_bg, &stream_model),
+                                    status,
+                                    latency,
+                                    bridge.model(),
+                                    false,
+                                );
                                 state_bg.finish_request_usage(
                                     rec_id,
-                                    if cut { 502 } else { 200 },
-                                    &conv.model,
-                                    TokenUsage {
-                                        input: conv.input_tokens,
-                                        output: conv.output_tokens,
-                                        cached: conv.cached_tokens,
-                                    },
+                                    status,
+                                    bridge.model(),
+                                    bridge.usage(),
                                 );
                             });
-
                             return Response::builder()
                                 .status(StatusCode::OK)
-                                .header(
-                                    axum::http::header::CONTENT_TYPE,
-                                    HeaderValue::from_static("text/event-stream"),
-                                )
-                                .header(
-                                    axum::http::header::CACHE_CONTROL,
-                                    HeaderValue::from_static("no-cache"),
-                                )
-                                .body(Body::from_stream(ReceiverStream::new(rx)))
+                                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                                .header(axum::http::header::CACHE_CONTROL, "no-cache")
+                                .body(Body::from_stream(ReceiverStream::new(rx).map(
+                                    move |part| part.map(|events| shapes.restore_events(events)),
+                                )))
                                 .unwrap_or_else(|_| {
                                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                                 });
                         }
 
-                        if bridge_mode == BridgeMode::Chat {
-                            // Streaming translation: Chat Completions SSE -> Responses API SSE
-                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-                            let state_bg = state.clone();
-                            let sent_m_bg = sent_model.clone();
-                            let pid_bg = cand_pid.clone();
-                            let cfg_snap = cfg_snap.clone();
-                            tokio::spawn(async move {
-                                let _seat = seat;
-                                let mut conv = ChatToResponsesSse::new(&sent_m_bg);
-                                let mut lines = Lines::default();
-                                let mut cut = false;
-                                'bridge: while let Some(chunk_res) = stream.next().await {
-                                    match chunk_res {
-                                        Ok(chunk) => {
-                                            for line in lines.push(&chunk) {
-                                                let out_bytes = conv.push_line(&line);
-                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
-                                                    state_bg
-                                                        .luna_blocks
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    trace_line(&format!(
-                                                        "LUNA_BLOCKED    | pid={:<11} | dir=bridge_stream  | model={}",
-                                                        pid_bg, conv.model
-                                                    ));
-                                                    let ev = json!({
-                                                        "type": "error",
-                                                        "error": {
-                                                            "message": format!("Blocked model '{}' by policy", conv.model),
-                                                            "type": "luna_blocked"
-                                                        }
-                                                    });
-                                                    let _ = tx
-                                                        .send(Ok(Bytes::from(format!(
-                                                            "event: error\ndata: {}\n\n",
-                                                            ev
-                                                        ))))
-                                                        .await;
-                                                    state_bg.finish_request(
-                                                        rec_id,
-                                                        502,
-                                                        &conv.model,
-                                                    );
-                                                    return;
-                                                }
-                                                if !out_bytes.is_empty()
-                                                    && tx
-                                                        .send(Ok(Bytes::from(out_bytes)))
-                                                        .await
-                                                        .is_err()
-                                                {
-                                                    state_bg.finish_request_with_tokens(
-                                                        rec_id,
-                                                        200,
-                                                        &conv.model,
-                                                        conv.input_tokens,
-                                                        conv.output_tokens,
-                                                    );
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {
-                                            cut = true;
-                                            break 'bridge;
-                                        }
-                                    }
-                                }
-                                let last = conv.push_line(&lines.rest());
-                                if !cut
-                                    && !last.is_empty()
-                                    && tx.send(Ok(last.into())).await.is_err()
-                                {
-                                    state_bg.finish_request_with_tokens(
-                                        rec_id,
-                                        200,
-                                        &conv.model,
-                                        conv.input_tokens,
-                                        conv.output_tokens,
-                                    );
-                                    return;
-                                }
-                                let tail = if cut {
-                                    conv.fail(
-                                        "Upstream stream interrupted or blocked by model policy",
-                                    )
-                                } else {
-                                    conv.finish()
-                                };
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                                }
-                                state_bg.finish_request_with_tokens(
-                                    rec_id,
-                                    if cut { 502 } else { 200 },
-                                    &conv.model,
-                                    conv.input_tokens,
-                                    conv.output_tokens,
-                                );
-                            });
-
-                            return Response::builder()
-                                .status(StatusCode::OK)
-                                .header(
-                                    axum::http::header::CONTENT_TYPE,
-                                    HeaderValue::from_static("text/event-stream"),
-                                )
-                                .header(
-                                    axum::http::header::CACHE_CONTROL,
-                                    HeaderValue::from_static("no-cache"),
-                                )
-                                .body(Body::from_stream(ReceiverStream::new(rx)))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                });
-                        }
-
-                        if bridge_mode == BridgeMode::Gemini {
-                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-                            let state_bg = state.clone();
-                            let sent_m_bg = sent_model.clone();
-                            let pid_bg = cand_pid.clone();
-                            let cfg_snap = cfg_snap.clone();
-                            tokio::spawn(async move {
-                                let _seat = seat;
-                                let mut conv = gemini::FromGemini::new(&sent_m_bg);
-                                let mut lines = Lines::default();
-                                let mut cut = false;
-                                while let Some(chunk_res) = stream.next().await {
-                                    match chunk_res {
-                                        Ok(chunk) => {
-                                            for line in lines.push(&chunk) {
-                                                let out_bytes = conv.push_line(&line);
-                                                if blocked(&conv.model, &cfg_snap.blocked_models) {
-                                                    state_bg
-                                                        .luna_blocks
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    trace_line(&format!("LUNA_BLOCKED    | pid={pid_bg} | dir=gemini_stream | model={}", conv.model));
-                                                    cut = true;
-                                                    break;
-                                                }
-                                                if !out_bytes.is_empty()
-                                                    && tx
-                                                        .send(Ok(Bytes::from(out_bytes)))
-                                                        .await
-                                                        .is_err()
-                                                {
-                                                    state_bg.finish_request_usage(
-                                                        rec_id,
-                                                        200,
-                                                        &conv.model,
-                                                        TokenUsage {
-                                                            input: conv.usage.0,
-                                                            output: conv.usage.1,
-                                                            cached: conv.usage.2,
-                                                        },
-                                                    );
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        Err(_) => {
-                                            cut = true;
-                                            break;
-                                        }
-                                    }
-                                    if cut {
-                                        break;
-                                    }
-                                }
-                                let last = conv.push_line(&lines.rest());
-                                if !cut
-                                    && !last.is_empty()
-                                    && tx.send(Ok(last.into())).await.is_err()
-                                {
-                                    state_bg.finish_request_usage(
-                                        rec_id,
-                                        200,
-                                        &conv.model,
-                                        TokenUsage {
-                                            input: conv.usage.0,
-                                            output: conv.usage.1,
-                                            cached: conv.usage.2,
-                                        },
-                                    );
-                                    return;
-                                }
-                                let tail = if cut {
-                                    conv.fail(
-                                        "Upstream stream interrupted or blocked by model policy",
-                                    )
-                                } else {
-                                    conv.finish()
-                                };
-                                if !tail.is_empty() {
-                                    let _ = tx.send(Ok(Bytes::from(tail))).await;
-                                }
-                                state_bg.finish_request_usage(
-                                    rec_id,
-                                    if cut { 502 } else { 200 },
-                                    &conv.model,
-                                    TokenUsage {
-                                        input: conv.usage.0,
-                                        output: conv.usage.1,
-                                        cached: conv.usage.2,
-                                    },
-                                );
-                            });
-                            return Response::builder()
-                                .status(StatusCode::OK)
-                                .header(
-                                    axum::http::header::CONTENT_TYPE,
-                                    HeaderValue::from_static("text/event-stream"),
-                                )
-                                .header(
-                                    axum::http::header::CACHE_CONTROL,
-                                    HeaderValue::from_static("no-cache"),
-                                )
-                                .body(Body::from_stream(ReceiverStream::new(rx)))
-                                .unwrap_or_else(|_| {
-                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                                });
-                        }
-
-                        // Native Responses SSE streaming path
+                        // Native SSE, including Responses used as a translation pivot.
                         let mut runaway = (clean_sub
-                                .trim_end_matches('/')
-                                .eq_ignore_ascii_case("responses"))
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case("responses"))
                         .then(ReasoningLoopGuard::default);
                         let mut buffered: Vec<Bytes> = Vec::with_capacity(12);
                         let mut carry = String::new();
-                        let mut tok_buf = String::new();
+                        let mut meter = streams::Meter::default();
                         let mut total_peek = 0usize;
                         let mut detected_model = hdr_model;
-                        let mut stream_tok = TokenUsage::default();
                         let mut broke_early = false;
-                        let mut peek_err = false;
+                        let mut peek_err: Option<String> = None;
                         let mut saw_visible_delta = false;
                         let mut peek_accum = String::new();
                         let mut peek_runaway: Option<Bytes> = None;
-                        let mut peek_deadline: Option<tokio::time::Instant> = None;
+                        let mut peek_deadline = tokio::time::Instant::now() + FIRST_SIGN;
 
                         loop {
-                            let next_chunk = if let Some(dl) = peek_deadline {
-                                match tokio::time::timeout_at(dl, stream.next()).await {
+                            let next_chunk =
+                                match tokio::time::timeout_at(peek_deadline, stream.next()).await {
                                     Ok(item) => item,
                                     Err(_) => {
-                                        // Upstream is actively thinking (e.g. silent reasoning phase);
-                                        // flush buffered events immediately so TTFT & headers stay live.
+                                        // Upstream confirmed SSE; allow the idle keepalive to start.
                                         broke_early = true;
                                         break;
                                     }
-                                }
-                            } else {
-                                stream.next().await
-                            };
+                                };
                             let Some(chunk_res) = next_chunk else {
                                 break;
                             };
@@ -3840,14 +3314,14 @@ async fn forward_routed(
                                 Ok(chunk) => {
                                     // Once chunk 1 arrives, wait at most 2s for fast SSE errors / EOF
                                     // so long silent reasoning models never stall waiting for output!
-                                    peek_deadline.get_or_insert_with(|| {
-                                        tokio::time::Instant::now()
-                                            + std::time::Duration::from_secs(2)
-                                    });
+                                    if total_peek == 0 {
+                                        peek_deadline =
+                                            tokio::time::Instant::now() + Duration::from_secs(2);
+                                    }
                                     total_peek += chunk.len();
                                     let txt = String::from_utf8_lossy(&chunk);
                                     peek_accum.push_str(&txt);
-                                    feed_sse_token_buffer(&mut tok_buf, &txt, &mut stream_tok);
+                                    meter.push(&chunk);
                                     let scan = if carry.is_empty() {
                                         scan_sse_lines(&txt, &cfg_snap.blocked_models)
                                     } else {
@@ -3875,7 +3349,9 @@ async fn forward_routed(
                                     }
                                     // Check before the short/empty-stream retry decision. A
                                     // whole stuck stream can fit in a single HTTP body chunk.
-                                    if let Some(end) = runaway.as_mut().and_then(|g| g.end_event(&chunk)) {
+                                    if let Some(end) =
+                                        runaway.as_mut().and_then(|g| g.end_event(&chunk))
+                                    {
                                         peek_runaway = Some(end);
                                         break;
                                     }
@@ -3898,8 +3374,8 @@ async fn forward_routed(
                                         break;
                                     }
                                 }
-                                Err(_) => {
-                                    peek_err = true;
+                                Err(e) => {
+                                    peek_err = Some(e.to_string());
                                     break;
                                 }
                             }
@@ -3924,8 +3400,7 @@ async fn forward_routed(
                                     );
                                     base_body = fold.body;
                                     req_body = rebridge_body(bridge_mode, &base_body, &sent_model);
-                                    state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                                    state.emit_usage_snapshot();
+                                    state.record_fold(fold.stats);
                                     trace_line(&format!(
                                         "SILENT_COMPACT  | pid={:<11} | reasoning-loop rescue {} -> {} items (dual {} -> {})",
                                         cand_pid,
@@ -3946,7 +3421,7 @@ async fn forward_routed(
                                     0,
                                 );
                             }
-                            state.finish_request_usage(rec_id, 502, &detected_model, stream_tok);
+                            state.finish_request_usage(rec_id, 502, &detected_model, meter.usage);
                             return (
                                 StatusCode::OK,
                                 [
@@ -3995,7 +3470,7 @@ async fn forward_routed(
                         if clean_sub
                             .trim_end_matches('/')
                             .eq_ignore_ascii_case("responses")
-                            && (peek_err
+                            && (peek_err.is_some()
                                 || (!broke_early && !peek_insp.has_done && !peek_insp.has_err))
                         {
                             if sf_mode != crate::session_filter::FilterMode::Off
@@ -4023,8 +3498,7 @@ async fn forward_routed(
                                     );
                                     base_body = fold.body;
                                     req_body = rebridge_body(bridge_mode, &base_body, &sent_model);
-                                    state.turns_folded.fetch_add(1, Ordering::Relaxed);
-                                    state.emit_usage_snapshot();
+                                    state.record_fold(fold.stats);
                                     trace_line(&format!(
                                         "SILENT_COMPACT  | pid={:<11} | premature-EOF rescue {} -> {} items (dual {} -> {}, bytes={})",
                                         cand_pid,
@@ -4073,33 +3547,50 @@ async fn forward_routed(
                         tokio::spawn(async move {
                             let _seat = seat;
                             let mut late_carry = carry;
-                            let mut tok_carry = tok_buf;
                             let mut final_model = detected_model;
                             let mut final_status: u16 = 200;
-                            let mut tok_acc = stream_tok;
+                            let mut disconnected = false;
+                            let mut read_error = None;
 
                             // Peeked chunks have already passed the same guard.
                             for b in buffered {
                                 if tx.send(Ok(b)).await.is_err() {
-                                    flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
                                     state_bg.finish_request_usage(
                                         rec_id,
-                                        200,
+                                        meter.status(true),
                                         &final_model,
-                                        tok_acc,
+                                        meter.usage,
                                     );
                                     return;
                                 }
                             }
 
                             let mre = model_bytes_regex();
+                            // The read error ended the peek, and reqwest reports it only once:
+                            // pass it on, or a cut answer would end like a finished one.
+                            let cut = futures_util::stream::iter(
+                                peek_err.map(|e| Err(std::io::Error::other(e))),
+                            );
+                            let mut stream =
+                                cut.chain(stream.map(|c| c.map_err(std::io::Error::other)));
 
-                            while let Some(chunk_res) = stream.next().await {
+                            loop {
+                                let chunk_res = tokio::select! {
+                                    _ = tx.closed() => {
+                                        disconnected = true;
+                                        break;
+                                    },
+                                    item = stream.next() => match item {
+                                        Some(result) => result,
+                                        None => break,
+                                    }
+                                };
                                 match chunk_res {
                                     Ok(chunk) => {
                                         let txt = String::from_utf8_lossy(&chunk);
-                                        if let Some(end) =
-                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
+                                        if let Some(end) = runaway
+                                            .as_mut()
+                                            .and_then(|guard| guard.end_event(&chunk))
                                         {
                                             if sf_mode != crate::session_filter::FilterMode::Off {
                                                 crate::session_filter::mark_fold_sticky(
@@ -4113,7 +3604,7 @@ async fn forward_routed(
                                             let _ = tx.send(Ok(end)).await;
                                             break;
                                         }
-                                        feed_sse_token_buffer(&mut tok_carry, &txt, &mut tok_acc);
+                                        meter.push(&chunk);
                                         if final_model.is_empty() && txt.contains("\"model\"") {
                                             if let Some(c) = mre.captures(&txt) {
                                                 if let Some(m) = c.get(1) {
@@ -4155,19 +3646,27 @@ async fn forward_routed(
                                             break;
                                         }
                                         if tx.send(Ok(chunk)).await.is_err() {
+                                            disconnected = true;
                                             break;
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = tx
-                                            .send(Err(std::io::Error::other(e.to_string())))
-                                            .await;
+                                        final_status = 502;
+                                        read_error = Some(e);
                                         break;
                                     }
                                 }
                             }
 
-                            flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
+                            if final_status == 200 {
+                                final_status = meter.status(disconnected);
+                                if !disconnected && meter.missing_end() {
+                                    read_error = Some(std::io::Error::new(
+                                        std::io::ErrorKind::UnexpectedEof,
+                                        "Provider stream ended before completion",
+                                    ));
+                                }
+                            }
                             if !late_carry.trim().is_empty() {
                                 late_carry.push('\n');
                                 let scan = scan_sse_lines(&late_carry, &cfg_snap.blocked_models);
@@ -4178,223 +3677,27 @@ async fn forward_routed(
                                 }
                             }
 
+                            state_bg.record_live_model_health(
+                                &cfg_snap,
+                                (&pid_bg, &stream_model),
+                                final_status,
+                                latency,
+                                &final_model,
+                                false,
+                            );
                             state_bg.finish_request_usage(
                                 rec_id,
                                 final_status,
                                 &final_model,
-                                tok_acc,
+                                meter.usage,
                             );
-                        });
-
-                        let mut resp_builder = Response::builder().status(StatusCode::OK);
-                        for (k, v) in out_headers.iter() {
-                            resp_builder = resp_builder.header(k, v);
-                        }
-                        return resp_builder
-                            .body(Body::from_stream(ReceiverStream::new(rx)))
-                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                    }
-                    Err(exc) => {
-                        provider_failed = true;
-                        state.total_errors.fetch_add(1, Ordering::Relaxed);
-                        last_status = StatusCode::BAD_GATEWAY;
-                        last_body = Bytes::from(
-                            json!({"error": {"message": format!("Upstream transport error: {}", exc), "type": "proxy_error"}})
-                                .to_string(),
-                        );
-                        last_ct = "application/json".to_string();
-                        if attempt < max_retries {
-                            tokio::time::sleep(retry_delay(attempt)).await;
-                        }
-                        attempt += 1;
-                        continue;
-                    }
-                }
-            }
-
-            // Non-streaming path (also handles live SSE pass-through if upstream forces text/event-stream)
-            let resp_res = if track_inference {
-                {
-                    let _turn = slot.lock.lock().await;
-                    state.pacer_wait(cand_pid).await;
-                    if let Ok(mut m) = slot.meta.lock() {
-                        m.last_used = now_secs();
-                    }
-                }
-                client
-                    .request(req_method.clone(), &target_url)
-                    .headers(up_headers.clone())
-                    .body(req_body.clone())
-                    .send()
-                    .await
-            } else {
-                state
-                    .client
-                    .request(req_method.clone(), &target_url)
-                    .headers(up_headers.clone())
-                    .body(req_body.clone())
-                    .send()
-                    .await
-            };
-
-            match resp_res {
-                Ok(upstream_resp) => {
-                    let status_u16 = upstream_resp.status().as_u16();
-                    let ct = upstream_resp
-                        .headers()
-                        .get("content-type")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("application/json")
-                        .to_string();
-                    let retry_after = upstream_resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let retry_after_ms = upstream_resp
-                        .headers()
-                        .get("retry-after-ms")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let reset_req = upstream_resp
-                        .headers()
-                        .get("x-ratelimit-reset-requests")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let hdr_model = extract_model_from_reqwest_headers(upstream_resp.headers());
-                    let out_headers = copy_response_headers(upstream_resp.headers());
-
-                    if status_u16 == 200
-                        && ct.to_lowercase().contains("text/event-stream")
-                        && track_inference
-                    {
-                        state.circuit_breaker.record_success(cand_pid);
-                        state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
-                        if blocked(&hdr_model, &cfg_snap.blocked_models) {
-                            state.luna_blocks.fetch_add(1, Ordering::Relaxed);
-                            state.finish_request(rec_id, 502, &hdr_model);
-                            return luna_block_response(
-                                &hdr_model,
-                                cand_pid,
-                                "inbound_header",
-                                StatusCode::BAD_GATEWAY,
-                            );
-                        }
-                        state.record_live_model_health(
-                            cand_pid,
-                            &sent_model,
-                            true,
-                            200,
-                            req_started.elapsed().as_millis() as u64,
-                            &hdr_model,
-                            "",
-                            false,
-                        );
-                        let mut stream = upstream_resp.bytes_stream();
-                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-                        let state_bg = state.clone();
-                        let pid_bg = cand_pid.clone();
-                        let mut runaway = (clean_sub
-                                .trim_end_matches('/')
-                                .eq_ignore_ascii_case("responses")
-                            && matches!(bridge_mode, BridgeMode::None))
-                        .then(ReasoningLoopGuard::default);
-                        let sf_key_bg = sf_session_key.clone();
-                        let pre_dual_bg = if sf_mode != crate::session_filter::FilterMode::Off
-                            && sf_key_bg.is_some()
-                        {
-                            crate::session_filter::measure_body_dual(&raw_unfolded_body)
-                        } else {
-                            0
-                        };
-                        let cfg_snap = cfg_snap.clone();
-                        tokio::spawn(async move {
-                            let mut late_carry = String::new();
-                            let mut tok_carry = String::new();
-                            let mut final_model = hdr_model;
-                            let mut final_status: u16 = 200;
-                            let mut tok_acc = TokenUsage::default();
-                            while let Some(chunk_res) = stream.next().await {
-                                match chunk_res {
-                                    Ok(chunk) => {
-                                        let txt = String::from_utf8_lossy(&chunk);
-                                        if let Some(end) =
-                                            runaway.as_mut().and_then(|guard| guard.end_event(&chunk))
-                                        {
-                                            if sf_mode != crate::session_filter::FilterMode::Off {
-                                                crate::session_filter::mark_fold_sticky(
-                                                    sf_key_bg.as_deref(),
-                                                    16,
-                                                    pre_dual_bg,
-                                                    0,
-                                                );
-                                            }
-                                            final_status = 502;
-                                            let _ = tx.send(Ok(end)).await;
-                                            break;
-                                        }
-                                        feed_sse_token_buffer(&mut tok_carry, &txt, &mut tok_acc);
-                                        let scan = if late_carry.is_empty() {
-                                            scan_sse_lines(&txt, &cfg_snap.blocked_models)
-                                        } else {
-                                            late_carry.push_str(&txt);
-                                            scan_sse_lines(&late_carry, &cfg_snap.blocked_models)
-                                        };
-                                        late_carry = scan.carry;
-                                        if late_carry.len() > 65_536 {
-                                            late_carry.clear();
-                                        }
-                                        if final_model.is_empty() {
-                                            if let Some(dm) = scan.detected_model {
-                                                final_model = dm;
-                                            }
-                                        }
-                                        if let Some(bad) = scan.bad_luna {
-                                            state_bg.luna_blocks.fetch_add(1, Ordering::Relaxed);
-                                            final_status = 502;
-                                            final_model = bad.clone();
-                                            trace_line(&format!(
-                                                "LUNA_BLOCKED    | pid={:<11} | dir=stream_auto    | model={}",
-                                                pid_bg, bad,
-                                            ));
-                                            let ev = json!({
-                                                "type": "error",
-                                                "error": {
-                                                    "message": format!("Blocked model '{}' by policy", bad),
-                                                    "type": "luna_blocked"
-                                                }
-                                            });
-                                            let _ = tx
-                                                .send(Ok(Bytes::from(format!(
-                                                    "event: error\ndata: {}\n\n",
-                                                    ev
-                                                ))))
-                                                .await;
-                                            break;
-                                        }
-                                        if tx.send(Ok(chunk)).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = tx
-                                            .send(Err(std::io::Error::other(e.to_string())))
-                                            .await;
-                                        break;
-                                    }
-                                }
+                            // A body reader can return immediately on Err, without
+                            // waiting for this task to drop its sender.
+                            if let Some(error) = read_error {
+                                let _ = tx.send(Err(error)).await;
                             }
-                            flush_sse_token_buffer(&mut tok_carry, &mut tok_acc);
-                            state_bg.finish_request_usage(
-                                rec_id,
-                                final_status,
-                                &final_model,
-                                tok_acc,
-                            );
                         });
+
                         let mut resp_builder = Response::builder().status(StatusCode::OK);
                         for (k, v) in out_headers.iter() {
                             resp_builder = resp_builder.header(k, v);
@@ -4404,9 +3707,29 @@ async fn forward_routed(
                             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     }
 
-                    let resp_bytes = match upstream_resp.bytes().await {
+                    let limit = if status_u16 == 200 {
+                        crate::reply::MAX_ANSWER
+                    } else {
+                        1 << 20
+                    };
+                    let resp_bytes = match crate::reply::bytes(upstream_resp, limit).await {
+                        Ok(_) if web_page => Bytes::from_static(
+                            br#"{"error":{"message":"The provider returned a web page at this API endpoint. Check its base URL.","type":"proxy_error"}}"#,
+                        ),
                         Ok(b) => b,
-                        Err(_) => {
+                        Err(crate::reply::Error::TooLarge) if status_u16 != 200 => {
+                            // Keep the status for authentication, cooldown and queue decisions.
+                            Bytes::from_static(
+                                br#"{"error":{"message":"Oversized upstream error."}}"#,
+                            )
+                        }
+                        Err(crate::reply::Error::TooLarge) => {
+                            state.finish_request(rec_id, 502, &sent_model);
+                            return (StatusCode::BAD_GATEWAY, Json(json!({
+                                "error":{"message":"Provider response exceeds 64 MiB. Try a streaming request.","type":"proxy_error"}
+                            }))).into_response();
+                        }
+                        Err(crate::reply::Error::Interrupted) => {
                             // Cut off halfway: an empty "OK" would look like a finished answer.
                             provider_failed = true;
                             state.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -4422,7 +3745,9 @@ async fn forward_routed(
                     };
 
                     if status_u16 == 200 {
-                        state.circuit_breaker.record_success(cand_pid);
+                        if !used_fallback {
+                            state.protocols.remember(&plan);
+                        }
                         state.mark_ttft(rec_id, req_started.elapsed().as_millis() as u64);
 
                         if blocked(&hdr_model, &cfg_snap.blocked_models) {
@@ -4480,22 +3805,40 @@ async fn forward_routed(
                                     StatusCode::BAD_GATEWAY,
                                 );
                             }
+                            if track_inference && streams::failed(&val) {
+                                // Do not wrap an in-band error as a successful empty answer.
+                                state.record_live_model_health(
+                                    &cfg_snap,
+                                    (cand_pid, &sent_model),
+                                    502,
+                                    req_started.elapsed().as_millis() as u64,
+                                    &actual_model,
+                                    false,
+                                );
+                                state.finish_request_usage(rec_id, 502, &actual_model, tok_acc);
+                                return (StatusCode::BAD_GATEWAY, Json(val)).into_response();
+                            }
                             match bridge_mode {
                                 BridgeMode::Chat => {
-                                    let wrapped = chat_json_to_responses_json(&val, &sent_model);
+                                    let mut wrapped =
+                                        chat_json_to_responses_json(&val, &sent_model);
+                                    CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
                                     }
                                 }
                                 BridgeMode::Anthropic => {
-                                    let wrapped =
+                                    let mut wrapped =
                                         anthropic_json_to_responses_json(&val, &sent_model);
+                                    CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
                                     }
                                 }
                                 BridgeMode::Gemini => {
-                                    let wrapped = gemini::answer_to_responses(&val, &sent_model);
+                                    let mut wrapped =
+                                        gemini::answer_to_responses(&val, &sent_model);
+                                    CallShapes::of(&base_body).restore_answer(&mut wrapped);
                                     if let Ok(vec) = serde_json::to_vec(&wrapped) {
                                         final_bytes = Bytes::from(vec);
                                     }
@@ -4506,13 +3849,11 @@ async fn forward_routed(
 
                         if track_inference {
                             state.record_live_model_health(
-                                cand_pid,
-                                &sent_model,
-                                true,
+                                &cfg_snap,
+                                (cand_pid, &sent_model),
                                 200,
                                 req_started.elapsed().as_millis() as u64,
                                 &actual_model,
-                                "",
                                 false,
                             );
                         }
@@ -4533,57 +3874,39 @@ async fn forward_routed(
                     state.total_errors.fetch_add(1, Ordering::Relaxed);
 
                     let err_lower = String::from_utf8_lossy(&resp_bytes).to_lowercase();
-
-                    if !entry.stealth_mode
-                        && track_inference
-                        && clean_sub.eq_ignore_ascii_case("responses")
-                        && !entry.protocol.eq_ignore_ascii_case("responses")
-                        && should_bridge_responses_error(status_u16, &err_lower)
-                    {
-                        let is_claude = sent_model.to_ascii_lowercase().contains("claude");
-                        if bridge_mode == BridgeMode::None {
-                            if is_claude && err_lower.contains("/messages") {
-                                if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
-                                    bridge_mode = BridgeMode::Anthropic;
-                                    req_body = bridged;
-                                    state.mark_route_flags(
-                                        rec_id,
-                                        cand_pid,
-                                        &provider_name,
-                                        is_failover,
-                                        true,
-                                    );
-                                    continue;
-                                }
-                            }
-                            if let Some(bridged) = responses_to_chat_completions(&base_body) {
-                                bridge_mode = BridgeMode::Chat;
-                                req_body = bridged;
-                                state.mark_route_flags(
-                                    rec_id,
+                    if !retried_effort {
+                        let retry = chat_without_unsupported_effort(
+                            bridge_mode,
+                            status_u16,
+                            &err_lower,
+                            &req_body,
+                        )
+                        .or_else(|| {
+                            if thinking.is_some() || bridge_mode == BridgeMode::Chat {
+                                crate::thinking::retry(
                                     cand_pid,
-                                    &provider_name,
-                                    is_failover,
-                                    true,
-                                );
-                                continue;
+                                    &sent_model,
+                                    status_u16,
+                                    &err_lower,
+                                    &req_body,
+                                )
+                            } else {
+                                None
                             }
-                        } else if bridge_mode == BridgeMode::Chat && is_claude {
-                            if let Some(bridged) = responses_to_anthropic_messages(&base_body) {
-                                bridge_mode = BridgeMode::Anthropic;
-                                req_body = bridged;
-                                state.mark_route_flags(
-                                    rec_id,
-                                    cand_pid,
-                                    &provider_name,
-                                    is_failover,
-                                    true,
-                                );
-                                continue;
-                            }
+                        });
+                        if let Some(less) = retry {
+                            retried_effort = true;
+                            req_body = less;
+                            continue;
                         }
                     }
 
+                    if !used_fallback && state.protocols.retry(&mut plan, status_u16, &err_lower) {
+                        // No output was committed. Only retry a different endpoint on
+                        // this provider. The bounded plan never repeats a format.
+                        queue.push_front((cand_idx, cand_pid, Some(plan)));
+                        continue 'routes;
+                    }
                     if track_inference
                         && status_u16 == 400
                         && !stripped_compat
@@ -4695,7 +4018,7 @@ async fn forward_routed(
                         // Some providers allow one request per key at a time. With
                         // another answer still running, wait for it instead of giving up.
                         let key_busy = slot.streams.load(Ordering::Relaxed) > 0;
-                        if !key_busy {
+                        if !key_busy || entry.stealth_mode {
                             rate_429_hits = rate_429_hits.saturating_add(1);
                         }
                         let delay = parse_429_delay_secs(
@@ -4710,14 +4033,27 @@ async fn forward_routed(
                             .map(|k| k.trim())
                             .filter(|k| !k.is_empty() && !bad_keys.contains(*k))
                             .count();
+                        // Every key had its turn, or the only one needs a long pause.
+                        let tried_all = if active_keys > 1 {
+                            rate_429_hits as usize >= active_keys
+                        } else {
+                            rate_429_hits > 1 || delay > SHORT_WAIT_SECS
+                        };
+                        let hand_over = backup_waiting && !key_busy && tried_all;
+                        if hand_over {
+                            if let Ok(mut m) = slot.meta.lock() {
+                                m.cooldown_until = now_secs() + delay;
+                            }
+                        }
                         if is_failover
+                            || hand_over
                             || rate_429_hits > max_429_hits
                             || req_started.elapsed().as_secs() >= 180
                         {
                             break;
                         }
                         if active_keys > 1 {
-                            let key_cd = delay.clamp(5.0, cooldown_sec.max(15.0).min(60.0));
+                            let key_cd = delay.clamp(5.0, cooldown_sec.clamp(15.0, 60.0));
                             if let Ok(mut m) = slot.meta.lock() {
                                 m.cooldown_until = now_secs() + key_cd;
                             }
@@ -4747,9 +4083,9 @@ async fn forward_routed(
                         continue;
                     }
 
-                    if is_failover {
-                        provider_failed = true;
-                        break;
+                    if backup_waiting && protocol::unsupported(status_u16, &err_lower) {
+                        // An endpoint mismatch says nothing about a provider's health.
+                        continue 'routes;
                     }
                     state.finish_request(rec_id, status_u16, "");
                     return (
@@ -4764,7 +4100,7 @@ async fn forward_routed(
                     state.total_errors.fetch_add(1, Ordering::Relaxed);
                     last_status = StatusCode::BAD_GATEWAY;
                     last_body = Bytes::from(
-                        json!({"error": {"message": format!("Upstream transport error: {}", exc), "type": "proxy_error"}})
+                        json!({"error": {"message": format!("Upstream transport error: {}", exc.without_url()), "type": "proxy_error"}})
                             .to_string(),
                     );
                     last_ct = "application/json".to_string();
@@ -4783,7 +4119,9 @@ async fn forward_routed(
             } else {
                 cfg_snap.circuit_failure_threshold
             };
-            if is_failover || err_code != 429 || candidates.len() > 1 {
+            if (is_failover || err_code != 429 || candidates.len() > 1)
+                && AppState::same_target(&cfg_snap, &state.config_snapshot(), cand_pid)
+            {
                 state.circuit_breaker.record_failure(
                     cand_pid,
                     threshold,
@@ -4793,13 +4131,11 @@ async fn forward_routed(
             }
             if is_failover || matches!(err_code, 401 | 403) {
                 state.record_live_model_health(
-                    cand_pid,
-                    &sent_model,
-                    false,
+                    &cfg_snap,
+                    (cand_pid, &sent_model),
                     err_code,
                     req_started.elapsed().as_millis() as u64,
                     "",
-                    &format!("Live proxy failure (HTTP {})", err_code),
                     is_failover,
                 );
             }
@@ -4874,10 +4210,67 @@ mod reasoning_loop_guard_tests {
 mod forwarding_policy_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancellation_reaches_the_provider_through_idle_keepalives() {
+        let (source, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        let body = Body::from_stream(ReceiverStream::new(rx));
+        let (tx, downstream) = mpsc::channel(1);
+        tokio::spawn(async move { keep_alive(body, &tx).await });
+        drop(downstream);
+        tokio::time::timeout(Duration::from_secs(1), source.closed())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn terminal_errors_and_partial_answers_do_not_trigger_empty_sse_retries() {
+        for payload in [
+            "data: {\"type\":\"response.cancelled\"}",
+            "event: error\ndata: {\"message\":\"try later\"}",
+            "data: {\"error\":{\"message\":\"try later\"}}",
+        ] {
+            let peek = inspect_sse_peek(payload);
+            assert!(peek.has_err && peek.has_err_payload, "{payload}");
+        }
+        assert!(inspect_sse_peek("data: {\"type\":\"response.incomplete\"}").has_done);
+    }
+
+    #[test]
+    fn only_the_top_level_transport_option_can_open_sse() {
+        let nested = br#"{"input":{"stream":true},"messages":[{"type":"tool_use","input":{"stream":true}}]}"#;
+        for path in ["responses", "messages", "chat/completions"] {
+            assert!(!extract_request_meta(nested, None, path).1);
+            assert!(
+                !extract_request_meta(br#"{"stream":false,"other":{"stream":true}}"#, None, path).1
+            );
+            assert!(!extract_request_meta(br#"{"stream":"true"}"#, None, path).1);
+            assert!(extract_request_meta(br#"{"stream" : true}"#, None, path).1);
+        }
+        let gemini = "models/test:streamGenerateContent";
+        assert!(!extract_request_meta(nested, None, gemini).1);
+        assert!(extract_request_meta(nested, Some("key=test&alt=sse"), gemini).1);
+        assert!(
+            !extract_request_meta(
+                br#"{"stream":true}"#,
+                Some("alt=sse"),
+                "models/test:generateContent"
+            )
+            .1
+        );
+    }
+
     #[test]
     fn rebuilds_auth_using_only_the_selected_provider() {
         let mut input = HeaderMap::new();
-        for name in ["authorization","x-api-key","x-goog-api-key","cookie","proxy-authorization","chatgpt-account-id"] {
+        for name in [
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "cookie",
+            "proxy-authorization",
+            "x-exo-session",
+            "chatgpt-account-id",
+        ] {
             input.insert(name, HeaderValue::from_static("local-client-only"));
         }
         input.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
@@ -4886,19 +4279,28 @@ mod forwarding_policy_tests {
         assert_eq!(out["user-agent"], "fixture-desktop/1");
         assert!(!out.values().any(|v| v == "local-client-only"));
         input.remove("authorization");
-        assert_eq!(build_upstream_headers(&input, "chosen")["x-api-key"], "chosen");
+        assert_eq!(
+            build_upstream_headers(&input, "chosen")["x-api-key"],
+            "chosen"
+        );
     }
 
     #[test]
     fn explicit_ua_wins_over_compat_and_legacy_headers_for_this_provider_only() {
-        let mut entry: ProviderEntry = serde_json::from_value(json!({"name":"test","base_url":"https://relay.example/v1",
-            "user_agent":"fixture-harness/2", "extra_headers":{"user-agent":"legacy/1"}})).unwrap();
+        let mut entry: ProviderEntry =
+            serde_json::from_value(json!({"name":"test","base_url":"https://relay.example/v1",
+            "user_agent":"fixture-harness/2", "extra_headers":{"user-agent":"legacy/1"}}))
+            .unwrap();
         let mut h = HeaderMap::new();
         h.insert("user-agent", HeaderValue::from_static("fixture-desktop/1"));
         apply_anthropic_compat_headers(&mut h, "test", "messages", &entry.base_url, "test");
         apply_provider_headers(&mut h, &entry, &entry.base_url);
         assert_eq!(h["user-agent"], "fixture-harness/2");
-        assert_eq!(crate::probe::relay_headers(&entry, "https://relay.example/v1/messages", "test", false)["user-agent"], "fixture-harness/2");
+        assert_eq!(
+            crate::probe::relay_headers(&entry, "https://relay.example/v1/messages", "test", false)
+                ["user-agent"],
+            "fixture-harness/2"
+        );
         entry.user_agent.clear();
         apply_provider_headers(&mut h, &entry, &entry.base_url);
         assert_eq!(h["user-agent"], "legacy/1");

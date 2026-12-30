@@ -51,6 +51,25 @@ fn dashboard_url() -> Url {
     Url::parse(&format!("http://{}/_ui", backend_addr())).expect("socket address URL")
 }
 
+fn paired_dashboard_url() -> Url {
+    let mut url = dashboard_url();
+    let preferred = endpoint::preferred();
+    if preferred.ip().is_loopback() {
+        if let Ok(launcher) =
+            std::fs::read_to_string(endpoint::record_path(preferred).with_extension("html"))
+        {
+            let prefix = format!("{}#exo=", url.as_str());
+            if let Some((_, tail)) = launcher.split_once(&prefix) {
+                let code = tail.split('"').next().unwrap_or("");
+                if code.len() == 64 && code.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    url.set_fragment(Some(&format!("exo={code}")));
+                }
+            }
+        }
+    }
+    url
+}
+
 fn backend_healthy() -> bool {
     endpoint::healthy(backend_addr())
 }
@@ -58,7 +77,53 @@ fn backend_healthy() -> bool {
 /// The backend sits next to this executable.
 fn backend_exe() -> Option<PathBuf> {
     let name = format!("exo-switch{}", std::env::consts::EXE_SUFFIX);
-    Some(std::env::current_exe().ok()?.with_file_name(name))
+    let exe = std::env::current_exe().ok()?;
+    let beside = exe.with_file_name(&name);
+    // Started from the source folder: src-tauri/target/<profile>/ here, target/<profile>/ there.
+    let built = || {
+        let (profile, tauri) = (exe.parent()?, exe.parent()?.parent()?.parent()?);
+        let built = tauri
+            .parent()?
+            .join("target")
+            .join(profile.file_name()?)
+            .join(&name);
+        (tauri.file_name()? == "src-tauri" && built.exists()).then_some(built)
+    };
+    if beside.exists() {
+        Some(beside)
+    } else {
+        built().or(Some(beside))
+    }
+}
+
+/// Never close a shell for another install or a backend-only swap. Only the
+/// normal window requests reopening; overlays are short lived.
+fn yield_to_bundle(marker: &std::path::Path, reopen: bool) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(marker) else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.len() != endpoint::REPLACE_UI.len() as u64
+        || !meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(120))
+        || std::fs::read(marker).ok().as_deref() != Some(endpoint::REPLACE_UI)
+    {
+        return false;
+    }
+    !reopen
+        || std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(marker.with_extension("updating.reopen"))
+            .is_ok()
+}
+
+fn replacing_shell(reopen: bool) -> bool {
+    backend_exe()
+        .is_some_and(|exe| yield_to_bundle(&exe.with_file_name("exo-switch.updating"), reopen))
 }
 
 /// The backend's updater writes `exo-switch.updating` (or legacy `.new`) before restarting.
@@ -217,7 +282,7 @@ fn focus(app: &AppHandle) {
 
 fn create_window(app: &AppHandle, healthy: bool, failed: bool) -> tauri::Result<WebviewWindow> {
     let url = if healthy {
-        WebviewUrl::External(dashboard_url())
+        WebviewUrl::External(paired_dashboard_url())
     } else if failed {
         WebviewUrl::App("index.html#stopped".into())
     } else {
@@ -337,7 +402,7 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
                     }
                     granted.insert(addr);
                 }
-                live = window.navigate(dashboard_url()).is_ok();
+                live = window.navigate(paired_dashboard_url()).is_ok();
                 if live {
                     last_version = Some(ver);
                 }
@@ -345,6 +410,10 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
                 last_version = Some(ver);
             }
             continue;
+        }
+        if replacing_shell(true) {
+            window.app_handle().exit(0);
+            return;
         }
         misses += 1;
         if live {
@@ -365,11 +434,11 @@ fn watch(window: WebviewWindow, mut live: bool, mut start_error: bool) {
 
 /// Lower right corner of the main screen, clear of the taskbar.
 fn overlay_position(app: &AppHandle) -> (f64, f64) {
-    let monitor = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()));
+    let monitor = app.primary_monitor().ok().flatten().or_else(|| {
+        app.available_monitors()
+            .ok()
+            .and_then(|mut m| m.drain(..).next())
+    });
     let Some(screen) = monitor else {
         return (0.0, 0.0);
     };
@@ -393,13 +462,16 @@ fn run_overlay(notice: i64) {
         while misses < 3 && began.elapsed() < Duration::from_secs(150) {
             std::thread::sleep(Duration::from_secs(1));
             misses = if backend_healthy() { 0 } else { misses + 1 };
+            if misses > 0 && replacing_shell(false) {
+                std::process::exit(0);
+            }
         }
         std::process::exit(1);
     });
     let built = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![start_backend, set_glass])
         .setup(move |app| {
-            let mut url = dashboard_url();
+            let mut url = paired_dashboard_url();
             let origin = url.origin().ascii_serialization();
             app.add_capability(
                 CapabilityBuilder::new("overlay")
@@ -454,7 +526,7 @@ fn main() {
         .setup(|app| {
             let healthy = backend_healthy();
             // Start the backend first: it is usually ready before the webview is.
-            let failed = !healthy && spawn_backend().is_err();
+            let failed = !healthy && !update_in_progress() && spawn_backend().is_err();
             if healthy {
                 allow_dashboard(app.handle())?;
             }
@@ -482,9 +554,50 @@ fn main() {
         // No usable webview: the dashboard still works in a normal browser.
         Err(e) => {
             eprintln!("exo-switch-ui: {e}");
-            if backend_healthy() || start_backend().is_ok() {
-                open_in_browser(&dashboard_url());
+            if backend_healthy() || (!update_in_progress() && start_backend().is_ok()) {
+                if let Some(url) = endpoint::launcher_url() {
+                    let _ = open::that_detached(url);
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn only_fresh_adjacent_bundles_ask_the_window_to_exit_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "exo-shell-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("exo-switch.updating");
+        let ack = marker.with_extension("updating.reopen");
+        assert!(!yield_to_bundle(&marker, true));
+        std::fs::write(&marker, b"backend").unwrap();
+        assert!(!yield_to_bundle(&marker, true));
+        std::fs::write(&marker, endpoint::REPLACE_UI).unwrap();
+        assert!(yield_to_bundle(&marker, false));
+        assert!(!ack.exists());
+        assert!(yield_to_bundle(&marker, true));
+        assert!(ack.exists());
+        std::fs::remove_file(ack).unwrap();
+        let stale = std::time::SystemTime::now() - Duration::from_secs(180);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert!(!yield_to_bundle(&marker, true));
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

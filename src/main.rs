@@ -4,13 +4,20 @@
 mod agents_md;
 mod aggregation;
 mod anti_luna;
+mod app_plugins;
+mod app_settings;
 mod auth_import;
+mod b3code;
+mod balance;
 mod cc_compat;
 mod changelog;
+mod chats;
+mod codex_tools;
 mod config;
 mod decache;
 mod dubias;
 mod endpoint;
+use reqwest::Url;
 mod external_cache;
 mod features;
 mod geo;
@@ -20,42 +27,46 @@ mod live;
 mod notices;
 mod overlay;
 mod plugins;
+mod presets;
 mod privacy;
 mod probe;
 mod providers;
 mod proxy;
+mod reply;
 #[cfg(test)]
 mod routing_fixture;
 mod session_filter;
+mod shared;
+mod thinking;
 mod threadripper;
 mod tray;
+#[cfg(test)]
+mod ui_tests;
+mod updater;
 mod upgrader;
 mod usage_sync;
 mod wire;
-mod workspace;
-mod updater;
 mod wiring;
+mod workspace;
 
 use crate::anti_luna::is_luna_model;
 use crate::config::{
     base_local_url, codex_backup_path, codex_config_path, is_auto_start_enabled, load_config,
-    normalize_base_url, read_trace_tail, resolve_provider_display_name,
-    resolved_update_repo, save_config, set_auto_start, set_user_env_var, slugify_provider_id,
-    ProviderEntry, ProxyConfig,
-};
-use crate::updater::{
-    check_latest_release, download_and_stage_update, is_valid_repo_slug, ApplyUpdateReq,
-    APP_VERSION,
+    normalize_base_url, read_trace_tail, resolve_provider_display_name, resolved_update_repo,
+    save_config, set_auto_start, slugify_provider_id, ProviderEntry, ProxyConfig,
 };
 use crate::features::{
-    check_provider_balance, clear_env_conflicts, scan_env_conflicts, speedtest_provider_mirrors,
-    verify_model_identity,
+    clear_env_conflicts, scan_env_conflicts, speedtest_provider_mirrors, verify_model_identity,
 };
 use crate::probe::{
-    probe_one_model, scan_provider_catalog, test_provider_models, test_provider_models_for_harness, ProviderProbeState,
+    probe_one_model, scan_provider_catalog, test_provider_models, test_provider_models_for_harness,
 };
 use crate::providers::{builtin_order_index, merge_builtin_providers};
 use crate::proxy::AppState;
+use crate::updater::{
+    check_latest_release, download_and_stage_update, is_valid_repo_slug, ApplyUpdateReq,
+    APP_VERSION, BUILD_NAME,
+};
 use crate::usage_sync::UsageQuery;
 use crate::wiring::{
     restore_codex_backup, wire_claude_code, wire_cli_env, wire_codex, wire_deepseek_harness,
@@ -65,7 +76,7 @@ use crate::wiring::{
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
@@ -85,6 +96,25 @@ const DASHBOARD_FX_JS: &str = include_str!("../ui/fx.js");
 const EXA_HTML: &str = include_str!("../ui/exa.html");
 const EXA_CSS: &str = include_str!("../ui/exa.css");
 const EXA_JS: &str = include_str!("../ui/exa.js");
+const CHATS_JS: &str = include_str!("../ui/chats.js");
+const TOOLS_JS: &str = include_str!("../ui/tools.js");
+const WIRE_MAP_JS: &str = include_str!("../ui/wire-map.js");
+const WIRE_BOARD_JS: &str = include_str!("../ui/wire-board.js");
+const DUBIAS_ASK_JS: &str = include_str!("../ui/dubias-ask.js");
+const EDGE_LIGHT_JS: &str = include_str!("../ui/edge-light.js");
+const TOOL_SCAN_JS: &str = include_str!("../ui/tool-scan.js");
+const SKILL_USE_JS: &str = include_str!("../ui/skill-use.js");
+const WIRE_RULES_JS: &str = include_str!("../ui/wire-rules.js");
+const APP_RAIL_JS: &str = include_str!("../ui/app-rail.js");
+const APP_ICONS: &str = include_str!("../ui/apps.svg");
+const THINKING_JS: &str = include_str!("../ui/thinking.js");
+const BALANCE_JS: &str = include_str!("../ui/balance.js");
+const FINDER_JS: &str = include_str!("../ui/skill-finder.js");
+const APP_PLUGINS_JS: &str = include_str!("../ui/app-plugins.js");
+const PAGES_CSS: &str = include_str!("../ui/pages.css");
+const USAGE_JS: &str = include_str!("../ui/usage.js");
+const SETTINGS_JS: &str = include_str!("../ui/settings.js");
+const USAGE_CSS: &str = include_str!("../ui/usage.css");
 const DUBIAS_JS: &str = include_str!("../ui/dubias.js");
 const DUBIAS_CSS: &str = include_str!("../ui/dubias.css");
 const BRAND_ICONS: &str = include_str!("../ui/brands.svg");
@@ -102,7 +132,16 @@ async fn route_named_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    wire::serve(state, Some(provider_id), subpath, method, uri, headers, body).await
+    wire::serve(
+        state,
+        Some(provider_id),
+        subpath,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn route_default_provider(
@@ -119,32 +158,60 @@ async fn route_default_provider(
 // ---------------------------------------------------------------------------
 // Dashboard UI & SSE Stream
 // ---------------------------------------------------------------------------
-async fn serve_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn serve_dashboard(State(state): State<Arc<AppState>>) -> Response {
+    if state.config_snapshot().mascot_hidden() {
+        guard::page(&DASHBOARD_HTML.replacen("<html ", "<html class=\"no-mascot\" ", 1))
+    } else {
+        guard::page(DASHBOARD_HTML)
+    }
+}
+
+async fn serve_session_js() -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, "no-cache")],
-        Html(if state.config_snapshot().mascot_hidden() {
-            std::borrow::Cow::Owned(DASHBOARD_HTML.replacen("<html ", "<html class=\"no-mascot\" ", 1))
-        } else { std::borrow::Cow::Borrowed(DASHBOARD_HTML) }),
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../ui/session.js"),
     )
 }
 
 async fn serve_fx_css() -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+        ],
         DASHBOARD_FX_CSS,
     )
 }
 
 async fn serve_brand_icons() -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "image/svg+xml")],
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "image/svg+xml"),
+        ],
         BRAND_ICONS,
+    )
+}
+
+async fn serve_app_icons() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "image/svg+xml"),
+        ],
+        APP_ICONS,
     )
 }
 
 async fn serve_fx_js() -> impl IntoResponse {
     (
-        [(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
         DASHBOARD_FX_JS,
     )
 }
@@ -154,11 +221,17 @@ async fn serve_exa(State(state): State<Arc<AppState>>) -> Response {
     if state.config_snapshot().mascot_hidden() {
         return StatusCode::NO_CONTENT.into_response();
     }
-    ([(header::CACHE_CONTROL, "no-cache")], Html(EXA_HTML)).into_response()
+    guard::page(EXA_HTML)
 }
 
 async fn serve_exa_css() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/css; charset=utf-8")], EXA_CSS)
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+        ],
+        EXA_CSS,
+    )
 }
 
 /// Exa's pictures, one per mood.
@@ -174,19 +247,223 @@ async fn serve_exa_pic(Path(name): Path<String>) -> Response {
         "duo_fake.webp" => include_bytes!("../ui/exa/duo_fake.webp"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    ([(header::CACHE_CONTROL, "max-age=86400"), (header::CONTENT_TYPE, "image/webp")], pic).into_response()
+    (
+        [
+            (header::CACHE_CONTROL, "max-age=86400"),
+            (header::CONTENT_TYPE, "image/webp"),
+        ],
+        pic,
+    )
+        .into_response()
 }
 
 async fn serve_exa_js() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/javascript; charset=utf-8")], EXA_JS)
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        EXA_JS,
+    )
+}
+
+async fn serve_chats_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        CHATS_JS,
+    )
+}
+
+async fn serve_tools_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        TOOLS_JS,
+    )
+}
+
+async fn serve_finder_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        FINDER_JS,
+    )
+}
+
+async fn serve_balance_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        BALANCE_JS,
+    )
+}
+async fn serve_thinking_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        THINKING_JS,
+    )
+}
+
+async fn serve_app_rail_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        APP_RAIL_JS,
+    )
+}
+
+async fn serve_wire_rules_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        WIRE_RULES_JS,
+    )
+}
+
+async fn serve_skill_use_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        SKILL_USE_JS,
+    )
+}
+
+async fn serve_tool_scan_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        TOOL_SCAN_JS,
+    )
+}
+
+async fn serve_edge_light_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        EDGE_LIGHT_JS,
+    )
+}
+
+async fn serve_dubias_ask_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        DUBIAS_ASK_JS,
+    )
+}
+
+async fn serve_wire_board_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        WIRE_BOARD_JS,
+    )
+}
+
+async fn serve_wire_map_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        WIRE_MAP_JS,
+    )
+}
+
+async fn serve_app_plugins_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        APP_PLUGINS_JS,
+    )
+}
+
+async fn serve_pages_css() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+        ],
+        PAGES_CSS,
+    )
+}
+
+async fn serve_usage_css() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+        ],
+        USAGE_CSS,
+    )
+}
+
+async fn serve_usage_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        USAGE_JS,
+    )
+}
+
+async fn serve_settings_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        SETTINGS_JS,
+    )
 }
 
 async fn serve_dubias_css() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/css; charset=utf-8")], DUBIAS_CSS)
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+        ],
+        DUBIAS_CSS,
+    )
 }
 
 async fn serve_dubias_js() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_TYPE, "text/javascript; charset=utf-8")], DUBIAS_JS)
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        DUBIAS_JS,
+    )
 }
 
 /// Context window use per tool. Reads session logs, so it runs off the async threads.
@@ -208,7 +485,12 @@ async fn api_changelog(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ChangelogQuery>,
 ) -> Json<Value> {
-    let repo = resolved_update_repo(&state.config_snapshot().update_repo);
+    let cfg = state.config_snapshot();
+    let repo = if q.refresh == Some(1) || cfg.background_updates {
+        resolved_update_repo(&cfg.update_repo)
+    } else {
+        String::new()
+    };
     Json(changelog::changelog(&state.client, &repo, q.refresh == Some(1)).await)
 }
 
@@ -223,6 +505,9 @@ async fn api_locations(
     Query(q): Query<LocationsQuery>,
 ) -> Json<Value> {
     let cfg = state.config_snapshot();
+    if !cfg.location_lookups {
+        return Json(json!({"ok":false,"disabled":true,"servers":[],"you":null}));
+    }
     Json(geo::locations(&state.client, &cfg, q.all == Some(1), q.refresh == Some(1)).await)
 }
 
@@ -303,6 +588,9 @@ async fn api_update_apply(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyUpdateReq>,
 ) -> Json<Value> {
+    if config::sandboxed() {
+        return Json(json!({ "ok": false, "message": "The demo can't update itself." }));
+    }
     let repo = resolved_update_repo(&state.config_snapshot().update_repo);
     match download_and_stage_update(&state, &repo, &req).await {
         Ok(res) => {
@@ -401,22 +689,28 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
     for pid in pids {
         if let Some(entry) = cfg_snap.providers.get(&pid) {
             let session = cfg_snap.sessions.slots(&pid, entry);
-            let keys_count = session.as_ref().map(Vec::len).unwrap_or_else(|| entry.keys.iter().filter(|k| !k.trim().is_empty()).count());
+            let keys_count = session
+                .as_ref()
+                .map(Vec::len)
+                .unwrap_or_else(|| entry.keys.iter().filter(|k| !k.trim().is_empty()).count());
             let probe = probe_snap.get(&pid).cloned().unwrap_or_default();
             provs_out.push(json!({
                 "id": pid,
                 "name": resolve_provider_display_name(&pid, Some(entry)),
                 "sub": entry.sub,
-                "base_url": entry.base_url,
+                "base_url": normalize_base_url(&entry.base_url),
                 "env_key": entry.env_key,
                 "accent": if entry.accent.is_empty() { "#E86A33" } else { &entry.accent },
                 "key_count": keys_count,
                 "session_only": session.is_some(),
+                "session_service": cfg_snap.sessions.service(&pid, entry),
+                "keyless_local": entry.relay_key() == Some(""),
+                "usable": entry.usable(&cfg_snap, &pid),
                 "default_model": entry.default_model,
                 "fallback_model": entry.fallback_model,
-                "extra_headers": entry.extra_headers,
+                "header_count": entry.extra_headers.len(),
                 "protocol": if entry.protocol.is_empty() { "auto" } else { &entry.protocol },
-                "mirror_urls": entry.mirror_urls,
+                "mirror_urls": entry.public_mirrors(),
                 "agents_md_models": entry.model_agents_md.keys().collect::<Vec<_>>(),
                 "user_agent": entry.user_agent,
                 "stealth_mode": entry.stealth_mode,
@@ -432,8 +726,10 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "version": APP_VERSION,
+        "build_name": BUILD_NAME,
         "platform": std::env::consts::OS,
         "local_url": base_local_url(),
+        "window_title": browser_window_title(),
         "enabled": state.enabled.load(Ordering::Relaxed),
         "onboarding_seen": cfg_snap.onboarding_seen,
         "auto_start": is_auto_start_enabled(),
@@ -467,6 +763,13 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
             "external_cache_max_entries": cfg_snap.external_cache_max_entries,
             "update_repo": resolved_update_repo(&cfg_snap.update_repo),
             "notify_luna": cfg_snap.notify_luna,
+            "history_sources": cfg_snap.history_sources,
+            "location_lookups": cfg_snap.location_lookups,
+            "automatic_catalogs": cfg_snap.automatic_catalogs,
+            "test_on_wire": cfg_snap.test_on_wire,
+            "background_updates": cfg_snap.background_updates,
+            "log_proxy_events": cfg_snap.log_proxy_events,
+            "show_balances": cfg_snap.show_balances,
             "blocked_models": cfg_snap.blocked_models,
             "hide_mascot": cfg_snap.hide_mascot,
             "exa_overlay": cfg_snap.exa_overlay,
@@ -484,6 +787,8 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
         "luna_blocks": state.luna_blocks.load(Ordering::Relaxed),
         "model_upgrades": state.model_upgrades.load(Ordering::Relaxed),
         "turns_folded": state.turns_folded.load(Ordering::Relaxed),
+        "text_truncations": state.text_truncations.load(Ordering::Relaxed),
+        "omitted_attachments": state.omitted_attachments.load(Ordering::Relaxed),
         "decrypt_repairs": state.decrypt_repairs.load(Ordering::Relaxed),
         "session_rotations": state.session_rotations.load(Ordering::Relaxed),
         "auto_compactions": state.auto_compactions.load(Ordering::Relaxed),
@@ -501,6 +806,7 @@ async fn api_state(State(state): State<Arc<AppState>>) -> Json<Value> {
         "model_usage": state.model_usage_snapshot(),
         "token_analytics": state.token_analytics_snapshot(),
         "activity": state.activity_snapshot(),
+        "settings_notice": config::settings_notice(),
         "trace": read_trace_tail(80),
     }))
 }
@@ -563,6 +869,13 @@ struct SettingsReq {
     blocked_models: Option<Vec<String>>,
     hide_mascot: Option<bool>,
     notify_luna: Option<bool>,
+    history_sources: Option<std::collections::BTreeSet<String>>,
+    location_lookups: Option<bool>,
+    automatic_catalogs: Option<bool>,
+    test_on_wire: Option<bool>,
+    background_updates: Option<bool>,
+    log_proxy_events: Option<bool>,
+    show_balances: Option<bool>,
     exa_overlay: Option<bool>,
     auto_check: Option<notices::AutoCheck>,
     dubias: Option<dubias::AutoVerify>,
@@ -574,8 +887,15 @@ async fn api_settings(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SettingsReq>,
 ) -> Json<Value> {
-    if req.blocked_models.as_ref().is_some_and(|ids| ids.len() > 128 || ids.iter().any(|id| id.trim().is_empty() || id.len() > 200 || id.chars().any(char::is_control))) {
-        return Json(json!({"ok":false,"message":"Enter at most 128 exact model IDs, up to 200 characters each."}));
+    if req.blocked_models.as_ref().is_some_and(|ids| {
+        ids.len() > 128
+            || ids.iter().any(|id| {
+                id.trim().is_empty() || id.len() > 200 || id.chars().any(char::is_control)
+            })
+    }) {
+        return Json(
+            json!({"ok":false,"message":"Enter at most 128 exact model IDs, up to 200 characters each."}),
+        );
     }
     if let Some(ref repo) = req.update_repo {
         let trimmed = repo.trim();
@@ -587,7 +907,7 @@ async fn api_settings(
         }
     }
     let hide_mascot = req.hide_mascot;
-    state.update_config(|cfg| {
+    if let Err(message) = state.persist_config(|cfg| {
         if let Some(v) = req.cooldown_seconds {
             cfg.cooldown_seconds = v.clamp(5, 600);
         }
@@ -640,10 +960,42 @@ async fn api_settings(
         }
         if let Some(ids) = req.blocked_models {
             cfg.blocked_models = ids.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
-            cfg.blocked_models.sort_unstable(); cfg.blocked_models.dedup();
+            cfg.blocked_models.sort_unstable();
+            cfg.blocked_models.dedup();
         }
-        if let Some(v) = req.hide_mascot { cfg.hide_mascot = v; }
-        if let Some(v) = req.notify_luna { cfg.notify_luna = v; }
+        if let Some(v) = req.hide_mascot {
+            cfg.hide_mascot = v;
+        }
+        if let Some(v) = req.notify_luna {
+            cfg.notify_luna = v;
+        }
+        if let Some(sources) = req.history_sources {
+            if sources
+                .iter()
+                .any(|s| !usage_sync::HISTORY_SOURCES.contains(&s.as_str()))
+            {
+                return Err("Unknown history source.".into());
+            }
+            cfg.history_sources = sources;
+        }
+        if let Some(v) = req.location_lookups {
+            cfg.location_lookups = v;
+        }
+        if let Some(v) = req.automatic_catalogs {
+            cfg.automatic_catalogs = v;
+        }
+        if let Some(v) = req.test_on_wire {
+            cfg.test_on_wire = v;
+        }
+        if let Some(v) = req.background_updates {
+            cfg.background_updates = v;
+        }
+        if let Some(v) = req.log_proxy_events {
+            cfg.log_proxy_events = v;
+        }
+        if let Some(v) = req.show_balances {
+            cfg.show_balances = v;
+        }
         if let Some(v) = req.exa_overlay {
             cfg.exa_overlay = v;
         }
@@ -675,6 +1027,7 @@ async fn api_settings(
             cfg.external_cache_enabled = v;
         }
         if let Some(dir) = req.external_cache_dir {
+            external_cache::validate_namespace(&dir)?;
             cfg.external_cache_dir = dir.trim().to_string();
         }
         if let Some(v) = req.external_cache_ttl_seconds {
@@ -708,8 +1061,10 @@ async fn api_settings(
         if let Some(repo) = req.update_repo {
             cfg.update_repo = repo.trim().to_string();
         }
-        let _ = save_config(cfg);
-    });
+        Ok(())
+    }) {
+        return Json(json!({"ok":false,"message":message}));
+    }
     if hide_mascot == Some(true) {
         // Close an overlay that was already visible when the setting changed.
         overlay::dismiss();
@@ -798,7 +1153,9 @@ async fn api_onboarding_seen(
     // A failed save or restart mid-wizard must not enable mascot overlays.
     let saved = state.update_config(|cfg| {
         let mut next = cfg.clone();
-        if let Some(hide) = hide { next.hide_mascot = hide; }
+        if let Some(hide) = hide {
+            next.hide_mascot = hide;
+        }
         next.onboarding_seen = true;
         save_config(&next)?;
         *cfg = next;
@@ -806,20 +1163,25 @@ async fn api_onboarding_seen(
     });
     match saved {
         Ok(()) => {
-            if hide == Some(true) { overlay::dismiss(); }
+            if hide == Some(true) {
+                overlay::dismiss();
+            }
             Json(json!({"ok":true}))
         }
-        Err(_) => Json(json!({"ok":false,"message":"Could not save setup. Check the ExoProxy directory and try again."})),
+        Err(_) => Json(
+            json!({"ok":false,"message":"Could not save setup. Check the ExoProxy directory and try again."}),
+        ),
     }
 }
 
 async fn api_restore_presets(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let count = state.update_config(|cfg| {
+    match state.persist_config(|cfg| {
         merge_builtin_providers(cfg);
-        let _ = save_config(cfg);
-        cfg.providers.len()
-    });
-    Json(json!({ "ok": true, "count": count }))
+        Ok(cfg.providers.len())
+    }) {
+        Ok(count) => Json(json!({ "ok": true, "count": count })),
+        Err(message) => Json(json!({"ok":false, "message":message})),
+    }
 }
 
 async fn api_breakers_reset(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -838,11 +1200,33 @@ async fn api_usage_analytics(
     Json(res)
 }
 
+/// The same choices as the page, as a file for a spreadsheet.
+async fn api_usage_export(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UsageQuery>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || state.usage_sync.export_csv(&q)).await {
+        Ok(csv) => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"exo-usage.csv\"",
+                ),
+            ],
+            csv,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn api_usage_sync(State(state): State<Arc<AppState>>) -> Json<Value> {
     let st = state.clone();
-    let (files, events, synced_at) = tokio::task::spawn_blocking(move || st.usage_sync.sync_if_needed(true))
-        .await
-        .unwrap_or((0, 0, String::new()));
+    let (files, events, synced_at) =
+        tokio::task::spawn_blocking(move || st.usage_sync.sync_if_needed(true))
+            .await
+            .unwrap_or((0, 0, String::new()));
     Json(json!({
         "ok": true,
         "files_scanned": files,
@@ -851,20 +1235,41 @@ async fn api_usage_sync(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+#[derive(serde::Deserialize)]
+struct PriceReq {
+    model: String,
+    /// Dollars per million tokens. `null` goes back to the built-in price.
+    price: Option<usage_sync::prices::Price>,
+}
+
+async fn api_set_price(Json(req): Json<PriceReq>) -> Response {
+    match usage_sync::prices::set(&req.model, req.price) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_usage_reset(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.reset_usage_stats();
     Json(json!({ "ok": true }))
 }
 
-async fn api_get_provider(
-    State(state): State<Arc<AppState>>,
-    Path(pid): Path<String>,
-) -> Response {
+async fn api_get_provider(State(state): State<Arc<AppState>>, Path(pid): Path<String>) -> Response {
     let cfg = state.config_snapshot();
     if let Some(entry) = cfg.providers.get(&pid) {
-        let mut val = serde_json::to_value(entry).unwrap_or_default();
+        let mut public = entry.clone();
+        public.omit_credentials();
+        let mut val = serde_json::to_value(public).unwrap_or_default();
         if let Some(map) = val.as_object_mut() {
             map.insert("id".to_string(), Value::String(pid));
+            map.remove("keys");
+            map.remove("extra_headers");
+            map.insert("key_count".into(), json!(entry.keys.len()));
+            map.insert("header_count".into(), json!(entry.extra_headers.len()));
         }
         (StatusCode::OK, Json(val)).into_response()
     } else {
@@ -903,6 +1308,8 @@ struct SaveProviderReq {
     stealth_pin_key: Option<bool>,
     #[serde(default)]
     stealth_skip_probes: Option<bool>,
+    #[serde(default)]
+    stealth_protocol_retry: Option<bool>,
 }
 
 fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Option<Vec<String>> {
@@ -932,11 +1339,24 @@ fn parse_string_lines_or_array(val: Option<Value>, normalize_urls: bool) -> Opti
     Some(out)
 }
 
+fn save_error(message: String) -> Response {
+    let status = if message == "Provider not found" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, Json(json!({"ok":false,"message":message}))).into_response()
+}
+
 async fn api_save_provider(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SaveProviderReq>,
 ) -> Response {
-    if req.user_agent.as_ref().is_some_and(|ua| ua.len() > 256 || !ua.bytes().all(|c| c == b' ' || c.is_ascii_graphic())) {
+    if req
+        .user_agent
+        .as_ref()
+        .is_some_and(|ua| ua.len() > 256 || !ua.bytes().all(|c| c == b' ' || c.is_ascii_graphic()))
+    {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"message":"User-Agent must be at most 256 printable ASCII characters, without line breaks."}))).into_response();
     }
     let name = req.name.trim().to_string();
@@ -944,12 +1364,12 @@ async fn api_save_provider(
     if name.is_empty() || base_url.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "message": "Provider name and Base URL are required." })),
+            Json(json!({ "ok": false, "message": "Enter a provider name and an HTTPS URL without credentials, query or fragment. HTTP is allowed only on loopback." })),
         )
             .into_response();
     }
 
-    let keys = parse_string_lines_or_array(req.keys, false).unwrap_or_default();
+    let keys = parse_string_lines_or_array(req.keys, false);
     let mirrors_opt = parse_string_lines_or_array(req.mirror_urls, true);
 
     let mut fallback = req.fallback_model.unwrap_or_default().trim().to_string();
@@ -971,16 +1391,35 @@ async fn api_save_provider(
         None => None,
     };
 
-    let pid = req
+    let edited = req
         .id
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| slugify_provider_id(&name));
+        .map(|s| s.to_string());
+    let is_new = edited.is_none();
+    let pid = edited.unwrap_or_else(|| slugify_provider_id(&name));
+    let taken =
+        format!("You already have a provider named {name}. Edit that one, or choose another name.");
 
-    let env_sync = state.update_config(|cfg| {
+    let saved = state.persist_config(|cfg| {
         let prev = cfg.providers.get(&pid).cloned();
+        let same = prev
+            .as_ref()
+            .filter(|old| normalize_base_url(&old.base_url) == base_url);
+        // Missing means keep on the same destination only. An explicit empty
+        // value clears this field. Never hand a stored credential to a new URL.
+        let keys = keys
+            .or_else(|| same.map(|p| p.keys.clone()))
+            .unwrap_or_default();
+        if same.is_none() {
+            cfg.balance_providers.remove(&pid);
+            cfg.sessions.remove(&pid);
+        }
+        // Saving over it would lose its keys.
+        if is_new && prev.is_some() {
+            return Err(taken.clone());
+        }
         let env_key = req
             .env_key
             .filter(|s| !s.trim().is_empty())
@@ -1002,7 +1441,7 @@ async fn api_save_provider(
             .unwrap_or_default();
         let extra_headers = req
             .extra_headers
-            .or_else(|| prev.as_ref().map(|p| p.extra_headers.clone()))
+            .or_else(|| same.map(|p| p.extra_headers.clone()))
             .unwrap_or_default();
         let protocol_raw = req
             .protocol
@@ -1051,9 +1490,6 @@ async fn api_save_provider(
             .or_else(|| prev.as_ref().map(|p| p.decacher_mode.clone()))
             .unwrap_or_default();
 
-        let primary_key = keys.first().cloned().unwrap_or_default();
-        let env_pair = (env_key.clone(), primary_key, stealth_mode);
-
         cfg.providers.insert(
             pid.clone(),
             ProviderEntry {
@@ -1083,6 +1519,10 @@ async fn api_save_provider(
                     .stealth_pin_key
                     .or_else(|| prev.as_ref().map(|p| p.stealth_pin_key))
                     .unwrap_or(true),
+                stealth_protocol_retry: req
+                    .stealth_protocol_retry
+                    .or_else(|| prev.as_ref().map(|p| p.stealth_protocol_retry))
+                    .unwrap_or(false),
                 stealth_skip_probes: req
                     .stealth_skip_probes
                     .or_else(|| prev.as_ref().map(|p| p.stealth_skip_probes))
@@ -1092,25 +1532,26 @@ async fn api_save_provider(
         if cfg.default_provider.is_empty() {
             cfg.default_provider = pid.clone();
         }
-        let _ = save_config(cfg);
-        env_pair
+        Ok(())
     });
-
-    if !env_sync.0.trim().is_empty() && !env_sync.1.trim().is_empty() {
-        set_user_env_var(&env_sync.0, &env_sync.1);
+    if let Err(message) = saved {
+        if message == taken {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"ok":false,"message":message})),
+            )
+                .into_response();
+        }
+        return save_error(message);
     }
 
-    {
-        let mut map = state.probe_states.lock().unwrap();
-        map.entry(pid.clone())
-            .or_insert_with(ProviderProbeState::default);
+    if state.config_snapshot().automatic_catalogs {
+        let st_clone = state.clone();
+        let pid_clone = pid.clone();
+        tokio::spawn(async move {
+            scan_provider_catalog(st_clone, pid_clone).await;
+        });
     }
-
-    let st_clone = state.clone();
-    let pid_clone = pid.clone();
-    tokio::spawn(async move {
-        scan_provider_catalog(st_clone, pid_clone).await;
-    });
 
     (StatusCode::OK, Json(json!({ "ok": true, "id": pid }))).into_response()
 }
@@ -1173,52 +1614,37 @@ async fn api_delete_provider(
     State(state): State<Arc<AppState>>,
     Path(pid): Path<String>,
 ) -> Response {
-    let removed = state.update_config(|cfg| {
+    let saved = state.persist_config(|cfg| {
         if cfg.providers.remove(&pid).is_none() {
-            return false;
+            return Err("Provider not found".to_string());
         }
         // Imported OAuth/API credentials are session-only. Drop them when the
         // corresponding provider is removed rather than retaining secrets in
         // the backend's in-memory rotation pool.
         cfg.sessions.remove(&pid);
+        cfg.balance_providers.remove(&pid);
         cfg.failover_queue.retain(|x| x != &pid);
         if cfg.default_provider == pid {
             cfg.default_provider = cfg.providers.keys().next().cloned().unwrap_or_default();
         }
-        let _ = save_config(cfg);
-        true
+        Ok(())
     });
-    if !removed {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "message": "Not found" })),
-        )
-            .into_response();
-    }
-    if let Ok(mut m) = state.probe_states.lock() {
-        m.remove(&pid);
+    if let Err(message) = saved {
+        return save_error(message);
     }
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
-async fn api_set_default(
-    State(state): State<Arc<AppState>>,
-    Path(pid): Path<String>,
-) -> Response {
-    let found = state.update_config(|cfg| {
+async fn api_set_default(State(state): State<Arc<AppState>>, Path(pid): Path<String>) -> Response {
+    let saved = state.persist_config(|cfg| {
         if !cfg.providers.contains_key(&pid) {
-            return false;
+            return Err("Provider not found".to_string());
         }
         cfg.default_provider = pid.clone();
-        let _ = save_config(cfg);
-        true
+        Ok(())
     });
-    if !found {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "message": "Provider not found" })),
-        )
-            .into_response();
+    if let Err(message) = saved {
+        return save_error(message);
     }
     (
         StatusCode::OK,
@@ -1230,25 +1656,10 @@ async fn api_set_default(
 // ---------------------------------------------------------------------------
 // Tier 1 & Tier 2 Feature Endpoints (Balance, Speedtest, Identity, Export/Import, Env, AutoStart)
 // ---------------------------------------------------------------------------
-async fn api_balance(State(state): State<Arc<AppState>>, Path(pid): Path<String>) -> Response {
-    let entry = {
-        let cfg = state.config_snapshot();
-        cfg.providers.get(&pid).cloned()
-    };
-    let Some(entry) = entry else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "display": "Not found", "detail": "Provider not found" })),
-        )
-            .into_response();
-    };
-    let res = check_provider_balance(&state.client, &entry).await;
-    (StatusCode::OK, Json(res)).into_response()
-}
-
 #[derive(Deserialize, Default)]
 struct SpeedtestReq {
     promote: Option<bool>,
+    approved_url: Option<String>,
     /// Test a single address instead of the primary and all mirrors.
     only: Option<String>,
 }
@@ -1271,7 +1682,7 @@ async fn api_speedtest(
             .into_response();
     };
     if let Some(url) = &req.only {
-        // Only addresses saved for this provider: the request carries its key.
+        // Latency tests never send credentials. Only test configured addresses.
         if *url != entry.base_url && !entry.mirror_urls.contains(url) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1287,28 +1698,45 @@ async fn api_speedtest(
     let mut promoted: Option<String> = None;
 
     if req.promote.unwrap_or(false) {
-        if let Some(best) = results.iter().find(|r| r.ok) {
-            if !best.is_primary {
-                let best_url = best.url.clone();
-                state.update_config(|cfg| {
-                    if let Some(p) = cfg.providers.get_mut(&pid) {
-                        let old_primary = normalize_base_url(&p.base_url);
-                        p.base_url = best_url.clone();
-                        p.mirror_urls.retain(|u| normalize_base_url(u) != best_url);
-                        if !old_primary.is_empty()
-                            && !p
-                                .mirror_urls
-                                .iter()
-                                .any(|u| normalize_base_url(u) == old_primary)
-                        {
-                            p.mirror_urls.push(old_primary);
-                        }
-                        let _ = save_config(cfg);
-                    }
-                });
-                promoted = Some(best_url);
+        let Some(best) = results
+            .iter()
+            .find(|r| r.ok && !r.is_primary && Some(&r.url) == req.approved_url.as_ref())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({"ok":false,"message":"Choose the exact reachable mirror to authorize."}),
+                ),
+            )
+                .into_response();
+        };
+        let best_url = best.url.clone();
+        if let Err(message) = state.persist_config(|cfg| {
+            if let Some(p) = cfg.providers.get_mut(&pid) {
+                if p.base_url != entry.base_url || !p.public_mirrors().contains(&best_url) {
+                    return Err("Provider changed during speed test. Try again.".into());
+                }
+                let old_primary = normalize_base_url(&p.base_url);
+                p.base_url = best_url.clone();
+                cfg.balance_providers.remove(&pid);
+                cfg.sessions.remove(&pid);
+                p.mirror_urls.retain(|u| normalize_base_url(u) != best_url);
+                if !old_primary.is_empty()
+                    && !p
+                        .mirror_urls
+                        .iter()
+                        .any(|u| normalize_base_url(u) == old_primary)
+                {
+                    p.mirror_urls.push(old_primary);
+                }
+                Ok(())
+            } else {
+                Err("Provider not found".into())
             }
+        }) {
+            return save_error(message);
         }
+        promoted = Some(best_url);
     }
 
     (
@@ -1378,9 +1806,7 @@ async fn api_export(
     let mut cfg = (*state.config_snapshot()).clone();
     if !include_keys {
         for p in cfg.providers.values_mut() {
-            p.keys.clear();
-            // Arbitrary imported custom headers may carry a private token under any name.
-            p.extra_headers.clear();
+            p.omit_credentials();
         }
     }
     Json(json!({
@@ -1392,7 +1818,10 @@ async fn api_export(
 
 #[derive(Deserialize)]
 struct ImportReq {
-    config: ProxyConfig,
+    config: Value,
+    #[serde(default)]
+    preview: bool,
+    revision: Option<u64>,
     #[serde(default = "default_merge_true")]
     merge: bool,
 }
@@ -1401,70 +1830,267 @@ fn default_merge_true() -> bool {
     true
 }
 
-async fn api_import(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ImportReq>,
-) -> Json<Value> {
-    let imported_count = req.config.providers.len();
-    state.update_config(|cfg| {
-        if !req.merge {
-            cfg.providers.clear();
-            cfg.sessions.clear();
-        }
-        for (pid, mut entry) in req.config.providers {
-            entry.base_url = normalize_base_url(&entry.base_url);
-            if entry.base_url.is_empty() {
-                continue;
-            }
-            if is_luna_model(&entry.fallback_model) {
-                entry.fallback_model.clear();
-            }
-            if req.merge && entry.keys.is_empty() {
-                if let Some(existing) = cfg.providers.get(&pid) {
-                    if normalize_base_url(&existing.base_url) == entry.base_url {
-                        entry.keys = existing.keys.clone();
-                    }
-                }
-            }
-            cfg.providers.insert(pid, entry);
-        }
-        cfg.auto_failover = req.config.auto_failover;
-        cfg.strict_model_failover = req.config.strict_model_failover;
-        cfg.circuit_failure_threshold = req.config.circuit_failure_threshold.clamp(1, 20);
-        cfg.circuit_cooldown_seconds = req.config.circuit_cooldown_seconds.clamp(10, 600);
-        cfg.privacy_filter_enabled = req.config.privacy_filter_enabled;
-        cfg.privacy_policy = req.config.privacy_policy;
-        cfg.decacher_enabled = req.config.decacher_enabled;
-        cfg.decacher_mode = req.config.decacher_mode;
-        cfg.plugins = req.config.plugins;
-        cfg.external_cache_enabled = req.config.external_cache_enabled;
-        cfg.external_cache_dir = req.config.external_cache_dir;
-        cfg.external_cache_ttl_seconds = req.config.external_cache_ttl_seconds;
-        cfg.external_cache_max_entries = req.config.external_cache_max_entries;
-        cfg.failover_queue = req
-            .config
-            .failover_queue
+/// Describe the effective changes after validation and permission filtering.
+/// No values, including old keys, custom headers and local paths, cross the API.
+fn import_preview(before: &ProxyConfig, after: &ProxyConfig) -> Value {
+    use std::collections::BTreeSet;
+    fn fields(a: &Value, b: &Value) -> BTreeSet<String> {
+        [a, b]
             .into_iter()
-            .filter(|id| cfg.providers.contains_key(id))
-            .collect();
-        if !req.config.default_provider.is_empty()
-            && cfg.providers.contains_key(&req.config.default_provider)
-        {
-            cfg.default_provider = req.config.default_provider;
-        } else if cfg.default_provider.is_empty() {
-            cfg.default_provider = cfg.providers.keys().next().cloned().unwrap_or_default();
+            .filter_map(Value::as_object)
+            .flat_map(|obj| obj.keys())
+            .filter(|&key| a.get(key) != b.get(key))
+            .cloned()
+            .collect()
+    }
+    let old = json!(before);
+    let new = json!(after);
+    let mut settings = fields(&old, &new);
+    settings.remove("initialized");
+    settings.remove("providers");
+    let mut provider_fields = BTreeSet::new();
+    let (mut added, mut updated, mut removed, mut redirected) = (0, 0, 0, 0);
+    for id in before.providers.keys() {
+        if !after.providers.contains_key(id) {
+            removed += 1;
         }
-        cfg.initialized = true;
-        let _ = save_config(cfg);
+    }
+    for id in after.providers.keys() {
+        if !before.providers.contains_key(id) {
+            added += 1;
+        } else {
+            let changes = fields(&old["providers"][id], &new["providers"][id]);
+            if changes.contains("base_url") {
+                redirected += 1;
+            }
+            if !changes.is_empty() {
+                updated += 1;
+                provider_fields.extend(changes);
+            }
+        }
+    }
+    json!({"added":added, "updated":updated, "removed":removed, "redirected":redirected,
+           "settings":settings, "provider_fields":provider_fields})
+}
+
+async fn api_import(State(state): State<Arc<AppState>>, Json(req): Json<ImportReq>) -> Json<Value> {
+    let refused = |message: String| Json(json!({ "ok": false, "message": message }));
+    let has: std::collections::HashSet<String> = req
+        .config
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut file: ProxyConfig = match serde_json::from_value(req.config) {
+        Ok(file) => file,
+        Err(_) => return refused("This file is not a valid Exo backup.".into()),
+    };
+    let submitted = file.providers.len();
+    for entry in file.providers.values_mut() {
+        entry.base_url = normalize_base_url(&entry.base_url);
+    }
+    file.providers.retain(|pid, entry| {
+        entry.mirror_urls = entry
+            .mirror_urls
+            .iter()
+            .map(|url| normalize_base_url(url))
+            .filter(|url| !url.is_empty())
+            .collect();
+        !entry.base_url.is_empty()
+            && !pid.is_empty()
+            && pid.len() <= 128
+            && !pid
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '%' | '\\'))
     });
-    Json(json!({ "ok": true, "imported": imported_count }))
+    let imported = file.providers.len();
+    if imported == 0 {
+        return refused("This file has no providers with an address.".to_string());
+    }
+    if req.preview {
+        let (before, revision) = {
+            let current = state.cfg.read().unwrap();
+            (
+                Arc::clone(&current),
+                state.config_revision.load(Ordering::Relaxed),
+            )
+        };
+        let mut draft = (*before).clone();
+        merge_import(&mut draft, file, &has, req.merge);
+        return Json(
+            json!({ "ok": true, "revision":revision, "imported":imported,
+            "skipped":submitted-imported, "changes":import_preview(&before, &draft) }),
+        );
+    }
+    if let Err(message) = state.persist_config(|cfg| {
+        if req
+            .revision
+            .is_some_and(|revision| revision != state.config_revision.load(Ordering::Relaxed))
+        {
+            return Err(
+                "Settings changed while you were reviewing this backup. Choose the file again."
+                    .into(),
+            );
+        }
+        merge_import(cfg, file, &has, req.merge);
+        Ok(())
+    }) {
+        return refused(message);
+    }
+    Json(
+        json!({ "ok": true, "imported": imported, "skipped":submitted-imported, "merged":req.merge }),
+    )
+}
+
+/// Takes over the settings the file `has`, and leaves the rest alone.
+fn merge_import(
+    cfg: &mut ProxyConfig,
+    file: ProxyConfig,
+    has: &std::collections::HashSet<String>,
+    merge: bool,
+) {
+    let before = cfg.providers.clone();
+    if !merge {
+        cfg.providers.clear();
+        cfg.sessions.clear();
+    }
+    for (pid, mut entry) in file.providers {
+        if is_luna_model(&entry.fallback_model) {
+            entry.fallback_model.clear();
+        }
+        // Files made for sharing leave out keys and headers. Yours still belong to
+        // this provider as long as its address is the same.
+        let same = before
+            .get(&pid)
+            .filter(|old| normalize_base_url(&old.base_url) == entry.base_url);
+        entry.stealth_protocol_retry = same.is_some_and(|old| old.stealth_protocol_retry);
+        if let Some(old) = same {
+            if entry.keys.is_empty() {
+                entry.keys = old.keys.clone();
+            }
+            if entry.extra_headers.is_empty() {
+                entry.extra_headers = old.extra_headers.clone();
+            }
+        }
+        if same.is_none() {
+            cfg.sessions.remove(&pid);
+            cfg.balance_providers.remove(&pid);
+        }
+        cfg.providers.insert(pid, entry);
+    }
+    let has = |name: &str| has.contains(name);
+    if has("cooldown_seconds") {
+        cfg.cooldown_seconds = file.cooldown_seconds.clamp(5, 600);
+    }
+    if has("turn_limit_max") {
+        cfg.turn_limit_max = file.turn_limit_max.min(500);
+    }
+    if has("turn_limit_keep_recent") {
+        cfg.turn_limit_keep_recent = file.turn_limit_keep_recent.min(200);
+    }
+    if has("max_retries") {
+        cfg.max_retries = file.max_retries.clamp(1, 50);
+    }
+    if has("session_rotate_after") {
+        cfg.session_rotate_after = file.session_rotate_after.min(1000);
+    }
+    if has("wire_via_proxy") {
+        cfg.wire_via_proxy = file.wire_via_proxy;
+    }
+    if has("session_compact_fallback") {
+        cfg.session_compact_fallback = file.session_compact_fallback;
+    }
+    if has("session_filter_mode") {
+        cfg.session_filter_mode = file.session_filter_mode;
+    }
+    if has("blocked_models") {
+        cfg.blocked_models = file.blocked_models;
+    }
+    if has("aggregated_models") {
+        cfg.aggregated_models = file.aggregated_models;
+    }
+    if has("hide_mascot") {
+        cfg.hide_mascot = file.hide_mascot;
+    }
+    if has("notify_luna") {
+        cfg.notify_luna = file.notify_luna;
+    }
+    if has("exa_overlay") {
+        cfg.exa_overlay = file.exa_overlay;
+    }
+    if has("model_upgrader_enabled") {
+        cfg.model_upgrader_enabled = file.model_upgrader_enabled;
+    }
+    if has("model_upgrade_rules") {
+        cfg.model_upgrade_rules = upgrader::sanitize_rules(file.model_upgrade_rules, cfg);
+    }
+    cfg.aggregated_models.retain(|id| {
+        aggregation::parse(id).is_some_and(|(pid, _)| cfg.providers.contains_key(pid))
+    });
+    cfg.auto_check.minutes = cfg.auto_check.minutes.clamp(5, 24 * 60);
+    // A provider id alone isn't permission to send periodic prompts to a
+    // replacement endpoint. Nor should a removed watch turn into "any model".
+    let unchanged = |pid: &str| {
+        before
+            .get(pid)
+            .zip(cfg.providers.get(pid))
+            .is_some_and(|(old, new)| normalize_base_url(&old.base_url) == new.base_url)
+    };
+    cfg.auto_check.providers.retain(|pid| unchanged(pid));
+    cfg.balance_providers
+        .retain(|pid| cfg.providers.contains_key(pid));
+    let explicit_watch = !cfg.dubias.watch.is_empty();
+    cfg.dubias = cfg.dubias.clone().tidy(unchanged);
+    if explicit_watch && cfg.dubias.watch.is_empty() {
+        cfg.dubias.enabled = false;
+    }
+    if has("auto_failover") {
+        cfg.auto_failover = file.auto_failover;
+    }
+    if has("strict_model_failover") {
+        cfg.strict_model_failover = file.strict_model_failover;
+    }
+    if has("circuit_failure_threshold") {
+        cfg.circuit_failure_threshold = file.circuit_failure_threshold.clamp(1, 20);
+    }
+    if has("circuit_cooldown_seconds") {
+        cfg.circuit_cooldown_seconds = file.circuit_cooldown_seconds.clamp(10, 600);
+    }
+    if has("privacy_filter_enabled") {
+        cfg.privacy_filter_enabled = file.privacy_filter_enabled;
+    }
+    if has("decacher_enabled") {
+        cfg.decacher_enabled = file.decacher_enabled;
+    }
+    if has("privacy_policy") {
+        cfg.privacy_policy = file.privacy_policy;
+    }
+    if has("decacher_mode") {
+        cfg.decacher_mode = file.decacher_mode;
+    }
+    if has("external_cache_ttl_seconds") {
+        cfg.external_cache_ttl_seconds = file.external_cache_ttl_seconds.clamp(30, 7 * 24 * 3600);
+    }
+    if has("external_cache_max_entries") {
+        cfg.external_cache_max_entries = file.external_cache_max_entries.clamp(1, 5000);
+    }
+    if has("failover_queue") {
+        cfg.failover_queue = file.failover_queue;
+    }
+    cfg.failover_queue
+        .retain(|id| cfg.providers.contains_key(id));
+    if cfg.providers.contains_key(&file.default_provider) {
+        cfg.default_provider = file.default_provider;
+    } else if !cfg.providers.contains_key(&cfg.default_provider) {
+        cfg.default_provider = cfg.providers.keys().next().cloned().unwrap_or_default();
+    }
+    cfg.initialized = true;
 }
 
 #[derive(Deserialize, Default)]
 struct CcSwitchImportDbReq {
     #[serde(default)]
     path: Option<String>,
-    #[serde(default = "default_merge_true")]
+    #[serde(default)]
     import_usage: bool,
 }
 
@@ -1582,7 +2208,10 @@ fn provider_models_for_wiring(
                 ok_models.push(m.clone());
             } else if res.state == "ratelimit" {
                 rl_models.push(m.clone());
-            } else if !matches!(res.state.as_str(), "fail" | "auth401" | "netfail" | "mismatch") {
+            } else if !matches!(
+                res.state.as_str(),
+                "fail" | "auth401" | "netfail" | "mismatch"
+            ) {
                 fallback_models.push(m.clone());
             }
         } else {
@@ -1627,6 +2256,7 @@ fn harness_display_label(kind: &str) -> &str {
         "codebuddy" => "CodeBuddy",
         "zcode" => "ZCode",
         "qoder" => "Qoder",
+        "b3code" => "b3 code",
         _ => kind,
     }
 }
@@ -1639,12 +2269,15 @@ async fn ensure_models_tested_for_wiring(
     skip_test: bool,
 ) -> Result<Vec<String>, String> {
     let resolved = crate::config::resolve_active_provider(cfg, target_pid);
+    if let Some((pid, entry, _)) = &resolved {
+        wiring::check_wiring(cfg, pid, entry, harness_kind, true)?;
+    }
     let is_stealth = resolved
         .as_ref()
         .and_then(|(pid, _, _)| cfg.providers.get(pid))
         .map(|p| p.stealth_mode && p.stealth_skip_probes)
         .unwrap_or(false);
-    if !skip_test {
+    if !skip_test && cfg.test_on_wire {
         if let Some((pid, _, _)) = resolved.as_ref() {
             if is_stealth {
                 // Stealth mode: never fire synthetic POST "Reply with OK." probes; only fetch GET /v1/models if catalog is empty.
@@ -1699,7 +2332,14 @@ async fn ensure_models_tested_for_wiring(
             .unwrap_or((0, 0, 0, 0));
 
         // Abort activation when ALL matching models failed (never fall back to bundled/all models)
-        if !is_stealth && tested_count > 0 && ok_count == 0 && rl_count == 0 && fail_count > 0 {
+        if cfg.test_on_wire
+            && !skip_test
+            && !is_stealth
+            && tested_count > 0
+            && ok_count == 0
+            && rl_count == 0
+            && fail_count > 0
+        {
             return Err(format!(
                 "All {} {} models on {} failed live testing (0 OK, {} failed). Activation aborted so {} isn't loaded with broken or default models.",
                 fail_count,
@@ -1739,22 +2379,38 @@ async fn api_activate_provider(
     {
         Ok(m) => m,
         Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg })))
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
                 .into_response();
         }
     };
-    let res = state.update_config(|cfg| {
-        let via_proxy = req.via_proxy.unwrap_or(cfg.wire_via_proxy);
-        let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-        wire_codex(
-            cfg,
-            Some(&pid),
-            via_proxy,
-            restart_app,
-            req.model.as_deref(),
-            &available_models,
-        )
-    });
+    let via_proxy = req.via_proxy.unwrap_or(cfg_snap.wire_via_proxy);
+    let restart = req.restart_app.unwrap_or(cfg_snap.restart_codex_on_switch);
+    let res = app_settings::activate_codex(
+        || {
+            wire_codex(
+                &cfg_snap,
+                Some(&pid),
+                via_proxy,
+                req.model.as_deref(),
+                &available_models,
+            )
+        },
+        || {
+            state.persist_config(|cfg| {
+                if cfg.providers.get(&pid).map(|p| &p.base_url)
+                    != cfg_snap.providers.get(&pid).map(|p| &p.base_url)
+                {
+                    return Err("The selected provider changed. Try activating it again.".into());
+                }
+                cfg.default_provider = pid.clone();
+                Ok(())
+            })
+        },
+    );
+    let res = wiring::after_wiring("codex", restart, res);
     if res.is_ok() {
         if let Ok(mut w) = state.codex_watcher.lock() {
             w.invalidate();
@@ -1762,9 +2418,11 @@ async fn api_activate_provider(
     }
     match res {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
-        Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
-        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
@@ -1783,22 +2441,36 @@ async fn api_wire_codex(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg_snap = state.config_snapshot();
-    let available_models = match ensure_models_tested_for_wiring(&state, &cfg_snap, req.provider_id.as_deref(), "codex", req.skip_test.unwrap_or(false)).await {
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
+        &cfg_snap,
+        req.provider_id.as_deref(),
+        "codex",
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
         Ok(m) => m,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
+                .into_response()
+        }
     };
-    let res = state.update_config(|cfg| {
-        let via_proxy = req.via_proxy.unwrap_or(cfg.wire_via_proxy);
-        let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    let via_proxy = req.via_proxy.unwrap_or(cfg_snap.wire_via_proxy);
+    let restart = req.restart_app.unwrap_or(cfg_snap.restart_codex_on_switch);
+    let res = app_settings::apply("codex", || {
         wire_codex(
-            cfg,
+            &cfg_snap,
             req.provider_id.as_deref(),
             via_proxy,
-            restart_app,
             req.model.as_deref(),
             &available_models,
         )
     });
+    let res = wiring::after_wiring("codex", restart, res);
     if res.is_ok() {
         if let Ok(mut w) = state.codex_watcher.lock() {
             w.invalidate();
@@ -1806,14 +2478,16 @@ async fn api_wire_codex(
     }
     match res {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
-        Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
-        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
 async fn api_wire_codex_restore(State(state): State<Arc<AppState>>) -> Response {
-    let res = restore_codex_backup();
+    let res = app_settings::replace("codex", restore_codex_backup);
     if res.is_ok() {
         if let Ok(mut w) = state.codex_watcher.lock() {
             w.invalidate();
@@ -1821,9 +2495,11 @@ async fn api_wire_codex_restore(State(state): State<Arc<AppState>>) -> Response 
     }
     match res {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
-        Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
-        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
@@ -1833,45 +2509,80 @@ async fn api_wire_opencode(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "opencode", req.skip_test.unwrap_or(false)).await {
-        Ok(m) => m,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
-    };
-    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-    match wire_opencode(
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
         &cfg,
         req.provider_id.as_deref(),
-        req.model.as_deref(),
-        restart_app,
-        &available_models,
-    ) {
-        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        "opencode",
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(m) => m,
         Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
+                .into_response()
         }
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    let result = app_settings::apply("opencode", || {
+        wire_opencode(
+            &cfg,
+            req.provider_id.as_deref(),
+            req.model.as_deref(),
+            &available_models,
+        )
+    });
+    let result = wiring::after_wiring("opencode", restart_app, result);
+    match result {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
-async fn api_wire_cli(
-    State(state): State<Arc<AppState>>,
-    body: Option<Json<WireReq>>,
-) -> Response {
+async fn api_wire_cli(State(state): State<Arc<AppState>>, body: Option<Json<WireReq>>) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "cli", req.skip_test.unwrap_or(false)).await {
-        Ok(m) => m,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
-    };
-    match wire_cli_env(
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
         &cfg,
         req.provider_id.as_deref(),
-        req.model.as_deref(),
-        &available_models,
-    ) {
-        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        "cli",
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(m) => m,
         Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
+                .into_response()
         }
+    };
+    let result = app_settings::apply("cli", || {
+        wire_cli_env(
+            &cfg,
+            req.provider_id.as_deref(),
+            req.model.as_deref(),
+            &available_models,
+        )
+    });
+    match result {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
@@ -1881,22 +2592,41 @@ async fn api_wire_claude(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "claude", req.skip_test.unwrap_or(false)).await {
-        Ok(m) => m,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
-    };
-    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-    match wire_claude_code(
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
         &cfg,
         req.provider_id.as_deref(),
-        req.model.as_deref(),
-        restart_app,
-        &available_models,
-    ) {
-        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        "claude",
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(m) => m,
         Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
+                .into_response()
         }
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    let result = app_settings::apply("claude", || {
+        wire_claude_code(
+            &cfg,
+            req.provider_id.as_deref(),
+            req.model.as_deref(),
+            &available_models,
+        )
+    });
+    let result = wiring::after_wiring("claude", restart_app, result);
+    match result {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
@@ -1906,22 +2636,41 @@ async fn api_wire_gemini(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "gemini", req.skip_test.unwrap_or(false)).await {
-        Ok(m) => m,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
-    };
-    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-    match wire_gemini_cli(
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
         &cfg,
         req.provider_id.as_deref(),
-        req.model.as_deref(),
-        restart_app,
-        &available_models,
-    ) {
-        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        "gemini",
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(m) => m,
         Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
+                .into_response()
         }
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    let result = app_settings::apply("gemini", || {
+        wire_gemini_cli(
+            &cfg,
+            req.provider_id.as_deref(),
+            req.model.as_deref(),
+            &available_models,
+        )
+    });
+    let result = wiring::after_wiring("gemini", restart_app, result);
+    match result {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
@@ -1931,22 +2680,41 @@ async fn api_wire_deepseek(
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
     let cfg = state.config_snapshot();
-    let available_models = match ensure_models_tested_for_wiring(&state, &cfg, req.provider_id.as_deref(), "deepseek", req.skip_test.unwrap_or(false)).await {
-        Ok(m) => m,
-        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response(),
-    };
-    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
-    match wire_deepseek_harness(
+    let available_models = match ensure_models_tested_for_wiring(
+        &state,
         &cfg,
         req.provider_id.as_deref(),
-        req.model.as_deref(),
-        restart_app,
-        &available_models,
-    ) {
-        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        "deepseek",
+        req.skip_test.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(m) => m,
         Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
+                .into_response()
         }
+    };
+    let restart_app = req.restart_app.unwrap_or(cfg.restart_codex_on_switch);
+    let result = app_settings::apply("deepseek", || {
+        wire_deepseek_harness(
+            &cfg,
+            req.provider_id.as_deref(),
+            req.model.as_deref(),
+            &available_models,
+        )
+    });
+    let result = wiring::after_wiring("deepseek", restart_app, result);
+    match result {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
@@ -1968,21 +2736,29 @@ async fn api_wire_extra_harness(
     {
         Ok(m) => m,
         Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg })))
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": msg })),
+            )
                 .into_response();
         }
     };
-    match harnesses::wire_extra_harness(
-        &kind,
-        &cfg,
-        req.provider_id.as_deref(),
-        req.model.as_deref(),
-        &available_models,
-    ) {
+    let result = app_settings::apply(&kind, || {
+        harnesses::wire_extra_harness(
+            &kind,
+            &cfg,
+            req.provider_id.as_deref(),
+            req.model.as_deref(),
+            &available_models,
+        )
+    });
+    match result {
         Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))).into_response(),
-        Err(msg) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": msg }))).into_response()
-        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "message": msg })),
+        )
+            .into_response(),
     }
 }
 
@@ -2087,7 +2863,10 @@ async fn api_test_all(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// Prefer `preferred` (default 127.0.0.1:8791) whenever available so wired tools
 /// stay on the canonical address; fall back to `last` or an ephemeral port only
 /// while `preferred` is occupied.
-fn allocate_listener(preferred: SocketAddr, last: Option<SocketAddr>) -> std::io::Result<TcpListener> {
+fn allocate_listener(
+    preferred: SocketAddr,
+    last: Option<SocketAddr>,
+) -> std::io::Result<TcpListener> {
     let mut addrs = vec![preferred];
     if let Some(prev) = last.filter(|a| *a != preferred) {
         addrs.push(prev);
@@ -2136,7 +2915,61 @@ mod port_tests {
     }
 }
 
+// This public identifier is unrelated to management credentials. Only a paired
+// dashboard applies it, so tray reuse cannot select a stale or unpaired window.
+fn browser_window_title() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        format!("Exo Switch [{}]", &id[..12])
+    })
+}
+
+/// Brings up this backend's paired browser dashboard. False if there is none.
+#[cfg(windows)]
+fn show_browser_window() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowExW(
+            parent: *mut c_void,
+            after: *mut c_void,
+            class: *const u16,
+            title: *const u16,
+        ) -> *mut c_void;
+        fn IsWindowVisible(window: *mut c_void) -> i32;
+        fn IsIconic(window: *mut c_void) -> i32;
+        fn ShowWindow(window: *mut c_void, how: i32) -> i32;
+        fn SetForegroundWindow(window: *mut c_void) -> i32;
+    }
+    const SW_RESTORE: i32 = 9;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // Only an app window has the page's title alone. A tab adds the browser's name.
+    let (class, title) = (wide("Chrome_WidgetWin_1"), wide(browser_window_title()));
+    let mut window = std::ptr::null_mut();
+    // SAFETY: both strings end in a zero, and every handle comes from the system.
+    unsafe {
+        loop {
+            window = FindWindowExW(std::ptr::null_mut(), window, class.as_ptr(), title.as_ptr());
+            if window.is_null() {
+                return false;
+            }
+            if IsWindowVisible(window) != 0 {
+                break;
+            }
+        }
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        }
+        SetForegroundWindow(window);
+    }
+    true
+}
+
 pub(crate) fn launch_app_window() {
+    if crate::config::sandboxed() {
+        return;
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
@@ -2172,10 +3005,21 @@ pub(crate) fn launch_app_window() {
         }
     }
 
-    let url = format!("{}/_ui", base_local_url());
+    let Some(url) = endpoint::launcher_url() else {
+        return;
+    };
 
     #[cfg(windows)]
     {
+        static ASKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        // A new backend has a new pairing session. Its first launch must
+        // deliver the private launcher even if an old dashboard is still open.
+        if asked.is_some_and(|at| at.elapsed() < Duration::from_secs(8))
+            || (asked.is_some() && show_browser_window())
+        {
+            return;
+        }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let app_arg = format!("--app={}", url);
@@ -2206,6 +3050,7 @@ pub(crate) fn launch_app_window() {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             if launched.is_ok() {
+                *asked = Some(std::time::Instant::now());
                 return;
             }
         }
@@ -2302,83 +3147,15 @@ async fn shutdown_signal(notify: Arc<tokio::sync::Notify>) {
     }
 }
 
-/// 2 worker threads keep idle stack RAM minimal (~5-8 MB) while handling full localhost concurrency.
-#[tokio::main(worker_threads = 2)]
-async fn main() {
-    std::panic::set_hook(Box::new(|info| {
-        crate::config::trace_line(&format!("PANIC           | {}", info));
-    }));
-    let headless = std::env::args().any(|a| a == "--headless" || a == "--background");
-
-    let preferred = endpoint::preferred();
-    let record = endpoint::record_path(preferred);
-    std::fs::create_dir_all(record.parent().unwrap()).expect("create proxy discovery directory");
-    let instance = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
-        .open(record.with_extension("lock")).expect("open proxy instance lock");
-    match instance.try_lock() {
-        Ok(()) => (),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            if !headless {
-                for _ in 0..30 {
-                    let addr = endpoint::remembered(preferred).unwrap_or(preferred);
-                    if endpoint::healthy(addr) { config::set_active_addr(addr); launch_app_window(); break; }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            return;
-        }
-        Err(e) => panic!("proxy instance lock: {e}"),
-    }
-    let previous = endpoint::remembered(preferred);
-    let reserved = allocate_listener(preferred, previous).expect("allocate proxy listener");
-    let active = reserved.local_addr().expect("bound proxy address");
-    config::set_active_addr(active);
-    config::atomic_write_file(&record, active.port().to_string().as_bytes()).expect("publish proxy port");
-    updater::clear_updating_marker();
-    if active != preferred { config::trace_line(&format!("LISTEN          | preferred={preferred} | active={active}")); }
-    reserved.set_nonblocking(true).expect("configure proxy listener");
-    let listener = tokio::net::TcpListener::from_std(reserved).expect("use reserved proxy listener");
-    let cfg = load_config();
-    let state = AppState::new(cfg);
-    notices::start(state.clone());
-    dubias::start(state.clone());
-
-    // Debounced background usage stats persistence (zero disk I/O on the proxy hot path)
-    {
-        let st_flush = state.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(12));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                st_flush.flush_usage_stats();
-            }
-        });
-    }
-
-    // Light startup: scan only the currently active Codex provider (keeps launch fast & quiet)
-    {
-        let st_boot = state.clone();
-        tokio::spawn(async move {
-            let active_pid = {
-                let cfg_snap = st_boot.config_snapshot();
-                let mut w = st_boot.codex_watcher.lock().unwrap();
-                w.read_codex_provider(&cfg_snap)
-                    .0
-                    .unwrap_or_else(|| cfg_snap.default_provider.clone())
-            };
-            if !active_pid.is_empty() {
-                scan_provider_catalog(st_boot, active_pid).await;
-            }
-        });
-    }
-
-    let app = Router::new()
+/// Everything Exo answers: its own page, its settings and the proxy.
+fn app_router(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/", get(serve_dashboard))
         .route("/_ui", get(serve_dashboard))
         .route("/_ui/fx.css", get(serve_fx_css))
+        .route("/_ui/session.js", get(serve_session_js))
         .route("/_ui/fx.js", get(serve_fx_js))
+        .route("/_ui/presets.json", get(presets::list))
         .route("/_ui/brands.svg", get(serve_brand_icons))
         .route("/_ui/exa", get(serve_exa))
         .route("/_ui/exa.css", get(serve_exa_css))
@@ -2392,13 +3169,31 @@ async fn main() {
         .route("/_api/notices/open", post(api_notice_open))
         .route("/_api/notices/say", post(api_notice_say))
         .merge(dubias::routes())
+        .route("/_ui/chats.js", get(serve_chats_js))
+        .route("/_ui/tools.js", get(serve_tools_js))
+        .route("/_ui/skill-finder.js", get(serve_finder_js))
+        .route("/_ui/wire-map.js", get(serve_wire_map_js))
+        .route("/_ui/wire-board.js", get(serve_wire_board_js))
+        .route("/_ui/dubias-ask.js", get(serve_dubias_ask_js))
+        .route("/_ui/edge-light.js", get(serve_edge_light_js))
+        .route("/_ui/tool-scan.js", get(serve_tool_scan_js))
+        .route("/_ui/skill-use.js", get(serve_skill_use_js))
+        .route("/_ui/wire-rules.js", get(serve_wire_rules_js))
+        .route("/_ui/app-rail.js", get(serve_app_rail_js))
+        .route("/_ui/apps.svg", get(serve_app_icons))
+        .route("/_ui/thinking.js", get(serve_thinking_js))
+        .route("/_ui/balance.js", get(serve_balance_js))
+        .route("/_ui/app-plugins.js", get(serve_app_plugins_js))
+        .route("/_ui/pages.css", get(serve_pages_css))
+        .route("/_ui/usage.js", get(serve_usage_js))
+        .route("/_ui/settings.js", get(serve_settings_js))
+        .route("/_ui/usage.css", get(serve_usage_css))
         .route("/_ui/dubias.js", get(serve_dubias_js))
         .route("/_ui/dubias.css", get(serve_dubias_css))
         .route("/_api/locations", get(api_locations))
         .route("/_api/changelog", get(api_changelog))
         .route("/favicon.ico", get(serve_favicon))
         .route("/icon.png", get(serve_icon_png))
-        .route("/_api/health", get(api_health))
         .route("/_api/update/check", get(api_update_check))
         .route("/_api/update/apply", post(api_update_apply))
         .route("/_api/events", get(api_events))
@@ -2414,7 +3209,9 @@ async fn main() {
         .route("/_api/breakers/reset", post(api_breakers_reset))
         .route("/_api/usage/reset", post(api_usage_reset))
         .route("/_api/usage-analytics", get(api_usage_analytics))
+        .route("/_api/usage-export", get(api_usage_export))
         .route("/_api/usage-sync", post(api_usage_sync))
+        .route("/_api/usage-prices", post(api_set_price))
         .route("/_api/provider", post(api_save_provider))
         .route(
             "/_api/provider/:pid",
@@ -2423,7 +3220,8 @@ async fn main() {
         .route("/_api/provider/:pid/agents-md", post(api_set_agents_md))
         .route("/_api/default/:pid", post(api_set_default))
         .route("/_api/activate/:pid", post(api_activate_provider))
-        .route("/_api/balance/:pid", post(api_balance))
+        .route("/_api/balance/:pid", post(balance::one))
+        .route("/_api/balances", get(balance::list))
         .route("/_api/speedtest/:pid", post(api_speedtest))
         .route("/_api/verify-identity/:pid", post(api_verify_identity))
         .route("/_api/export", get(api_export))
@@ -2432,11 +3230,21 @@ async fn main() {
         .route("/_api/plugins", get(plugins::api_list))
         .route("/_api/cache/status", get(external_cache::api_status))
         .route("/_api/cc-switch/import-db", post(api_cc_switch_import_db))
-        .route("/_api/cc-switch/import-json", post(api_cc_switch_import_json))
+        .route(
+            "/_api/cc-switch/import-json",
+            post(api_cc_switch_import_json),
+        )
         .route("/_api/cc-switch/export", get(api_cc_switch_export))
         .route("/_api/env-conflicts", get(api_env_conflicts))
         .route("/_api/env-conflicts/clear", post(api_clear_env_conflicts))
         .route("/_api/autostart", post(api_autostart))
+        .route("/_api/app-settings", get(app_settings::list))
+        .route(
+            "/_api/app-settings/:app/models",
+            post(app_settings::set_models),
+        )
+        .route("/_api/app-settings/:app/undo", post(app_settings::undo))
+        .route("/_api/app-settings/:app/remove", post(app_settings::remove))
         .route("/_api/wire/codex", post(api_wire_codex))
         .route("/_api/wire/codex/restore", post(api_wire_codex_restore))
         .route("/_api/wire/opencode", post(api_wire_opencode))
@@ -2461,16 +3269,125 @@ async fn main() {
                 .route("/_api/plugins/action", post(plugins::api_action))
                 .route("/_api/cache/clear", post(external_cache::api_clear))
                 .route("/_api/aggregation/catalog", post(aggregation::save))
+                .route("/_api/chats/list", post(chats::list))
+                .route("/_api/chats/read", post(chats::read))
+                .route("/_api/chats/skills", post(chats::skills))
+                .route("/_api/chats/save", post(chats::save))
+                .route("/_api/chats/open", post(chats::open))
+                .route("/_api/shared/list", post(shared::list))
+                .route("/_api/shared/rules", post(shared::list_rules))
+                .route("/_api/shared/skills", post(shared::list_skills))
+                .route("/_api/shared/scan", post(shared::scan_computer))
+                .route("/_api/shared/change", post(shared::change))
+                .route("/_api/skill-finder/list", post(shared::list_finder))
+                .route("/_api/skill-finder/change", post(shared::change_finder))
+                .route("/_api/app-plugins/list", post(app_plugins::list))
+                .route("/_api/app-plugins/change", post(app_plugins::change))
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
                 .layer(axum::middleware::from_fn(guard::local_editor)),
         )
+        .route_layer(axum::middleware::from_fn(guard::management))
+        .route("/_api/health", get(api_health))
         .route("/p/:provider_id/v1beta/*subpath", any(route_named_provider))
         .route("/p/:provider_id/v1/*subpath", any(route_named_provider))
+        .route("/p/:provider_id/b3code/v1/*subpath", any(b3code::route))
         .route("/v1beta/*subpath", any(route_default_provider))
         .route("/v1/*subpath", any(route_default_provider))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(axum::middleware::from_fn(guard::only_local))
-        .with_state(state.clone());
+        .with_state(state)
+}
+
+/// 2 worker threads keep idle stack RAM minimal (~5-8 MB) while handling full localhost concurrency.
+#[tokio::main(worker_threads = 2)]
+async fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        crate::config::trace_line(&format!("PANIC           | {}", info));
+    }));
+    let headless = std::env::args().any(|a| a == "--headless" || a == "--background");
+
+    let preferred = endpoint::preferred();
+    let record = endpoint::record_path(preferred);
+    std::fs::create_dir_all(record.parent().unwrap()).expect("create proxy discovery directory");
+    let instance = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(record.with_extension("lock"))
+        .expect("open proxy instance lock");
+    match instance.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if !headless {
+                for _ in 0..30 {
+                    let addr = endpoint::remembered(preferred).unwrap_or(preferred);
+                    if endpoint::healthy(addr) {
+                        config::set_active_addr(addr);
+                        launch_app_window();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            return;
+        }
+        Err(e) => panic!("proxy instance lock: {e}"),
+    }
+    let previous = endpoint::remembered(preferred);
+    let reserved = allocate_listener(preferred, previous).expect("allocate proxy listener");
+    let active = reserved.local_addr().expect("bound proxy address");
+    config::set_active_addr(active);
+    guard::write_launcher(&record, active).expect("publish private dashboard launcher");
+    config::atomic_write_file(&record, active.port().to_string().as_bytes())
+        .expect("publish proxy port");
+    updater::clear_updating_marker();
+    if active != preferred {
+        config::trace_line(&format!(
+            "LISTEN          | preferred={preferred} | active={active}"
+        ));
+    }
+    reserved
+        .set_nonblocking(true)
+        .expect("configure proxy listener");
+    let listener =
+        tokio::net::TcpListener::from_std(reserved).expect("use reserved proxy listener");
+    let cfg = load_config();
+    let state = AppState::new(cfg);
+    notices::start(state.clone());
+    dubias::start(state.clone());
+
+    // Debounced background usage stats persistence (zero disk I/O on the proxy hot path)
+    {
+        let st_flush = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(12));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                st_flush.flush_usage_stats();
+            }
+        });
+    }
+
+    // Startup should never contact an upstream without the local user's consent.
+    if state.config_snapshot().automatic_catalogs {
+        let st_boot = state.clone();
+        tokio::spawn(async move {
+            let active_pid = {
+                let cfg_snap = st_boot.config_snapshot();
+                let mut w = st_boot.codex_watcher.lock().unwrap();
+                w.read_codex_provider(&cfg_snap)
+                    .0
+                    .unwrap_or_else(|| cfg_snap.default_provider.clone())
+            };
+            if !active_pid.is_empty() {
+                scan_provider_catalog(st_boot, active_pid).await;
+            }
+        });
+    }
+
+    let app = app_router(state.clone());
 
     let shutdown_notify = state.shutdown.clone();
     tray::spawn_tray(state.clone(), shutdown_notify.clone());
@@ -2488,4 +3405,12 @@ async fn main() {
         .expect("serve exo-switch");
 
     state.flush_usage_stats();
+    if active.ip().is_loopback() {
+        let _ = std::fs::remove_file(record.with_extension("html"));
+    }
 }
+
+#[cfg(test)]
+mod demo;
+#[cfg(test)]
+mod settings_api_tests;

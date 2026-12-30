@@ -2,13 +2,11 @@ use crate::config::{normalize_base_url, ProviderEntry};
 use crate::proxy::{apply_provider_headers, AppState};
 use crate::wiring::read_codex_root_value;
 use chrono::Local;
-use futures_util::StreamExt;
-use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -59,52 +57,20 @@ fn is_cancelled(state: &AppState, pid: &str, run_id: u64) -> bool {
             return true;
         }
     }
-    if run_id > 0 {
-        if state.batch_cancel.load(Ordering::Relaxed)
-            || state.batch_id.load(Ordering::Relaxed) != run_id
-        {
-            return true;
-        }
-    }
-    false
+    run_id > 0
+        && (state.batch_cancel.load(Ordering::Relaxed)
+            || state.batch_id.load(Ordering::Relaxed) != run_id)
 }
 
-fn extract_error_snippet(body: &str, fallback: &str) -> String {
-    let trimmed = body.trim();
-    if !trimmed.is_empty() {
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(m) = v
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-            {
-                return collapse_ws(m);
-            }
-            if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
-                return collapse_ws(m);
-            }
-        }
-        static TAG_RE: OnceLock<Regex> = OnceLock::new();
-        let re = TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
-        let flat = collapse_ws(&re.replace_all(trimmed, " "));
-        if !flat.is_empty() {
-            // Safe UTF-8 char-boundary truncation (prevents panic on CJK/multibyte error bodies)
-            if flat.chars().count() > 180 {
-                let prefix: String = flat.chars().take(180).collect();
-                return format!("{}...", prefix);
-            }
-            return flat;
-        }
+fn diagnostic(code: u16) -> &'static str {
+    match code {
+        401 | 403 => "Check credentials and model access.",
+        402 => "Check the account balance.",
+        404 | 405 | 415 => "Check the provider address, protocol and model.",
+        429 => "Try again after the rate limit resets.",
+        500..=599 => "The provider is unavailable.",
+        _ => "The provider rejected the request.",
     }
-    if !fallback.trim().is_empty() {
-        fallback.trim().to_string()
-    } else {
-        "Unknown error".to_string()
-    }
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn parse_sorted_models(body: &str) -> Vec<String> {
@@ -112,6 +78,9 @@ fn parse_sorted_models(body: &str) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
 
     if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if crate::proxy::streams::failed(&val) {
+            return raw_list;
+        }
         let items = val
             .get("data")
             .and_then(|v| v.as_array())
@@ -128,19 +97,6 @@ fn parse_sorted_models(body: &str) -> Vec<String> {
                     if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
                         raw_list.push(clean.to_string());
                     }
-                }
-            }
-        }
-    }
-
-    if raw_list.is_empty() {
-        static ID_RE: OnceLock<Regex> = OnceLock::new();
-        let re = ID_RE.get_or_init(|| Regex::new(r#""id"\s*:\s*"([^"]+)""#).unwrap());
-        for caps in re.captures_iter(body) {
-            if let Some(m) = caps.get(1) {
-                let clean = m.as_str().trim();
-                if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
-                    raw_list.push(clean.to_string());
                 }
             }
         }
@@ -230,6 +186,7 @@ fn fallback_candidates(preferred: &str) -> Vec<String> {
 
 struct RelayRes {
     ok: bool,
+    unsupported_endpoint: bool,
     code: u16,
     body: String,
     ms: u64,
@@ -246,10 +203,8 @@ pub(crate) fn relay_headers(
     let mut hdrs = reqwest::header::HeaderMap::new();
     let bl = entry.base_url.to_ascii_lowercase();
     let ul = url.to_ascii_lowercase();
-    let is_anth = entry.protocol.eq_ignore_ascii_case("anthropic")
-        || ul.ends_with("/messages")
-        || bl.contains("anthropic.com")
-        || bl.contains("routixai");
+    let is_anth = ul.ends_with("/messages")
+        || (ul.ends_with("/models") && crate::wire::native_path("messages", entry));
 
     hdrs.insert(
         reqwest::header::ACCEPT,
@@ -264,8 +219,10 @@ pub(crate) fn relay_headers(
         reqwest::header::HeaderValue::from_static("application/json"),
     );
     if crate::wire::native_path("models", entry) {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(api_key) {
-            hdrs.insert("x-goog-api-key", value);
+        if !api_key.is_empty() {
+            if let Ok(value) = reqwest::header::HeaderValue::from_str(api_key) {
+                hdrs.insert("x-goog-api-key", value);
+            }
         }
         apply_provider_headers(&mut hdrs, entry, &entry.base_url);
         return hdrs;
@@ -292,8 +249,10 @@ pub(crate) fn relay_headers(
         if let Ok(uv) = reqwest::header::HeaderValue::from_str(&crate::proxy::last_codex_ua()) {
             hdrs.insert(reqwest::header::USER_AGENT, uv);
         }
-        if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
-            hdrs.insert(reqwest::header::AUTHORIZATION, av);
+        if !api_key.is_empty() {
+            if let Ok(av) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", api_key)) {
+                hdrs.insert(reqwest::header::AUTHORIZATION, av);
+            }
         }
         hdrs.insert(
             reqwest::header::HeaderName::from_static("originator"),
@@ -312,13 +271,18 @@ async fn invoke_relay_request(
     client: &reqwest::Client,
     entry: &ProviderEntry,
     url: &str,
-    method: reqwest::Method,
     api_key: &str,
     body_json: Option<String>,
-    timeout_secs: u64,
     stream_mode: bool,
     retries: usize,
 ) -> RelayRes {
+    // Only catalog requests have no body. Keep timeout and headers in
+    // sync with the request instead of supplying them at each call site.
+    let (method, timeout_secs) = if body_json.is_some() {
+        (reqwest::Method::POST, 15)
+    } else {
+        (reqwest::Method::GET, 8)
+    };
     let mut attempt = 0;
     loop {
         let t0 = Instant::now();
@@ -340,58 +304,106 @@ async fn invoke_relay_request(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let ok = resp.status().is_success();
-                let body = if stream_mode && ok {
-                    let mut acc = String::new();
-                    let mut stream = resp.bytes_stream();
-                    while let Some(chunk_res) = stream.next().await {
-                        if let Ok(chunk) = chunk_res {
-                            acc.push_str(&String::from_utf8_lossy(&chunk));
-                            if acc.contains("response.output_text.delta")
-                                || acc.contains("response.completed")
-                                || acc.contains("response.done")
-                                || acc.contains("response.failed")
-                                || acc.contains("\"type\":\"error\"")
-                                || acc.contains("\"type\": \"error\"")
-                                || acc.contains("data: [DONE]")
-                                || acc.len() >= 32768
-                            {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    acc
+                let mut unsupported_endpoint = false;
+                let body = if !ok {
+                    // Inspect the provider's explanation only for negotiation.
+                    // Error text may echo credentials; don't return or log it.
+                    let detail = if matches!(code, 400 | 403 | 404) {
+                        crate::reply::text(resp, 64 << 10).await.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    unsupported_endpoint =
+                        crate::proxy::unsupported_endpoint(code, &detail.to_ascii_lowercase());
+                    Err(diagnostic(code))
                 } else {
-                    resp.text().await.unwrap_or_default()
+                    // A text delta isn't proof of completion. Probes request a
+                    // short answer, so read its terminal event within the same
+                    // timeout and byte budget, even if the server forces SSE.
+                    let limit = if body_json.is_some() {
+                        256 << 10
+                    } else {
+                        4 << 20
+                    };
+                    crate::reply::text(resp, limit).await
                 };
                 RelayRes {
-                    ok,
+                    unsupported_endpoint,
+                    ok: ok && body.is_ok(),
                     code,
-                    body,
+                    error: body.as_ref().err().copied().unwrap_or("").into(),
+                    body: body.unwrap_or_default(),
                     ms: t0.elapsed().as_millis() as u64,
-                    error: if ok {
-                        String::new()
-                    } else {
-                        format!("HTTP {}", code)
-                    },
                 }
             }
             Err(e) => RelayRes {
                 ok: false,
+                unsupported_endpoint: false,
                 code: 0,
                 body: String::new(),
                 ms: t0.elapsed().as_millis() as u64,
-                error: e.to_string(),
+                error: e.without_url().to_string(),
             },
         };
 
-        if res.ok || attempt >= retries || !matches!(res.code, 502 | 503 | 504) {
+        if res.ok || attempt >= retries || !matches!(res.code, 502..=504) {
             return res;
         }
         attempt += 1;
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
+}
+
+/// A catalog or an HTTP 200 error is not a successful model probe. Model
+/// identity is optional, but there must be an actual inference result.
+fn probe_answer(body: &str) -> Result<Option<String>, &'static str> {
+    use crate::anti_luna::extract_model_from_value;
+    use crate::proxy::streams::{failed, Meter};
+    let is_answer = |v: &Value| {
+        ["choices", "candidates", "content", "output"]
+            .iter()
+            .any(|key| v[*key].as_array().is_some_and(|a| !a.is_empty()))
+            || v["output_text"].is_string()
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if failed(&v) {
+            return Err("The provider returned an API error.");
+        }
+        if !is_answer(&v) {
+            return Err("No inference result in the provider reply.");
+        }
+        return Ok(extract_model_from_value(&v));
+    }
+    let mut meter = Meter::default();
+    meter.push(body.as_bytes());
+    if meter.status(false) != 200 {
+        return Err("The provider stream failed or stopped before completion.");
+    }
+    let mut served = None;
+    let mut output = false;
+    for data in body
+        .lines()
+        .filter_map(crate::wire::data_of)
+        .filter(|s| *s != "[DONE]")
+    {
+        let value: Value = serde_json::from_str(data).map_err(|_| "Malformed provider event.")?;
+        if served.is_none() {
+            served = extract_model_from_value(&value);
+        }
+        output |= is_answer(&value)
+            || is_answer(&value["response"])
+            || matches!(
+                value["type"].as_str(),
+                Some(
+                    "response.output_text.delta"
+                        | "response.output_item.done"
+                        | "content_block_delta"
+                )
+            );
+    }
+    output
+        .then_some(served)
+        .ok_or("No inference result in the provider stream.")
 }
 
 pub async fn test_single_model_raw(
@@ -403,16 +415,9 @@ pub async fn test_single_model_raw(
     let m = model_name.trim().to_string();
     let base = normalize_base_url(&entry.base_url);
     let base_clean = base.trim_end_matches('/');
-    let base_l = base_clean.to_ascii_lowercase();
     let m_l = m.to_ascii_lowercase();
-
-    let prefer_anthropic = entry.protocol.eq_ignore_ascii_case("anthropic")
-        || base_l.contains("anthropic.com")
-        || base_l.contains("routixai");
-    let prefer_chat = !prefer_anthropic
-        && (entry.protocol.eq_ignore_ascii_case("chat_completions")
-            || base_l.contains("deepseek.com"));
-
+    let prefer_anthropic = crate::wire::native_path("messages", entry);
+    let prefer_chat = crate::wire::native_path("chat/completions", entry);
     let anth_url = format!("{}/messages", base_clean);
     let anth_payload = json!({
         "model": m,
@@ -436,14 +441,12 @@ pub async fn test_single_model_raw(
             client,
             entry,
             &crate::wire::gemini::generate_url(base_clean, &m, false),
-            reqwest::Method::POST,
             api_key,
             Some(
                 json!({"contents":[{"parts":[{"text":"Reply with OK."}]}],
             "generationConfig":{"maxOutputTokens":16}})
                 .to_string(),
             ),
-            15,
             false,
             1,
         )
@@ -453,10 +456,8 @@ pub async fn test_single_model_raw(
             client,
             entry,
             &anth_url,
-            reqwest::Method::POST,
             api_key,
             Some(anth_payload.clone()),
-            15,
             false,
             1,
         )
@@ -466,10 +467,8 @@ pub async fn test_single_model_raw(
             client,
             entry,
             &chat_url,
-            reqwest::Method::POST,
             api_key,
             Some(chat_payload.clone()),
-            15,
             false,
             1,
         )
@@ -489,20 +488,10 @@ pub async fn test_single_model_raw(
         })
         .to_string();
 
-        let mut res = invoke_relay_request(
-            client,
-            entry,
-            &url,
-            reqwest::Method::POST,
-            api_key,
-            Some(codex_payload),
-            15,
-            true,
-            1,
-        )
-        .await;
+        let mut res =
+            invoke_relay_request(client, entry, &url, api_key, Some(codex_payload), true, 1).await;
 
-        if !res.ok && matches!(res.code, 400 | 422) {
+        if !res.ok && !res.unsupported_endpoint && matches!(res.code, 400 | 422) {
             let simple_payload = json!({
                 "model": m,
                 "input": "Reply with OK.",
@@ -510,52 +499,39 @@ pub async fn test_single_model_raw(
                 "stream": false
             })
             .to_string();
-            let r2 = invoke_relay_request(
-                client,
-                entry,
-                &url,
-                reqwest::Method::POST,
-                api_key,
-                Some(simple_payload),
-                15,
-                false,
-                0,
-            )
-            .await;
+            let r2 =
+                invoke_relay_request(client, entry, &url, api_key, Some(simple_payload), false, 0)
+                    .await;
             if r2.ok || r2.code != res.code {
                 res = r2;
             }
         }
 
-        // Auto-fallback probe to /chat/completions (DeepSeek / OpenAI-compat relays)
+        // Only try a different format after an endpoint-specific rejection.
         if !res.ok
-            && !entry.stealth_mode
-            && !entry.protocol.eq_ignore_ascii_case("responses")
-            && matches!(res.code, 400 | 404 | 405 | 501)
+            && entry.protocol == "auto"
+            && (!entry.stealth_mode || entry.stealth_protocol_retry)
+            && res.unsupported_endpoint
         {
             let r_chat = invoke_relay_request(
                 client,
                 entry,
                 &chat_url,
-                reqwest::Method::POST,
                 api_key,
                 Some(chat_payload.clone()),
-                15,
                 false,
                 0,
             )
             .await;
             if r_chat.ok {
                 res = r_chat;
-            } else if m_l.contains("claude") && matches!(r_chat.code, 400 | 404 | 405 | 501) {
+            } else if m_l.contains("claude") && r_chat.unsupported_endpoint {
                 let r_anth = invoke_relay_request(
                     client,
                     entry,
                     &anth_url,
-                    reqwest::Method::POST,
                     api_key,
                     Some(anth_payload.clone()),
-                    15,
                     false,
                     0,
                 )
@@ -569,8 +545,7 @@ pub async fn test_single_model_raw(
     };
 
     let mut state = "fail".to_string();
-    #[allow(unused_assignments)]
-    let mut tag = "FAIL".to_string();
+    let tag: String;
     let mut served = String::new();
     let mut mismatch = false;
     let detail: String;
@@ -585,88 +560,52 @@ pub async fn test_single_model_raw(
             tag = "HTML".to_string();
             detail = "HTTP 200 returned an HTML page instead of API JSON/SSE.".to_string();
         } else {
-            let mut api_err = String::new();
-            if trimmed.contains("\"response.failed\"")
-                || trimmed.contains("\"type\":\"error\"")
-                || trimmed.contains("\"type\": \"error\"")
-                || trimmed.contains("\"status\":\"failed\"")
-            {
-                api_err =
-                    extract_error_snippet(trimmed, "Stream returned response.failed/error event.");
-            } else if trimmed.starts_with('{') {
-                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(e) = v.get("error").filter(|x| !x.is_null()) {
-                        api_err = e
-                            .get("message")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| e.to_string());
-                    }
-                    if let Some(sm) = v.get("model").or_else(|| v.get("modelVersion")).and_then(|x| x.as_str()) {
-                        served = sm.to_string();
-                    }
+            match probe_answer(trimmed) {
+                Err(reason) => {
+                    tag = "ERR".to_string();
+                    detail = reason.to_string();
                 }
-            }
-
-            if served.is_empty() {
-                static MODEL_RE: OnceLock<Regex> = OnceLock::new();
-                let re = MODEL_RE.get_or_init(|| Regex::new(r#""model"\s*:\s*"([^"]+)""#).unwrap());
-                if let Some(c) = re.captures(trimmed) {
-                    if let Some(mat) = c.get(1) {
-                        served = mat.as_str().to_string();
+                Ok(model) => {
+                    served = model.unwrap_or_default();
+                    if !served.is_empty() {
+                        let req_low = m.to_lowercase();
+                        let srv_low = served.to_lowercase();
+                        let req_norm = req_low.trim_end_matches(":free").replace('.', "-");
+                        let srv_norm = srv_low.trim_end_matches(":free").replace('.', "-");
+                        if srv_norm != req_norm
+                            && !srv_norm.starts_with(&format!("{}-", req_norm))
+                            && !srv_norm.ends_with(&format!("/{}", req_norm))
+                        {
+                            mismatch = true;
+                        }
                     }
-                }
-            }
-
-            if !api_err.is_empty() {
-                tag = "ERR".to_string();
-                detail = format!("API error in 200 stream/body: {}", api_err);
-            } else {
-                if !served.is_empty() {
-                    let req_low = m.to_lowercase();
-                    let srv_low = served.to_lowercase();
-                    let req_norm = req_low.trim_end_matches(":free").replace('.', "-");
-                    let srv_norm = srv_low.trim_end_matches(":free").replace('.', "-");
-                    if srv_norm != req_norm
-                        && !srv_norm.starts_with(&format!("{}-", req_norm))
-                        && !srv_norm.ends_with(&format!("/{}", req_norm))
-                    {
-                        mismatch = true;
+                    if mismatch {
+                        state = "mismatch".to_string();
+                        tag = "SWAP".to_string();
+                        detail = format!(
+                            "Responded in {}ms, but silently swapped '{}' -> '{}'.",
+                            r.ms, m, served
+                        );
+                    } else {
+                        state = "ok".to_string();
+                        tag = "OK".to_string();
+                        let srv_lbl = if served.is_empty() { &m } else { &served };
+                        detail = format!("LIVE OK in {}ms (serving: {}).", r.ms, srv_lbl);
                     }
-                }
-                if mismatch {
-                    state = "mismatch".to_string();
-                    tag = "SWAP".to_string();
-                    detail = format!(
-                        "Responded in {}ms, but silently swapped '{}' -> '{}'.",
-                        r.ms, m, served
-                    );
-                } else {
-                    state = "ok".to_string();
-                    tag = "OK".to_string();
-                    let srv_lbl = if served.is_empty() { &m } else { &served };
-                    detail = format!("LIVE OK in {}ms (serving: {}).", r.ms, srv_lbl);
                 }
             }
         }
     } else if r.code == 401 {
         state = "auth401".to_string();
         tag = "401".to_string();
-        detail = format!("Auth 401: {}", extract_error_snippet(&r.body, &r.error));
+        detail = format!("Auth 401: {}", r.error);
     } else if r.code == 429 {
         state = "ratelimit".to_string();
         tag = "429".to_string();
-        detail = format!(
-            "Rate limit 429: {}",
-            extract_error_snippet(&r.body, &r.error)
-        );
+        detail = format!("Rate limit 429: {}", r.error);
     } else if r.code > 0 {
         tag = r.code.to_string();
-        detail = format!(
-            "HTTP {}: {}",
-            r.code,
-            extract_error_snippet(&r.body, &r.error)
-        );
+        detail = format!("HTTP {}: {}", r.code, r.error);
     } else {
         state = "netfail".to_string();
         tag = "NET".to_string();
@@ -710,7 +649,9 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     let now_str = || Local::now().format("%H:%M:%S").to_string();
 
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.state = "scanning".to_string();
         st.status_label = "SCANNING".to_string();
@@ -718,13 +659,10 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     }
     push_probe_state(&state, &pid);
 
-    let api_key = entry
-        .keys
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if api_key.is_empty() {
-        let mut map = state.probe_states.lock().unwrap();
+    let Some(api_key) = entry.relay_key() else {
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.state = "nokey".to_string();
         st.status_label = "NO KEY".to_string();
@@ -735,22 +673,11 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         drop(map);
         push_probe_state(&state, &pid);
         return;
-    }
+    };
 
     let base = normalize_base_url(&entry.base_url);
     let url = format!("{}/models", base.trim_end_matches('/'));
-    let m_res = invoke_relay_request(
-        &state.client,
-        &entry,
-        &url,
-        reqwest::Method::GET,
-        &api_key,
-        None,
-        8,
-        false,
-        0,
-    )
-    .await;
+    let m_res = invoke_relay_request(&state.client, &entry, &url, api_key, None, false, 0).await;
 
     let mut is_html = false;
     if m_res.ok {
@@ -762,14 +689,16 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
             models.retain(|id| !crate::anti_luna::blocked(id, &cfg.blocked_models));
             if !models.is_empty() {
                 let count = models.len();
-                let mut map = state.probe_states.lock().unwrap();
+                let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                    return;
+                };
                 let st = map.entry(pid.clone()).or_default();
                 st.state = "online".to_string();
                 st.status_label = "CATALOG OK".to_string();
                 st.latency_ms = m_res.ms;
                 st.models = models;
                 st.detail = format!(
-                    "Catalog fetched: {} models listed in {}ms. Run 'Test All Models' to verify each on /responses.",
+                    "Catalog fetched: {} models listed in {}ms. Run 'Test All Models' to verify each model.",
                     count, m_res.ms
                 );
                 st.checked_at = now_str();
@@ -780,146 +709,52 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         }
     }
 
-    // Fallback probe on /responses
-    let mut fallback_note = String::new();
-    if !entry.stealth_mode && matches!(
-        m_res.code,
-        200 | 400 | 403 | 404 | 405 | 500 | 502 | 503 | 504
-    ) {
-        let pref = if !entry.default_model.is_empty() {
-            entry.default_model.clone()
-        } else {
-            read_codex_root_value("model", "gpt-6.3-astra")
-        };
-        let mut cands = fallback_candidates(&pref);
-        cands.retain(|m| !crate::anti_luna::blocked(m, &cfg.blocked_models));
-        let mut hit: Option<ModelProbeResult> = None;
-        let mut last_probe: Option<ModelProbeResult> = None;
-
-        for cand in cands.iter().take(3) {
-            let pr = test_single_model_raw(&state.client, &entry, &api_key, cand).await;
-            let st_s = pr.state.clone();
-            last_probe = Some(pr.clone());
-            if st_s == "ok" || st_s == "mismatch" {
-                hit = Some(pr);
-                break;
-            }
-            if matches!(st_s.as_str(), "auth401" | "netfail" | "ratelimit") {
-                break;
-            }
-        }
-
-        if let Some(h) = hit {
-            let cat_err = if m_res.code > 0 {
-                format!("HTTP {}", m_res.code)
-            } else {
-                "unavailable".to_string()
-            };
-            let mut map = state.probe_states.lock().unwrap();
-            let st = map.entry(pid.clone()).or_default();
-            st.state = if h.state == "mismatch" {
-                "degraded".to_string()
-            } else {
-                "online".to_string()
-            };
-            st.status_label = if h.state == "mismatch" {
-                "SWAP LIVE".to_string()
-            } else {
-                "LIVE".to_string()
-            };
-            st.latency_ms = h.ms;
-            st.models = cands;
-            st.detail = format!(
-                "/models returned {}, but Codex POST /responses is LIVE ({}ms) on '{}'.",
-                cat_err, h.ms, h.model
-            );
-            st.model_results.insert(h.model.clone(), h);
-            st.checked_at = now_str();
-            drop(map);
-            push_probe_state(&state, &pid);
-            return;
-        }
-
-        if let Some(lp) = last_probe {
-            if lp.state == "ratelimit" {
-                let mut map = state.probe_states.lock().unwrap();
-                let st = map.entry(pid.clone()).or_default();
-                st.state = "ratelimit".to_string();
-                st.status_label = "LIMIT 429".to_string();
-                st.latency_ms = lp.ms;
-                st.models = cands;
-                st.detail = format!(
-                    "/models returned HTTP {}, POST /responses returned 429: {}",
-                    m_res.code, lp.detail
-                );
-                st.model_results.insert(lp.model.clone(), lp);
-                st.checked_at = now_str();
-                drop(map);
-                push_probe_state(&state, &pid);
-                return;
-            }
-            fallback_note = format!(" | /responses ({}): {}", lp.model, lp.detail);
-        }
-    }
-
+    // Catalog consent is for GET only, including when a gateway omits
+    // /models. Test All Models has its own explicit fallback candidates.
     let (st_name, lbl, det) = if m_res.ok {
         if is_html {
             (
                 "offline",
                 "HTML 200".to_string(),
-                format!(
-                    "GET /models returned HTML instead of JSON.{}",
-                    fallback_note
-                ),
+                "GET /models returned HTML instead of JSON.".to_owned(),
             )
         } else {
             (
                 "degraded",
                 "0 MODELS".to_string(),
-                format!("GET /models returned 0 models.{}", fallback_note),
+                "No models listed. Use Test All Models for a live test (may use quota).".to_owned(),
             )
         }
     } else if m_res.code == 401 || m_res.code == 403 {
         (
             "auth",
             format!("AUTH {}", m_res.code),
-            format!(
-                "Auth {}: {}{}",
-                m_res.code,
-                extract_error_snippet(&m_res.body, &m_res.error),
-                fallback_note
-            ),
+            format!("Auth {}: {}", m_res.code, m_res.error),
         )
     } else if m_res.code == 429 {
         (
             "ratelimit",
             "LIMIT 429".to_string(),
-            format!(
-                "Rate limited (429): {}",
-                extract_error_snippet(&m_res.body, &m_res.error)
-            ),
+            format!("Rate limited (429): {}", m_res.error),
         )
     } else if m_res.code > 0 {
         (
             "offline",
             format!("HTTP {}", m_res.code),
-            format!(
-                "GET /models HTTP {}: {}{}",
-                m_res.code,
-                extract_error_snippet(&m_res.body, &m_res.error),
-                fallback_note
-            ),
+            format!("GET /models HTTP {}: {}", m_res.code, m_res.error),
         )
     } else {
         (
             "offline",
             "OFFLINE".to_string(),
-            format!("Network error: {}{}", m_res.error, fallback_note),
+            format!("Network error: {}", m_res.error),
         )
     };
 
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.state = st_name.to_string();
         st.status_label = lbl;
@@ -931,21 +766,34 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
     push_probe_state(&state, &pid);
 }
 
+fn record_test(st: &mut ProviderProbeState, model: String, result: ModelProbeResult) {
+    if result.ms > 0 {
+        st.latency_ms = result.ms;
+    }
+    if result.state == "ok" {
+        st.state = "online".into();
+        st.status_label = "LIVE".into();
+        st.detail.clone_from(&result.detail);
+    }
+    st.checked_at = Local::now().format("%H:%M:%S").to_string();
+    st.model_results.insert(model, result);
+}
+
 pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
-    if crate::anti_luna::blocked(&model, &state.config_snapshot().blocked_models) { return; }
-    let entry = state.config_snapshot().providers.get(&pid).cloned();
-    let Some(entry) = entry else { return };
-    let api_key = entry
-        .keys
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if api_key.is_empty() {
+    let cfg = state.config_snapshot();
+    if crate::anti_luna::blocked(&model, &cfg.blocked_models) {
         return;
     }
+    let entry = cfg.providers.get(&pid).cloned();
+    let Some(entry) = entry else { return };
+    let Some(api_key) = entry.relay_key() else {
+        return;
+    };
 
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.model_results.insert(
             model.clone(),
@@ -957,21 +805,19 @@ pub async fn probe_one_model(state: Arc<AppState>, pid: String, model: String) {
                 ms: 0,
                 served: String::new(),
                 mismatch: false,
-                detail: format!("Probing {} on POST /v1/responses...", model),
+                detail: format!("Testing {}...", model),
             },
         );
     }
     push_probe_state(&state, &pid);
 
-    let res = test_single_model_raw(&state.client, &entry, &api_key, &model).await;
+    let res = test_single_model_raw(&state.client, &entry, api_key, &model).await;
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
-        if res.ms > 0 {
-            st.latency_ms = res.ms;
-        }
-        st.checked_at = Local::now().format("%H:%M:%S").to_string();
-        st.model_results.insert(model, res);
+        record_test(st, model, res);
     }
     push_probe_state(&state, &pid);
 }
@@ -989,6 +835,7 @@ pub async fn test_provider_models_for_harness(
     run_id: u64,
     harness_kind: Option<&str>,
 ) {
+    let _batch = BatchMember(&state, run_id);
     let _permit = state.probe_sem.clone().acquire_owned().await.ok();
 
     if let Ok(mut set) = state.provider_cancel.lock() {
@@ -997,22 +844,17 @@ pub async fn test_provider_models_for_harness(
 
     let cfg = state.config_snapshot();
     let Some(entry) = cfg.providers.get(&pid).cloned() else {
-        finish_batch_member(&state, run_id);
         return;
     };
     if cfg.sessions.slots(&pid, &entry).is_some() {
-        finish_batch_member(&state, run_id);
         return;
     }
 
-    let api_key = entry
-        .keys
-        .first()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if api_key.is_empty() {
+    let Some(api_key) = entry.relay_key() else {
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
             st.state = "nokey".to_string();
             st.status_label = "NO KEY".to_string();
@@ -1021,12 +863,14 @@ pub async fn test_provider_models_for_harness(
             st.checked_at = Local::now().format("%H:%M:%S").to_string();
         }
         push_probe_state(&state, &pid);
-        finish_batch_member(&state, run_id);
+
         return;
-    }
+    };
 
     let mut models_to_test = {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(&pid, &cfg) else {
+            return;
+        };
         let st = map.entry(pid.clone()).or_default();
         st.testing = true;
         st.test_aborted.clear();
@@ -1040,42 +884,32 @@ pub async fn test_provider_models_for_harness(
     if models_to_test.is_empty() {
         let base = normalize_base_url(&entry.base_url);
         let url = format!("{}/models", base.trim_end_matches('/'));
-        let m_res = invoke_relay_request(
-            &state.client,
-            &entry,
-            &url,
-            reqwest::Method::GET,
-            &api_key,
-            None,
-            8,
-            false,
-            0,
-        )
-        .await;
+        let m_res =
+            invoke_relay_request(&state.client, &entry, &url, api_key, None, false, 0).await;
         if is_cancelled(&state, &pid, run_id) {
-            mark_provider_done(&state, &pid, "Cancelled");
-            finish_batch_member(&state, run_id);
+            mark_provider_done(&state, &cfg, &pid, "Cancelled");
+
             return;
         }
         if m_res.ok && !m_res.body.trim_start().to_lowercase().starts_with("<html") {
             models_to_test = parse_sorted_models(&m_res.body);
         }
         if models_to_test.is_empty() {
-            if m_res.code == 401 {
+            if matches!(m_res.code, 401 | 402 | 429)
+                || (m_res.code == 403 && !m_res.unsupported_endpoint)
+            {
                 mark_provider_done(
                     &state,
+                    &cfg,
                     &pid,
-                    &format!(
-                        "Auth 401: {}",
-                        extract_error_snippet(&m_res.body, &m_res.error)
-                    ),
+                    &format!("HTTP {}: {}", m_res.code, m_res.error),
                 );
-                finish_batch_member(&state, run_id);
+
                 return;
             }
             if m_res.code == 0 {
-                mark_provider_done(&state, &pid, &format!("Offline: {}", m_res.error));
-                finish_batch_member(&state, run_id);
+                mark_provider_done(&state, &cfg, &pid, &format!("Offline: {}", m_res.error));
+
                 return;
             }
             let pref = if !entry.default_model.is_empty() {
@@ -1086,8 +920,11 @@ pub async fn test_provider_models_for_harness(
             models_to_test = fallback_candidates(&pref);
         }
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
+            models_to_test.retain(|id| !crate::anti_luna::blocked(id, &cfg.blocked_models));
             st.models = models_to_test.clone();
             st.latency_ms = m_res.ms;
         }
@@ -1104,7 +941,7 @@ pub async fn test_provider_models_for_harness(
             models_to_test = fam_only;
         }
         // Only clear cached results for the subset we are about to re-test
-        if let Ok(mut map) = state.probe_states.lock() {
+        if let Some(mut map) = state.current_probes(&pid, &cfg) {
             let st = map.entry(pid.clone()).or_default();
             for m in &models_to_test {
                 st.model_results.remove(m);
@@ -1123,7 +960,9 @@ pub async fn test_provider_models_for_harness(
             break;
         }
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
             st.model_results.insert(
                 m.clone(),
@@ -1135,27 +974,20 @@ pub async fn test_provider_models_for_harness(
                     ms: 0,
                     served: String::new(),
                     mismatch: false,
-                    detail: format!(
-                        "Probing {} ({}/{}) on POST /v1/responses...",
-                        m,
-                        idx + 1,
-                        total
-                    ),
+                    detail: format!("Probing {} ({}/{})...", m, idx + 1, total),
                 },
             );
         }
         push_probe_state(&state, &pid);
 
-        let res = test_single_model_raw(&state.client, &entry, &api_key, m).await;
+        let res = test_single_model_raw(&state.client, &entry, api_key, m).await;
         let res_state = res.state.clone();
         {
-            let mut map = state.probe_states.lock().unwrap();
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
             let st = map.entry(pid.clone()).or_default();
-            if res.ms > 0 {
-                st.latency_ms = res.ms;
-            }
-            st.checked_at = Local::now().format("%H:%M:%S").to_string();
-            st.model_results.insert(m.clone(), res);
+            record_test(st, m.clone(), res);
         }
         push_probe_state(&state, &pid);
 
@@ -1182,16 +1014,22 @@ pub async fn test_provider_models_for_harness(
         }
     }
 
-    mark_provider_done(&state, &pid, &aborted);
-    finish_batch_member(&state, run_id);
+    mark_provider_done(&state, &cfg, &pid, &aborted);
 }
 
-fn mark_provider_done(state: &AppState, pid: &str, aborted: &str) {
+fn mark_provider_done(
+    state: &AppState,
+    cfg: &crate::config::ProxyConfig,
+    pid: &str,
+    aborted: &str,
+) {
     if let Ok(mut set) = state.provider_cancel.lock() {
         set.remove(pid);
     }
     {
-        let mut map = state.probe_states.lock().unwrap();
+        let Some(mut map) = state.current_probes(pid, cfg) else {
+            return;
+        };
         let st = map.entry(pid.to_string()).or_default();
         st.testing = false;
         st.test_aborted = aborted.to_string();
@@ -1200,13 +1038,61 @@ fn mark_provider_done(state: &AppState, pid: &str, aborted: &str) {
     push_probe_state(state, pid);
 }
 
-fn finish_batch_member(state: &AppState, run_id: u64) {
-    if run_id == 0 || state.batch_id.load(Ordering::Relaxed) != run_id {
-        return;
+// Even a cancelled task or an edit during a test must release its batch slot.
+struct BatchMember<'a>(&'a AppState, u64);
+impl Drop for BatchMember<'_> {
+    fn drop(&mut self) {
+        let BatchMember(state, run_id) = *self;
+        if run_id == 0 || state.batch_id.load(Ordering::Relaxed) != run_id {
+            return;
+        }
+        let prev = state.batch_remaining.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            state.batch_running.store(false, Ordering::Relaxed);
+            state.emit_event("batch_done", json!({ "run_id": run_id }));
+        }
     }
-    let prev = state.batch_remaining.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        state.batch_running.store(false, Ordering::Relaxed);
-        state.emit_event("batch_done", json!({ "run_id": run_id }));
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn only_list_models_from_actual_catalog_entries() {
+        for unrelated in [
+            r#"{"error":{"id":"not-a-model"},"data":[{"id":"no"}]}"#,
+            r#"{"id":"request-id","data":[]}"#,
+            r#"{"data":[{"id":"truncated"}"#,
+        ] {
+            assert!(parse_sorted_models(unrelated).is_empty());
+        }
+        assert_eq!(
+            parse_sorted_models(r#"{"models":[{"name":"models/test"}]}"#),
+            ["test"]
+        );
+    }
+
+    #[test]
+    fn distinguish_real_replies_from_empty_or_interrupted_http_200() {
+        let prefix =
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.failed\"}\n";
+        assert!(probe_answer(prefix).is_err());
+        assert!(probe_answer(&format!(
+            "{prefix}data: {{\"type\":\"response.cancelled\"}}\n"
+        ))
+        .is_err());
+        assert!(
+            probe_answer(&format!("{prefix}event: error\ndata: {{}}\ndata: [DONE]\n")).is_err()
+        );
+        assert_eq!(probe_answer(&format!("{prefix}data: {{\"type\":\"response.completed\",\"response\":{{\"model\":\"m\"}}}}")).unwrap().as_deref(), Some("m"));
+        for invalid in [
+            "data: [DONE]",
+            "not-json",
+            r#"{"data":[]}"#,
+            r#"{"error":{},"model":"m"}"#,
+        ] {
+            assert!(probe_answer(invalid).is_err(), "{invalid}");
+        }
     }
 }

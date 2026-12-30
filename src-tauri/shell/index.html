@@ -23,11 +23,11 @@
   @keyframes aura { to { transform: translateX(-50%); } }
   @media (prefers-reduced-motion: reduce) { .aura i { animation: none; } }
   main { position: relative; }
-  .bar { position: fixed; inset: 0 0 auto; height: 44px; display: flex; justify-content: flex-end; align-items: center; gap: 2px; padding-right: 8px; }
-  .bar button { margin: 0; width: 34px; height: 30px; padding: 0; border-radius: 10px; background: none; color: #a1a1a1; display: grid; place-items: center; }
+  .bar { position: fixed; inset: 0 0 auto; height: 44px; display: flex; justify-content: flex-end; }
+  .bar button { margin: 0; width: 46px; height: 100%; padding: 0; border-radius: 0; background: none; color: #fafafa; cursor: default; display: grid; place-items: center; }
   .bar button:hover { background: rgba(255,255,255,.1); color: #fafafa; }
-  #close:hover { background: #e5484d; }
-  .bar svg { width: 12px; fill: none; stroke: currentColor; stroke-width: 1.1; stroke-linecap: round; }
+  .bar #close:hover { background: #c42b1c; }
+  .bar svg { width: 14px; fill: none; stroke: currentColor; stroke-width: 1; stroke-linecap: round; }
   [hidden] { display: none; }
 </style>
 </head>

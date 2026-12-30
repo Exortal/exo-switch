@@ -115,6 +115,118 @@ fn is_local_origin(host: &str, extra: &str) -> bool {
             .any(|e| !e.is_empty() && name(e) == n)
 }
 
+/// One owner session per backend lifetime, never part of the health check, the
+/// port discovery file, or provider credentials.
+pub(crate) fn session() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    })
+}
+
+/// A local launcher keeps the key out of browser command lines, HTTP URLs and logs.
+/// The page consumes the fragment immediately and uses tab-scoped storage.
+pub fn write_launcher(record: &std::path::Path, addr: std::net::SocketAddr) -> Result<(), String> {
+    if !addr.ip().is_loopback() {
+        return Ok(());
+    }
+    let url = format!("http://{addr}/_ui#exo={}", session());
+    let html = format!(
+        r#"<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Open Exo Switch</title><script>location.replace("{url}")</script>"#
+    );
+    crate::config::atomic_write_file(&record.with_extension("html"), html.as_bytes())
+}
+
+fn local_authority(host: &str) -> bool {
+    let n = name(host);
+    n == "localhost"
+        || n.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Mounted on management routes only. Origin checks complement the pairing
+/// secret; knowing a loopback address or an editor header is not authentication.
+pub async fn management(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/"
+        || path == "/_ui"
+        || path.starts_with("/_ui/")
+        || matches!(path, "/favicon.ico" | "/icon.png")
+    {
+        return next.run(req).await;
+    }
+    let h = req.headers();
+    let host = h
+        .get(header::HOST)
+        .and_then(|s| s.to_str().ok())
+        .unwrap_or("");
+    let origin_ok = h
+        .get_all(header::ORIGIN)
+        .iter()
+        .all(|s| s.to_str().ok().and_then(|s| s.strip_prefix("http://")) == Some(host));
+    let same_site = h
+        .get("sec-fetch-site")
+        .is_none_or(|v| v == "same-origin" || v == "none");
+    let paired = h.get_all("x-exo-session").iter().count() == 1
+        && h.get("x-exo-session")
+            .is_some_and(|v| v.as_bytes() == session().as_bytes());
+    let mut res = if !crate::config::listener_is_loopback()
+        || !local_authority(host)
+        || !origin_ok
+        || !same_site
+    {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"message":"Management requires the same loopback dashboard."})),
+        )
+            .into_response()
+    } else if !paired {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(
+                json!({"ok":false,"message":"Open Exo Switch from the tray to pair this window."}),
+            ),
+        )
+            .into_response()
+    } else if matches!(path, "/_api/export" | "/_api/cc-switch/export")
+        && !h.get("x-exo-export").is_some_and(|v| v == "confirmed")
+    {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"message":"Confirm the export from the dashboard."})),
+        )
+            .into_response()
+    } else {
+        next.run(req).await
+    };
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    res
+}
+
+/// The two entry pages contain one static inline script. Nonce it instead of
+/// accepting arbitrary inline scripts. Legacy button handlers still use attributes.
+pub fn page(html: &str) -> Response {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let html = html.replacen("<script>", &format!("<script nonce=\"{nonce}\">"), 1);
+    let policy=format!("default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self' 'nonce-{nonce}'; script-src-attr 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; worker-src 'self' blob:");
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, policy.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        axum::response::Html(html),
+    )
+        .into_response()
+}
+
 pub async fn only_local(req: Request, next: Next) -> Response {
     let extra = std::env::var("EXO_ALLOWED_HOSTS").unwrap_or_default();
     if allowed(req.uri().path(), req.headers(), &extra) {

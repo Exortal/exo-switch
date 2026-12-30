@@ -256,7 +256,7 @@ pub async fn check(state: Arc<AppState>, asked: bool) {
         let Some(entry) = cfg.providers.get(&pid) else {
             continue;
         };
-        if !entry.keys.iter().any(|k| !k.trim().is_empty()) {
+        if entry.relay_key().is_none() {
             continue;
         }
         total += 1;
@@ -273,7 +273,7 @@ pub async fn check(state: Arc<AppState>, asked: bool) {
             (f, t) => ("bad", format!("{} of {t} need attention", t - f)),
         };
         let body = if total == 0 {
-            "Pick at least one provider that has a key.".to_string()
+            "Pick at least one usable provider.".to_string()
         } else {
             format!("{fine} of {total} providers answered.")
         };

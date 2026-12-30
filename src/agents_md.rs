@@ -476,6 +476,7 @@ mod tests {
             decacher_mode: String::new(),
             stealth_pin_key: true,
             stealth_skip_probes: true,
+            stealth_protocol_retry: false,
             user_agent: String::new(),
             agents_md: agents_md.into(),
             model_agents_md: models

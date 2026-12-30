@@ -1,4 +1,4 @@
-//! Silent Compaction: lossless prefix-cached history folding, mid-thread
+//! Silent Compaction: bounded prefix-cached history folding, mid-thread
 //! encrypted-content decrypt repair, RFC 9562 UUIDv7 session alias rotation,
 //! inbound `zstd`/`gzip`/`deflate`/`br` request decoding, and on-demand
 //! `/v1/responses/compact` escalation.
@@ -93,7 +93,7 @@ pub fn decode_inbound_body(headers: &axum::http::HeaderMap, raw: &Bytes) -> Opti
             }
         }
     }
-    if encodings.is_empty() {
+    if encodings.is_empty() || encodings.len() > 4 {
         return None;
     }
 
@@ -141,10 +141,8 @@ pub fn decode_inbound_body(headers: &axum::http::HeaderMap, raw: &Bytes) -> Opti
                 }
             }
             "br" | "brotli" => {
-                let dec = brotli_decompressor::Decompressor::new(
-                    std::io::Cursor::new(&current),
-                    4096,
-                );
+                let dec =
+                    brotli_decompressor::Decompressor::new(std::io::Cursor::new(&current), 4096);
                 read_capped(dec, &mut out, MAX_DECODED_BODY_BYTES)
             }
             _ => return None,
@@ -168,6 +166,7 @@ fn read_capped<R: Read>(reader: R, out: &mut Vec<u8>, max_bytes: usize) -> bool 
 
 #[derive(Debug, Clone)]
 struct FoldCacheEntry {
+    stats: FoldStats,
     transcript: String,
     attachments: Vec<Value>,
     touched: Instant,
@@ -441,6 +440,7 @@ pub fn measure_body_dual(body: &Bytes) -> usize {
 pub struct PreFlightOutcome {
     pub body: Bytes,
     pub folded: bool,
+    pub fold_stats: FoldStats,
     pub folded_from_items: usize,
     pub folded_to_items: usize,
     pub dual_before: usize,
@@ -477,17 +477,20 @@ pub fn preflight(
         if let Some(sk) = session_key {
             if let Ok(mut st) = store().lock() {
                 st.prune_if_needed();
-                let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-                    decrypt_repair_sticky: false,
-                    folded_boundary: 0,
-                    last_total_steps: 0,
-                    observed_dual_limit: None,
-                    sticky_keep: None,
-                    alias_epoch: 0,
-                    epoch_requests: 0,
-                    alias_value: String::new(),
-                    touched: Instant::now(),
-                });
+                let entry = st
+                    .sessions
+                    .entry(sk.to_string())
+                    .or_insert_with(|| SessionState {
+                        decrypt_repair_sticky: false,
+                        folded_boundary: 0,
+                        last_total_steps: 0,
+                        observed_dual_limit: None,
+                        sticky_keep: None,
+                        alias_epoch: 0,
+                        epoch_requests: 0,
+                        alias_value: String::new(),
+                        touched: Instant::now(),
+                    });
                 entry.touched = Instant::now();
                 entry.epoch_requests = entry.epoch_requests.saturating_add(1);
                 let mut rotated = false;
@@ -521,6 +524,7 @@ pub fn preflight(
     let mut out = PreFlightOutcome {
         body: Bytes::new(),
         folded: false,
+        fold_stats: FoldStats::default(),
         folded_from_items: 0,
         folded_to_items: 0,
         dual_before: 0,
@@ -590,6 +594,7 @@ pub fn preflight(
     if fold_res.changed {
         cur = fold_res.body;
         out.folded = true;
+        out.fold_stats = fold_res.stats;
         out.folded_from_items = fold_res.orig_items;
         out.folded_to_items = fold_res.new_items;
         out.dual_before = fold_res.dual_before;
@@ -697,11 +702,7 @@ pub fn apply_session_alias_to_headers(headers: &mut reqwest::header::HeaderMap, 
     }
 }
 
-fn apply_session_alias_to_body(
-    body: Bytes,
-    alias: &str,
-    include_prompt_cache_key: bool,
-) -> Bytes {
+fn apply_session_alias_to_body(body: Bytes, alias: &str, include_prompt_cache_key: bool) -> Bytes {
     let Ok(mut val) = serde_json::from_slice::<Value>(&body) else {
         return body;
     };
@@ -742,17 +743,20 @@ pub fn rotate_session_alias(session_key: Option<&str>, body: &Bytes) -> Option<(
     let sk = session_key.unwrap_or("anon");
     let alias = if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: false,
-            folded_boundary: 0,
-            last_total_steps: 0,
-            observed_dual_limit: None,
-            sticky_keep: None,
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: false,
+                folded_boundary: 0,
+                last_total_steps: 0,
+                observed_dual_limit: None,
+                sticky_keep: None,
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         entry.touched = Instant::now();
         entry.alias_epoch = entry.alias_epoch.saturating_add(1);
         entry.epoch_requests = 1;
@@ -779,17 +783,20 @@ pub fn mark_decrypt_sticky(session_key: Option<&str>) {
     let Some(sk) = session_key else { return };
     if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: true,
-            folded_boundary: 0,
-            last_total_steps: 0,
-            observed_dual_limit: None,
-            sticky_keep: None,
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: true,
+                folded_boundary: 0,
+                last_total_steps: 0,
+                observed_dual_limit: None,
+                sticky_keep: None,
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         entry.decrypt_repair_sticky = true;
         entry.touched = Instant::now();
     }
@@ -799,17 +806,20 @@ fn set_folded_boundary(session_key: Option<&str>, boundary: usize) {
     let Some(sk) = session_key else { return };
     if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: false,
-            folded_boundary: boundary,
-            last_total_steps: 0,
-            observed_dual_limit: None,
-            sticky_keep: None,
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: false,
+                folded_boundary: boundary,
+                last_total_steps: 0,
+                observed_dual_limit: None,
+                sticky_keep: None,
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         if boundary > entry.folded_boundary {
             entry.folded_boundary = boundary;
         }
@@ -828,23 +838,28 @@ pub fn mark_fold_sticky(
 ) {
     let Some(sk) = session_key else { return };
     let learned_limit = if observed_dual_before > 12 {
-        observed_dual_before.saturating_sub(5).clamp(24, DEFAULT_AUTO_PROACTIVE_DUAL)
+        observed_dual_before
+            .saturating_sub(5)
+            .clamp(24, DEFAULT_AUTO_PROACTIVE_DUAL)
     } else {
         DEFAULT_AUTO_PROACTIVE_DUAL
     };
     if let Ok(mut st) = store().lock() {
         st.prune_if_needed();
-        let entry = st.sessions.entry(sk.to_string()).or_insert_with(|| SessionState {
-            decrypt_repair_sticky: false,
-            folded_boundary: new_boundary,
-            last_total_steps: 0,
-            observed_dual_limit: Some(learned_limit),
-            sticky_keep: Some(keep_recent),
-            alias_epoch: 0,
-            epoch_requests: 0,
-            alias_value: String::new(),
-            touched: Instant::now(),
-        });
+        let entry = st
+            .sessions
+            .entry(sk.to_string())
+            .or_insert_with(|| SessionState {
+                decrypt_repair_sticky: false,
+                folded_boundary: new_boundary,
+                last_total_steps: 0,
+                observed_dual_limit: Some(learned_limit),
+                sticky_keep: Some(keep_recent),
+                alias_epoch: 0,
+                epoch_requests: 0,
+                alias_value: String::new(),
+                touched: Instant::now(),
+            });
         entry.sticky_keep = Some(match entry.sticky_keep {
             Some(prev) => prev.min(keep_recent),
             None => keep_recent,
@@ -1040,11 +1055,11 @@ pub fn strip_undecryptable_content(body: &Bytes) -> (Bytes, bool) {
                 continue;
             }
 
-            if matches!(item_type.as_str(), "compaction" | "compaction_summary") {
-                if item.get("encrypted_content").is_some() {
-                    changed = true;
-                    continue;
-                }
+            if matches!(item_type.as_str(), "compaction" | "compaction_summary")
+                && item.get("encrypted_content").is_some()
+            {
+                changed = true;
+                continue;
             }
 
             if is_responses_tool_output_type(&item_type) {
@@ -1121,7 +1136,7 @@ pub fn strip_undecryptable_content(body: &Bytes) -> (Bytes, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Lossless Prefix-Cached Silent Compaction (Responses `input` & Chat/Anthropic `messages`)
+// 2. Bounded Prefix-Cached Silent Compaction (Responses `input` & Chat/Anthropic `messages`)
 // ---------------------------------------------------------------------------
 
 pub struct FoldResult {
@@ -1131,8 +1146,7 @@ pub struct FoldResult {
     pub new_items: usize,
     pub dual_before: usize,
     pub dual_after: usize,
-    #[allow(dead_code)]
-    pub folded_turn_count: usize,
+    pub stats: FoldStats,
     pub new_boundary: usize,
 }
 
@@ -1362,26 +1376,36 @@ fn split_into_turns(items: &[Value]) -> (Vec<Value>, Vec<Vec<Value>>) {
     (preamble, steps)
 }
 
-fn truncate_middle(s: &str, max_chars: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count <= max_chars {
-        return s.to_string();
+/// Count work done per submitted archive, including a reused prefix. Count
+/// clipping operations rather than claiming exact reconstruction or token loss.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FoldStats {
+    pub steps: usize,
+    pub truncations: usize,
+    pub omitted_attachments: usize,
+}
+
+impl FoldStats {
+    fn shorten(&mut self, s: &str, max_chars: usize) -> String {
+        let char_count = s.chars().count();
+        if char_count <= max_chars {
+            return s.to_string();
+        }
+        self.truncations += 1;
+        let head_n = (max_chars * 2) / 3;
+        let tail_n = max_chars.saturating_sub(head_n);
+        let head: String = s.chars().take(head_n).collect();
+        let tail: String = s.chars().skip(char_count.saturating_sub(tail_n)).collect();
+        let omitted = char_count.saturating_sub(head_n + tail_n);
+        format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
     }
-    let head_n = (max_chars * 2) / 3;
-    let tail_n = max_chars.saturating_sub(head_n);
-    let head: String = s.chars().take(head_n).collect();
-    let tail: String = s
-        .chars()
-        .skip(char_count.saturating_sub(tail_n))
-        .collect();
-    let omitted = char_count.saturating_sub(head_n + tail_n);
-    format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
 }
 
 fn extract_text_and_attachments(
     content: &Value,
     is_responses: bool,
     attachments: &mut Vec<Value>,
+    stats: &mut FoldStats,
 ) -> String {
     if let Some(s) = content.as_str() {
         return s.trim().to_string();
@@ -1404,14 +1428,14 @@ fn extract_text_and_attachments(
             "input_image" | "input_file" | "image_url" | "image" | "document" => {
                 attachments.push(part.clone());
                 if is_responses {
-                    texts.push(format!("[attached {pt} preserved natively]"));
+                    texts.push(format!("[earlier {pt}]"));
                 }
             }
             "tool_use" => {
                 let name = part.get("name").and_then(Value::as_str).unwrap_or("tool");
                 let input = part
                     .get("input")
-                    .map(|v| truncate_middle(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
+                    .map(|v| stats.shorten(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
                     .unwrap_or_default();
                 texts.push(format!("Tool call {name}({input})"));
             }
@@ -1420,13 +1444,14 @@ fn extract_text_and_attachments(
                     .get("content")
                     .map(|v| {
                         if let Some(s) = v.as_str() {
-                            truncate_middle(s, MAX_TOOL_OUTPUT_SNIPPET)
+                            stats.shorten(s, MAX_TOOL_OUTPUT_SNIPPET)
                         } else {
-                            let inner = extract_text_and_attachments(v, is_responses, attachments);
+                            let inner =
+                                extract_text_and_attachments(v, is_responses, attachments, stats);
                             if inner.is_empty() {
-                                truncate_middle(&v.to_string(), MAX_TOOL_OUTPUT_SNIPPET)
+                                stats.shorten(&v.to_string(), MAX_TOOL_OUTPUT_SNIPPET)
                             } else {
-                                truncate_middle(&inner, MAX_TOOL_OUTPUT_SNIPPET)
+                                stats.shorten(&inner, MAX_TOOL_OUTPUT_SNIPPET)
                             }
                         }
                     })
@@ -1451,6 +1476,7 @@ fn render_turn_to_transcript(
     items: &[Value],
     is_responses: bool,
     attachments: &mut Vec<Value>,
+    stats: &mut FoldStats,
 ) -> String {
     let mut lines = Vec::new();
     for item in items {
@@ -1466,11 +1492,16 @@ fn render_turn_to_transcript(
                 let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
                 lines.push(format!(
                     "  -> Call {name}({})",
-                    truncate_middle(args, MAX_TOOL_ARGS_SNIPPET)
+                    stats.shorten(args, MAX_TOOL_ARGS_SNIPPET)
                 ));
             }
-            "custom_tool_call" | "local_shell_call" | "shell_call" | "apply_patch_call"
-            | "computer_call" | "mcp_call" | "mcp_approval_request" => {
+            "custom_tool_call"
+            | "local_shell_call"
+            | "shell_call"
+            | "apply_patch_call"
+            | "computer_call"
+            | "mcp_call"
+            | "mcp_approval_request" => {
                 let name = item
                     .get("name")
                     .or_else(|| item.get("server_label"))
@@ -1489,17 +1520,16 @@ fn render_turn_to_transcript(
                     .unwrap_or_default();
                 lines.push(format!(
                     "  -> Tool {name}({})",
-                    truncate_middle(&payload, MAX_TOOL_ARGS_SNIPPET)
+                    stats.shorten(&payload, MAX_TOOL_ARGS_SNIPPET)
                 ));
                 if let Some(out) = item.get("output") {
-                    let out_txt = out
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| extract_text_and_attachments(out, is_responses, attachments));
+                    let out_txt = out.as_str().map(str::to_string).unwrap_or_else(|| {
+                        extract_text_and_attachments(out, is_responses, attachments, stats)
+                    });
                     if !out_txt.trim().is_empty() {
                         lines.push(format!(
                             "  <- Output: {}",
-                            truncate_middle(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
+                            stats.shorten(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
                         ));
                     }
                 }
@@ -1511,7 +1541,7 @@ fn render_turn_to_transcript(
                         if let Some(s) = v.as_str() {
                             s.to_string()
                         } else {
-                            extract_text_and_attachments(v, is_responses, attachments)
+                            extract_text_and_attachments(v, is_responses, attachments, stats)
                         }
                     })
                     .or_else(|| {
@@ -1522,32 +1552,34 @@ fn render_turn_to_transcript(
                     .unwrap_or_default();
                 lines.push(format!(
                     "  <- Output: {}",
-                    truncate_middle(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
+                    stats.shorten(out_txt.trim(), MAX_TOOL_OUTPUT_SNIPPET)
                 ));
             }
-            "web_search_call" | "file_search_call" | "code_interpreter_call"
+            "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
             | "image_generation_call" => {
                 let detail = item
                     .get("action")
                     .or_else(|| item.get("queries"))
                     .or_else(|| item.get("code"))
-                    .map(|v| truncate_middle(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
+                    .map(|v| stats.shorten(&v.to_string(), MAX_TOOL_ARGS_SNIPPET))
                     .unwrap_or_default();
                 if !detail.is_empty() {
                     lines.push(format!("  -> {item_type}({detail})"));
                 }
             }
             "agent_message" => {
-                let author = item.get("author").and_then(Value::as_str).unwrap_or("agent");
+                let author = item
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent");
                 let txt = item
                     .get("content")
-                    .map(|c| extract_text_and_attachments(c, is_responses, attachments))
+                    .map(|c| extract_text_and_attachments(c, is_responses, attachments, stats))
                     .unwrap_or_default();
                 if !txt.is_empty() {
-                    lines.push(format!(
-                        "[Agent {author}]: {}",
-                        truncate_middle(&txt, 3000)
-                    ));
+                    lines.push(format!("[Agent {author}]: {}", stats.shorten(&txt, 3000)));
                 }
             }
             "reasoning" => {
@@ -1559,17 +1591,14 @@ fn render_turn_to_transcript(
                         .filter(|t| !t.is_empty())
                         .collect();
                     if !s.is_empty() {
-                        lines.push(format!(
-                            "  Reasoning: {}",
-                            truncate_middle(&s.join(" "), 500)
-                        ));
+                        lines.push(format!("  Reasoning: {}", stats.shorten(&s.join(" "), 500)));
                     }
                 }
             }
             _ => {
                 let content_txt = item
                     .get("content")
-                    .map(|c| extract_text_and_attachments(c, is_responses, attachments))
+                    .map(|c| extract_text_and_attachments(c, is_responses, attachments, stats))
                     .unwrap_or_default();
                 if let Some(tcs) = item.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {
@@ -1583,7 +1612,7 @@ fn render_turn_to_transcript(
                             .unwrap_or("");
                         lines.push(format!(
                             "  -> Call {name}({})",
-                            truncate_middle(args, MAX_TOOL_ARGS_SNIPPET)
+                            stats.shorten(args, MAX_TOOL_ARGS_SNIPPET)
                         ));
                     }
                 }
@@ -1605,7 +1634,7 @@ fn render_turn_to_transcript(
                         } else {
                             4000
                         };
-                        lines.push(format!("{label}: {}", truncate_middle(&content_txt, cap)));
+                        lines.push(format!("{label}: {}", stats.shorten(&content_txt, cap)));
                     }
                 }
             }
@@ -1701,7 +1730,15 @@ pub fn fold_body(
     keep_recent: usize,
     maximal: bool,
 ) -> FoldResult {
-    fold_body_with_watermark(body, session_key, dual_trigger, keep_recent, 0, maximal, false)
+    fold_body_with_watermark(
+        body,
+        session_key,
+        dual_trigger,
+        keep_recent,
+        0,
+        maximal,
+        false,
+    )
 }
 
 pub fn fold_body_reactive(
@@ -1710,7 +1747,14 @@ pub fn fold_body_reactive(
     keep_recent: usize,
 ) -> FoldResult {
     let pinned = session_key
-        .and_then(|sk| store().lock().ok()?.sessions.get(sk).map(|s| s.folded_boundary))
+        .and_then(|sk| {
+            store()
+                .lock()
+                .ok()?
+                .sessions
+                .get(sk)
+                .map(|s| s.folded_boundary)
+        })
         .unwrap_or(0);
     fold_body_with_watermark(
         body,
@@ -1739,7 +1783,7 @@ fn fold_body_with_watermark(
         new_items: 0,
         dual_before: 0,
         dual_after: 0,
-        folded_turn_count: 0,
+        stats: FoldStats::default(),
         new_boundary: pinned_boundary,
     };
     let Ok(mut val) = serde_json::from_slice::<Value>(body) else {
@@ -1826,48 +1870,52 @@ fn fold_body_with_watermark(
 
     // Cache `(transcript, attachments)` together so cache hits are 100% byte-identical
     // AND preserve screenshots from both `content` and tool `output`!
-    let (transcript, mut attachments) = if let Some((t, a)) = store()
-        .lock()
-        .ok()
-        .and_then(|mut s| {
+    let (transcript, mut attachments, stats) = if let Some(cached) =
+        store().lock().ok().and_then(|mut s| {
             s.folds.get_mut(&cache_key).map(|e| {
                 e.touched = Instant::now();
-                (e.transcript.clone(), e.attachments.clone())
+                (e.transcript.clone(), e.attachments.clone(), e.stats)
             })
         }) {
-        (t, a)
+        cached
     } else {
+        let mut stats = FoldStats {
+            steps: fold_n,
+            ..Default::default()
+        };
         let mut att = Vec::new();
         let mut sections = Vec::with_capacity(folded_steps.len());
         for (i, s) in folded_steps.iter().enumerate() {
-            let rendered = render_turn_to_transcript(i, s, is_responses, &mut att);
+            let rendered = render_turn_to_transcript(i, s, is_responses, &mut att, &mut stats);
             if !rendered.is_empty() {
                 sections.push(rendered);
             }
         }
         if att.len() > MAX_PRESERVED_ATTACHMENTS {
-            let drop_n = att.len() - MAX_PRESERVED_ATTACHMENTS;
-            att.drain(..drop_n);
+            stats.omitted_attachments = att.len() - MAX_PRESERVED_ATTACHMENTS;
+            att.drain(..stats.omitted_attachments);
         }
         let mut combined = sections.join("\n\n");
         if combined.chars().count() > MAX_FOLDED_ARCHIVE_CHARS {
-            combined = truncate_middle(&combined, MAX_FOLDED_ARCHIVE_CHARS);
+            combined = stats.shorten(&combined, MAX_FOLDED_ARCHIVE_CHARS);
         }
         let wrapped = format!(
-            "<compacted_conversation_history steps=\"1-{fold_n}\" note=\"Earlier completed conversation steps compacted losslessly; preserve all facts, file paths, decisions, and tool outcomes.\">\n{combined}\n</compacted_conversation_history>"
+            "<compacted_conversation_history steps=\"1-{fold_n}\" truncations=\"{}\" omitted_attachments=\"{}\" note=\"Earlier steps summarized. Long arguments, results and messages may be truncated. Re-read original files or ask for missing details before relying on omitted content.\">\n{combined}\n</compacted_conversation_history>",
+            stats.truncations, stats.omitted_attachments
         );
         if let Ok(mut s) = store().lock() {
             s.prune_if_needed();
             s.folds.insert(
                 cache_key,
                 FoldCacheEntry {
+                    stats,
                     transcript: wrapped.clone(),
                     attachments: att.clone(),
                     touched: Instant::now(),
                 },
             );
         }
-        (wrapped, att)
+        (wrapped, att, stats)
     };
 
     let folded_item = if is_responses {
@@ -1914,7 +1962,7 @@ fn fold_body_with_watermark(
     if !is_responses && tail_starts_with_user {
         new_arr.push(json!({
             "role": "assistant",
-            "content": "Understood, continuing with full prior context."
+            "content": "Continuing from the summary and recent messages."
         }));
     }
 
@@ -2001,7 +2049,7 @@ fn fold_body_with_watermark(
         new_items,
         dual_before: metrics_before.dual,
         dual_after: metrics_after.dual,
-        folded_turn_count: fold_n,
+        stats,
         new_boundary: fold_n,
     }
 }
@@ -2010,7 +2058,7 @@ fn fold_body_with_watermark(
 // 3. On-Demand `/v1/responses/compact` Escalation (cached per prefix)
 // ---------------------------------------------------------------------------
 
-/// Calls `{base_url}/responses/compact` when lossless folding alone cannot clear
+/// Calls `{base_url}/responses/compact` when bounded folding alone cannot clear
 /// a hard context/turn ceiling, caching the compacted output per conversation prefix.
 pub async fn try_compact_escalation(
     client: &reqwest::Client,
@@ -2092,7 +2140,7 @@ pub async fn try_compact_escalation(
     if !resp.status().is_success() {
         return None;
     }
-    let compact_json: Value = resp.json().await.ok()?;
+    let compact_json = crate::reply::json(resp, crate::reply::MAX_ANSWER).await?;
     let output = compact_json
         .get("output")
         .and_then(Value::as_array)?
@@ -2157,28 +2205,36 @@ mod tests {
 
     #[test]
     fn decode_inbound_gzip_body_round_trips() {
-        let original = br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
+        let original =
+            br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(original).unwrap();
         let gz = Bytes::from(enc.finish().unwrap());
         let mut h = axum::http::HeaderMap::new();
-        h.insert(axum::http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        h.insert(
+            axum::http::header::CONTENT_ENCODING,
+            "gzip".parse().unwrap(),
+        );
         let decoded = decode_inbound_body(&h, &gz).expect("gzip should decode");
         assert_eq!(decoded.as_ref(), original);
     }
 
     #[test]
     fn decode_inbound_zstd_body_round_trips() {
-        let original = br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
+        let original =
+            br#"{"model":"gpt-6.3-astra","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
         let zst_frame: &[u8] = &[
             40, 181, 47, 253, 32, 80, 77, 2, 0, 2, 69, 17, 24, 144, 167, 26, 3, 162, 84, 22, 179,
             221, 214, 168, 228, 131, 223, 255, 129, 65, 228, 111, 205, 198, 238, 44, 1, 47, 240,
             54, 133, 241, 77, 185, 73, 9, 30, 107, 178, 54, 158, 71, 233, 14, 128, 111, 91, 201,
-            60, 178, 233, 226, 168, 164, 46, 123, 92, 116, 89, 33, 196, 80, 144, 93, 132, 241,
-            147, 3, 133, 118, 1, 0,
+            60, 178, 233, 226, 168, 164, 46, 123, 92, 116, 89, 33, 196, 80, 144, 93, 132, 241, 147,
+            3, 133, 118, 1, 0,
         ];
         let mut h = axum::http::HeaderMap::new();
-        h.insert(axum::http::header::CONTENT_ENCODING, "zstd".parse().unwrap());
+        h.insert(
+            axum::http::header::CONTENT_ENCODING,
+            "zstd".parse().unwrap(),
+        );
         let decoded = decode_inbound_body(&h, &Bytes::from_static(zst_frame))
             .expect("zstd Codex frame should decode");
         assert_eq!(decoded.as_ref(), original);
@@ -2208,11 +2264,21 @@ mod tests {
         let sk = "p:proactive_watermark";
         let b50 = Bytes::from(make_responses_turns(50).to_string());
         let p1 = preflight(b50, Some(sk), FilterMode::Auto, 0, 20, 0, false);
-        assert!(p1.folded, "Auto mode must proactively compact when dual >= 86");
-        assert!(p1.dual_after < 60, "Post-fold dual={} must be well below 100", p1.dual_after);
+        assert!(
+            p1.folded,
+            "Auto mode must proactively compact when dual >= 86"
+        );
+        assert!(
+            p1.dual_after < 60,
+            "Post-fold dual={} must be well below 100",
+            p1.dual_after
+        );
 
         let v1: Value = serde_json::from_slice(&p1.body).unwrap();
-        let folded_txt_1 = v1["input"][1]["content"][0]["text"].as_str().unwrap().to_string();
+        let folded_txt_1 = v1["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Next 5 turns MUST reuse the EXACT SAME pinned folded watermark -> 100% cache hit!
         for extra in 1..=5 {
@@ -2266,8 +2332,12 @@ mod tests {
         for res in [r1, r2] {
             let v: Value = serde_json::from_slice(&res.body).unwrap();
             let content = v["input"][1]["content"].as_array().unwrap();
-            assert!(content.iter().any(|p| p["image_url"] == "data:image/png;base64,AAAA"));
-            assert!(content.iter().any(|p| p["image_url"] == "data:image/png;base64,BBBB"));
+            assert!(content
+                .iter()
+                .any(|p| p["image_url"] == "data:image/png;base64,AAAA"));
+            assert!(content
+                .iter()
+                .any(|p| p["image_url"] == "data:image/png;base64,BBBB"));
         }
     }
 
@@ -2329,7 +2399,46 @@ mod tests {
     }
 
     #[test]
-    fn single_prompt_120_autonomous_codex_tool_steps_with_reminders_fold_losslessly() {
+    fn clipping_and_omitted_attachments_are_counted_on_cached_prefixes_too() {
+        let mut request = make_responses_turns(120);
+        let images = request["input"][1]["content"].as_array_mut().unwrap();
+        for n in 0..MAX_PRESERVED_ATTACHMENTS + 3 {
+            images.push(json!({"type":"input_image", "image_url":format!("data:image/png;base64,fixture{n}")}));
+        }
+        request["input"][3]["output"] = json!(format!(
+            "{}middle-only{}",
+            "x".repeat(1400),
+            "z".repeat(1400)
+        ));
+        let body = Bytes::from(request.to_string());
+        let run = || fold_body(&body, Some("accounted-loss"), 86, 20, false);
+        let first = run();
+        assert!(first.changed && first.stats.steps > 0);
+        assert_eq!(
+            (first.stats.truncations, first.stats.omitted_attachments),
+            (1, 3)
+        );
+        let answer = String::from_utf8_lossy(&first.body);
+        assert!(answer.contains("omitted_attachments") && answer.contains("chars omitted"));
+        assert!(!answer.contains("middle-only"));
+        let cached = run();
+        assert_eq!(cached.stats, first.stats);
+        assert_eq!(cached.body, first.body);
+        let off = preflight(
+            body.clone(),
+            Some("accounted-loss"),
+            FilterMode::Off,
+            86,
+            20,
+            0,
+            false,
+        );
+        assert_eq!(off.body, body);
+        assert_eq!(off.fold_stats, FoldStats::default());
+    }
+
+    #[test]
+    fn single_prompt_120_autonomous_codex_tool_steps_with_reminders_keep_recent_tail() {
         let mut input = vec![
             json!({"role": "developer", "content": "You are Codex."}),
             json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Build the entire project end to end"}]}),
@@ -2356,16 +2465,35 @@ mod tests {
             input.push(json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<current_time_reminder>It is 2026-12-26</current_time_reminder>"}]}));
         }
         let body = Bytes::from(json!({"model": "gpt-6.3-astra", "input": input}).to_string());
-        let res = preflight(body, Some("p:single_auto_120"), FilterMode::Auto, 0, 20, 0, false);
-        assert!(res.folded, "Single-prompt 120-step autonomous Codex session MUST proactively compact!");
-        assert!(res.dual_after < 40, "Post-fold dual={} must be well below 100!", res.dual_after);
+        let res = preflight(
+            body,
+            Some("p:single_auto_120"),
+            FilterMode::Auto,
+            0,
+            20,
+            0,
+            false,
+        );
+        assert!(
+            res.folded,
+            "Single-prompt 120-step autonomous Codex session MUST proactively compact!"
+        );
+        assert!(
+            res.dual_after < 40,
+            "Post-fold dual={} must be well below 100!",
+            res.dual_after
+        );
 
         let v: Value = serde_json::from_slice(&res.body).unwrap();
         let arr = v["input"].as_array().unwrap();
         assert_eq!(arr[0]["role"], "developer");
         let folded_txt = arr[1]["content"][0]["text"].as_str().unwrap();
+        assert!(folded_txt.contains("may be truncated"));
         assert!(folded_txt.contains("Build the entire project end to end"));
-        assert!(!folded_txt.contains("<current_time_reminder>"), "Time reminder spam must be filtered from folded archive");
+        assert!(
+            !folded_txt.contains("<current_time_reminder>"),
+            "Time reminder spam must be filtered from folded archive"
+        );
         // Verify ZERO orphaned tool outputs in the native recent tail
         let mut seen = HashSet::new();
         for item in &arr[2..] {
@@ -2382,16 +2510,37 @@ mod tests {
 
     #[test]
     fn real_world_relay_errors_are_classified_accurately() {
-        assert!(is_turn_or_history_limit_error(400, "当前会话模型已回复 100 轮，达到上限"));
-        assert!(is_turn_or_history_limit_error(200, "session_turn_limit_exceeded: this conversation has reached 100 model turns"));
-        assert!(is_turn_or_history_limit_error(400, "上下文过长，请开启新对话"));
+        assert!(is_turn_or_history_limit_error(
+            400,
+            "当前会话模型已回复 100 轮，达到上限"
+        ));
+        assert!(is_turn_or_history_limit_error(
+            200,
+            "session_turn_limit_exceeded: this conversation has reached 100 model turns"
+        ));
+        assert!(is_turn_or_history_limit_error(
+            400,
+            "上下文过长，请开启新对话"
+        ));
         assert!(is_decrypt_error(400, "the encrypted content for item amsg_123 could not be verified. reason: encrypted content hydration failed"));
-        assert!(is_decrypt_error(200, "invalid_encrypted_content: organization_id did not match"));
-        assert!(is_session_request_limit_error(429, "本会话累计调用已达 100 次上限"));
+        assert!(is_decrypt_error(
+            200,
+            "invalid_encrypted_content: organization_id did not match"
+        ));
+        assert!(is_session_request_limit_error(
+            429,
+            "本会话累计调用已达 100 次上限"
+        ));
         assert!(!is_turn_or_history_limit_error(400, "invalid api key"));
         // B9 regressions: schema errors and standard RPM 429s must NOT false-trigger!
-        assert!(!is_turn_or_history_limit_error(400, "invalid schema in input array at index 2"));
-        assert!(!is_session_request_limit_error(429, "rate_limit_error: request_limit_exceeded per minute"));
+        assert!(!is_turn_or_history_limit_error(
+            400,
+            "invalid schema in input array at index 2"
+        ));
+        assert!(!is_session_request_limit_error(
+            429,
+            "rate_limit_error: request_limit_exceeded per minute"
+        ));
     }
 
     #[test]
@@ -2405,8 +2554,14 @@ mod tests {
             combined_gz.extend(enc.finish().unwrap());
         }
         let mut h = axum::http::HeaderMap::new();
-        h.append(axum::http::header::CONTENT_ENCODING, "identity".parse().unwrap());
-        h.append(axum::http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        h.append(
+            axum::http::header::CONTENT_ENCODING,
+            "identity".parse().unwrap(),
+        );
+        h.append(
+            axum::http::header::CONTENT_ENCODING,
+            "gzip".parse().unwrap(),
+        );
         let decoded = decode_inbound_body(&h, &Bytes::from(combined_gz))
             .expect("multi-member gzip across multiple headers must decode completely");
         assert_eq!(

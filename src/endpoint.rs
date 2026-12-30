@@ -1,9 +1,13 @@
 //! Shared by the backend and desktop window. The discovery file contains only a
 //! port number, never a URL; it cannot redirect the window to another host.
+use super::Url;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// The adjacent shell exits for a verified bundle, not a backend-only update.
+pub const REPLACE_UI: &[u8] = b"bundle";
 
 pub fn preferred() -> SocketAddr {
     let host = std::env::var("EXO_SWITCH_HOST").unwrap_or_else(|_| "127.0.0.1".into());
@@ -28,6 +32,19 @@ pub fn record_path(addr: SocketAddr) -> PathBuf {
             addr.ip().to_string().replace(':', "_"),
             addr.port()
         ))
+}
+
+/// Windows and Unix launchers use a local file, not a credential-bearing command line.
+pub fn launcher_url() -> Option<String> {
+    let addr = preferred();
+    if !addr.ip().is_loopback() {
+        return None;
+    }
+    let file = record_path(addr).with_extension("html");
+    if !file.is_file() {
+        return None;
+    }
+    Url::from_file_path(file).ok().map(|url| url.into())
 }
 
 pub fn remembered(preferred: SocketAddr) -> Option<SocketAddr> {

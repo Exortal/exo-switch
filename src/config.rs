@@ -1,11 +1,11 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const HOST: &str = "127.0.0.1";
 static ACTIVE_ADDR: OnceLock<std::net::SocketAddr> = OnceLock::new();
@@ -32,7 +32,10 @@ fn active_addr() -> std::net::SocketAddr {
 }
 
 pub fn listener_is_loopback() -> bool {
-    ACTIVE_ADDR.get_or_init(crate::endpoint::preferred).ip().is_loopback()
+    ACTIVE_ADDR
+        .get_or_init(crate::endpoint::preferred)
+        .ip()
+        .is_loopback()
 }
 
 pub fn resolved_update_repo(cfg_repo: &str) -> String {
@@ -54,12 +57,30 @@ pub fn base_local_url() -> String {
     format!("http://{}", active_addr())
 }
 
+/// Tests and the UI demo have their own home folder. They must not touch the apps,
+/// windows or startup settings of this computer.
+pub fn sandboxed() -> bool {
+    cfg!(test) && std::env::var_os("EXO_TEST_PROFILE").is_some()
+}
+
 pub fn home_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(dir) = std::env::var_os("EXO_TEST_PROFILE") {
         return PathBuf::from(dir);
     }
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// A Windows junction is a reparse point but need not be a symbolic link.
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
 }
 
 pub fn data_dir() -> PathBuf {
@@ -79,13 +100,24 @@ pub fn trace_log_path() -> PathBuf {
 }
 
 pub fn codex_config_path() -> PathBuf {
-    std::env::var_os("CODEX_HOME").map(PathBuf::from)
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home_dir().join(".codex")).join("config.toml")
+        .unwrap_or_else(|| home_dir().join(".codex"))
+        .join("config.toml")
+}
+
+/// Never share backups or undo steps across CODEX_HOME profiles. Legacy
+/// unscoped backups have no provenance, so leave them for manual recovery.
+pub fn codex_profile_id() -> String {
+    let hash = crate::updater::sha256_hex(codex_config_path().as_os_str().as_encoded_bytes());
+    hash[..24].to_string()
 }
 
 pub fn codex_backup_path() -> PathBuf {
-    data_dir().join("codex_config.backup.toml")
+    data_dir()
+        .join("codex_backups")
+        .join(format!("{}.toml", codex_profile_id()))
 }
 
 pub fn opencode_config_path() -> PathBuf {
@@ -150,12 +182,12 @@ pub fn claude_desktop_dirs() -> (PathBuf, PathBuf) {
             .unwrap_or_else(|| local_app_data.join("Claude"));
         let threep_dir = pick_windows_claude_dir(&local_app_data, true)
             .unwrap_or_else(|| local_app_data.join("Claude-3p"));
-        return (normal_dir, threep_dir);
+        (normal_dir, threep_dir)
     }
     #[cfg(target_os = "macos")]
     {
         let app_support = home_dir().join("Library").join("Application Support");
-        return (app_support.join("Claude"), app_support.join("Claude-3p"));
+        (app_support.join("Claude"), app_support.join("Claude-3p"))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -172,6 +204,11 @@ pub fn claude_desktop_profile_path() -> PathBuf {
     threep_dir
         .join("configLibrary")
         .join(format!("{}.json", EXO_CLAUDE_DESKTOP_PROFILE_ID))
+}
+
+/// Where Gemini CLI keeps how it signs in, among other settings.
+pub fn gemini_settings_path() -> PathBuf {
+    home_dir().join(".gemini").join("settings.json")
 }
 
 pub fn gemini_env_path() -> PathBuf {
@@ -237,6 +274,10 @@ pub struct ProviderEntry {
     pub stealth_pin_key: bool,
     #[serde(default = "default_true")]
     pub stealth_skip_probes: bool,
+    /// In Auto mode, permit a different endpoint on the same provider after
+    /// an explicit endpoint rejection. Strict passthrough is the default.
+    #[serde(default)]
+    pub stealth_protocol_retry: bool,
 }
 
 fn default_accent() -> String {
@@ -270,14 +311,15 @@ pub struct ProxyConfig {
     /// Proactive session alias rotation every N requests (0 = reactive only on session-limit errors).
     #[serde(default)]
     pub session_rotate_after: u64,
-    /// Escalate to `/v1/responses/compact` if lossless folding still hits a context/turn limit.
+    /// Escalate to `/v1/responses/compact` if bounded folding still hits a context/turn limit.
     #[serde(default = "default_true")]
     pub session_compact_fallback: bool,
     #[serde(default = "default_max_retries")]
     pub max_retries: usize,
     #[serde(default = "default_wire_via_proxy")]
     pub wire_via_proxy: bool,
-    #[serde(default = "default_restart_app")]
+    // The old restart_codex_on_switch default was true, not consent.
+    #[serde(default, rename = "restart_desktop_after_wiring")]
     pub restart_codex_on_switch: bool,
     #[serde(default = "default_true")]
     pub auto_failover: bool,
@@ -308,8 +350,7 @@ pub struct ProxyConfig {
     /// Opt-in exact-response cache outside the provider process.
     #[serde(default)]
     pub external_cache_enabled: bool,
-    /// Cache directory. Empty uses `~/ExoProxy/external-cache`; relative paths
-    /// are resolved against `~/ExoProxy`.
+    /// Optional bucket name inside ~/ExoProxy/external-cache. Never a path.
     #[serde(default)]
     pub external_cache_dir: String,
     #[serde(default = "default_external_cache_ttl")]
@@ -327,6 +368,25 @@ pub struct ProxyConfig {
     /// Deliver notifications for blocked models (independent of enforcement).
     #[serde(default = "default_true")]
     pub notify_luna: bool,
+    /// Background work is a local choice, never granted by an imported backup.
+    #[serde(default)]
+    pub history_sources: BTreeSet<String>,
+    #[serde(default)]
+    pub location_lookups: bool,
+    #[serde(default)]
+    pub background_updates: bool,
+    #[serde(default)]
+    pub automatic_catalogs: bool,
+    #[serde(default)]
+    pub test_on_wire: bool,
+    #[serde(default = "default_true")]
+    pub log_proxy_events: bool,
+    /// Ask providers what is left while the Providers page is open.
+    #[serde(default)]
+    pub show_balances: bool,
+    /// Relays and signed-in accounts that answered when the user asked by hand.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub balance_providers: BTreeSet<String>,
     /// Show notices on top of other windows.
     #[serde(default = "default_true")]
     pub exa_overlay: bool,
@@ -376,9 +436,6 @@ fn default_max_retries() -> usize {
 fn default_wire_via_proxy() -> bool {
     true
 }
-fn default_restart_app() -> bool {
-    true
-}
 fn default_circuit_threshold() -> u32 {
     3
 }
@@ -409,7 +466,7 @@ impl Default for ProxyConfig {
             session_compact_fallback: true,
             max_retries: default_max_retries(),
             wire_via_proxy: true,
-            restart_codex_on_switch: true,
+            restart_codex_on_switch: false,
             auto_failover: true,
             strict_model_failover: true,
             failover_queue: Vec::new(),
@@ -428,6 +485,14 @@ impl Default for ProxyConfig {
             blocked_models: Vec::new(),
             hide_mascot: false,
             notify_luna: true,
+            history_sources: Default::default(),
+            location_lookups: false,
+            background_updates: false,
+            automatic_catalogs: false,
+            test_on_wire: false,
+            log_proxy_events: true,
+            show_balances: false,
+            balance_providers: Default::default(),
             exa_overlay: true,
             auto_check: Default::default(),
             dubias: Default::default(),
@@ -500,14 +565,76 @@ pub fn slugify_provider_id(name: &str) -> String {
     }
 }
 
+fn loopback_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+pub fn loopback_base(url: &str) -> bool {
+    reqwest::Url::parse(&normalize_base_url(url)).is_ok_and(|parsed| loopback_host(&parsed))
+}
+
+impl ProviderEntry {
+    /// Older configurations could put credentials in the URL or in custom
+    /// headers. Do not copy those into the editor or a shareable backup.
+    pub fn omit_credentials(&mut self) {
+        self.keys.clear();
+        self.extra_headers.clear();
+        self.base_url = normalize_base_url(&self.base_url);
+        self.mirror_urls = self.public_mirrors();
+    }
+
+    pub fn public_mirrors(&self) -> Vec<String> {
+        self.mirror_urls
+            .iter()
+            .map(|url| normalize_base_url(url))
+            .filter(|url| !url.is_empty())
+            .collect()
+    }
+
+    /// An empty key is a deliberate anonymous slot for loopback inference.
+    /// None means this provider is unavailable without a live session.
+    pub fn relay_key(&self) -> Option<&str> {
+        let url = reqwest::Url::parse(&normalize_base_url(&self.base_url)).ok()?;
+        self.keys
+            .iter()
+            .map(|k| k.trim())
+            .find(|k| !k.is_empty())
+            .or_else(|| loopback_host(&url).then_some(""))
+    }
+
+    pub fn usable(&self, cfg: &ProxyConfig, pid: &str) -> bool {
+        self.relay_key().is_some() || cfg.sessions.service(pid, self).is_some()
+    }
+}
+
 pub fn normalize_base_url(url: &str) -> String {
     let mut u = url.trim().trim_end_matches('/').to_string();
     if u.is_empty() {
         return String::new();
     }
-    let low = u.to_lowercase();
-    if !low.starts_with("http://") && !low.starts_with("https://") {
+    if !u.contains("://") {
         u = format!("https://{}", u);
+    }
+    let Ok(parsed) = reqwest::Url::parse(&u) else {
+        return String::new();
+    };
+    let local = loopback_host(&parsed);
+    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && local))
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || u.contains('\\')
+        || u.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return String::new();
     }
     let authority = u.split_once("://").map(|(_, rest)| rest).unwrap_or(&u);
     if !authority.contains('/') {
@@ -517,18 +644,15 @@ pub fn normalize_base_url(url: &str) -> String {
 }
 
 pub fn extract_host(url: &str) -> String {
-    let trimmed = url.trim();
-    let stripped = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let host_port = stripped.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.to_lowercase()
+    // Deriving labels from the first colon-separated part can reveal the
+    // username of a rejected legacy URL instead of its actual host.
+    reqwest::Url::parse(&normalize_base_url(url))
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+        })
+        .unwrap_or_default()
 }
 
 pub fn is_real_openai_url(url: &str) -> bool {
@@ -583,20 +707,121 @@ pub fn resolve_provider_display_name(pid: &str, entry: Option<&ProviderEntry>) -
     }
 }
 
+/// Why the settings can't be saved, when saving could destroy the only copy.
+static SAVING_BLOCKED: Mutex<Option<String>> = Mutex::new(None);
+/// What to tell the person about damaged settings.
+static SETTINGS_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why the last save failed, until one works.
+static SAVE_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn settings_notice() -> Option<String> {
+    let read = |m: &Mutex<Option<String>>| m.lock().ok().and_then(|n| n.clone());
+    read(&SAVE_PROBLEM).or_else(|| read(&SETTINGS_NOTICE))
+}
+
+fn backup_path() -> PathBuf {
+    data_dir().join("proxy_config.backup.json")
+}
+
+fn parse_config(raw: &[u8]) -> Option<ProxyConfig> {
+    serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()
+}
+
+/// Reads a file, waiting a moment if a virus scanner or sync tool holds it.
+fn read_patiently(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    for wait in [20, 60, 150] {
+        match fs::read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    fs::read(path)
+}
+
+/// Moves damaged settings out of the way, so they can still be repaired by hand.
+fn set_aside(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let aside = data_dir().join(format!(
+        "proxy_config.damaged-{stamp}-{}.json",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::rename(path, &aside).or_else(|_| fs::copy(path, &aside).map(|_| ()))?;
+    Ok(aside)
+}
+
+/// The saved settings. Damaged ones are kept aside and the last good copy is used.
+fn read_config() -> ProxyConfig {
+    let path = config_path();
+    let raw = match read_patiently(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !backup_path().exists() => {
+            return ProxyConfig::default();
+        }
+        raw => raw,
+    };
+    if let Some((raw, cfg)) = raw
+        .as_ref()
+        .ok()
+        .and_then(|raw| Some((raw, parse_config(raw)?)))
+    {
+        if fs::read(backup_path()).ok().as_ref() != Some(raw) {
+            let _ = atomic_write_file(&backup_path(), raw);
+        }
+        return cfg;
+    }
+
+    let backup = fs::read(backup_path())
+        .ok()
+        .and_then(|raw| parse_config(&raw));
+    let (problem, safe) = match raw {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ("Your settings file was missing.".to_string(), true)
+        }
+        Err(e) => (format!("Exo couldn't read {}: {e}.", path.display()), false),
+        Ok(_) => match set_aside(&path) {
+            Ok(aside) => (
+                format!(
+                    "Your settings file was damaged. It is kept as {}.",
+                    aside.display()
+                ),
+                true,
+            ),
+            Err(e) => (
+                format!(
+                    "Your settings file {} is damaged and couldn't be moved: {e}.",
+                    path.display()
+                ),
+                false,
+            ),
+        },
+    };
+    let used = if backup.is_some() {
+        "Exo is using the last good copy."
+    } else {
+        "Exo started with default settings."
+    };
+    let notice = format!("{problem} {used}");
+    trace_line(&format!("SETTINGS        | {notice}"));
+    if !safe {
+        *SAVING_BLOCKED.lock().unwrap() = Some(format!("{problem} Fix the file and restart Exo."));
+    }
+    *SETTINGS_NOTICE.lock().unwrap() = Some(notice);
+    let restored = backup.is_some() && safe;
+    let cfg = backup.unwrap_or_default();
+    if restored {
+        let _ = save_config(&cfg);
+    }
+    cfg
+}
+
 pub fn load_config() -> ProxyConfig {
     let _ = fs::create_dir_all(data_dir());
-    let path = config_path();
-    let mut cfg = if path.exists() {
-        match fs::read_to_string(&path) {
-            Ok(raw) => {
-                let clean = raw.trim_start_matches('\u{feff}');
-                serde_json::from_str::<ProxyConfig>(clean).unwrap_or_default()
-            }
-            Err(_) => ProxyConfig::default(),
-        }
-    } else {
-        ProxyConfig::default()
-    };
+    *SAVING_BLOCKED.lock().unwrap() = None;
+    *SETTINGS_NOTICE.lock().unwrap() = None;
+    *SAVE_PROBLEM.lock().unwrap() = None;
+    let mut cfg = read_config();
 
     // Migrate legacy aggressive turn-trimming defaults (80/30) to 0/0 (off) so Codex
     // never silently loses mid-conversation context or repeats completed tool steps.
@@ -628,7 +853,9 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&tmp).map_err(|e| format!("create temp file failed: {e}"))?;
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create temp file failed: {e}"))?;
     let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = written {
@@ -642,33 +869,46 @@ pub fn atomic_write_file(path: &std::path::Path, content: &[u8]) -> Result<(), S
                 std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
             }
             Err(e) => {
-                // On Windows, AV or concurrent readers can briefly hold rename locks;
-                // fall back to direct overwrite only when retrying rename still fails.
-                #[cfg(windows)]
-                {
-                    let res = fs::write(path, content);
-                    let _ = fs::remove_file(&tmp);
-                    return res.map_err(|e2| format!("replace file failed: {e} / {e2}"));
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!("replace file failed: {e}"));
-                }
+                // Never fall back to a truncating overwrite of a file in use.
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("replace file failed: {e}"));
             }
         }
     }
     Ok(())
 }
 
+/// Saves the settings. Many callers can't answer with an error, so a failure is
+/// also shown in the dashboard.
 pub fn save_config(cfg: &ProxyConfig) -> Result<(), String> {
+    let saved = write_config(cfg);
+    let problem = saved.as_ref().err().map(|e| {
+        format!("Exo couldn't save your settings, so the last change was not applied. {e}")
+    });
+    if let Some(problem) = &problem {
+        trace_line(&format!("SETTINGS        | {problem}"));
+    }
+    if let Ok(mut shown) = SAVE_PROBLEM.lock() {
+        *shown = problem;
+    }
+    saved
+}
+
+fn write_config(cfg: &ProxyConfig) -> Result<(), String> {
+    if let Some(problem) = SAVING_BLOCKED.lock().ok().and_then(|b| b.clone()) {
+        return Err(problem);
+    }
     let path = config_path();
     let body =
         serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize config failed: {}", e))?;
-    atomic_write_file(&path, format!("{}\n", body).as_bytes())
+    let body = format!("{body}\n");
+    atomic_write_file(&path, body.as_bytes())?;
+    // Second, so at least one of the two is whole at any moment.
+    let _ = atomic_write_file(&backup_path(), body.as_bytes());
+    Ok(())
 }
 
-fn is_valid_env_name(name: &str) -> bool {
+pub(crate) fn is_valid_env_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && !bytes[0].is_ascii_digit()
@@ -873,10 +1113,23 @@ fn linux_autostart_path() -> PathBuf {
         .join("exo-switch.desktop")
 }
 
+/// Fixtures with their own profile keep user variables in memory, never in the real account.
+#[cfg(test)]
+fn test_env() -> Option<std::sync::MutexGuard<'static, std::collections::HashMap<String, String>>> {
+    static VARS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::LazyLock::new(Default::default);
+    std::env::var_os("EXO_TEST_PROFILE")?;
+    Some(VARS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub fn get_user_env_var(name: &str) -> String {
     let key = name.trim();
     if key.is_empty() {
         return String::new();
+    }
+    #[cfg(test)]
+    if let Some(vars) = test_env() {
+        return vars.get(key).cloned().unwrap_or_default();
     }
     // On Unix, read our synchronized managed env file first (and respect tombstones)
     // so we never invoke unsafe multi-threaded `std::env::set_var` / `remove_var`.
@@ -925,6 +1178,11 @@ pub fn set_user_env_var(name: &str, value: &str) {
         return;
     }
     let clean = value.trim();
+    #[cfg(test)]
+    if let Some(mut vars) = test_env() {
+        vars.insert(key.to_string(), clean.to_string());
+        return;
+    }
     #[cfg(windows)]
     {
         std::env::set_var(key, clean);
@@ -960,6 +1218,11 @@ pub fn delete_user_env_var(name: &str) {
     if !is_valid_env_name(key) {
         return;
     }
+    #[cfg(test)]
+    if let Some(mut vars) = test_env() {
+        vars.remove(key);
+        return;
+    }
     #[cfg(windows)]
     {
         std::env::remove_var(key);
@@ -992,6 +1255,9 @@ pub fn delete_user_env_var(name: &str) {
 }
 
 pub fn is_auto_start_enabled() -> bool {
+    if sandboxed() {
+        return false;
+    }
     #[cfg(windows)]
     {
         use winreg::enums::HKEY_CURRENT_USER;
@@ -1018,6 +1284,9 @@ pub fn is_auto_start_enabled() -> bool {
 }
 
 pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    if sandboxed() {
+        return Err("Not in the demo.".to_string());
+    }
     #[cfg(windows)]
     {
         use winreg::enums::HKEY_CURRENT_USER;
@@ -1045,8 +1314,7 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
             let body = format_xdg_desktop_entry(&exe);
             atomic_write_file(&path, body.as_bytes())?;
         } else if path.exists() {
-            fs::remove_file(&path)
-                .map_err(|e| format!("remove autostart entry failed: {}", e))?;
+            fs::remove_file(&path).map_err(|e| format!("remove autostart entry failed: {}", e))?;
         }
         Ok(())
     }
@@ -1065,18 +1333,12 @@ pub fn resolve_active_provider<'a>(
         return None;
     }
     if let Some(ep) = explicit_pid {
-        if let Some(e) = cfg.providers.get(ep) {
-            return Some((
-                ep.to_string(),
-                e,
-                resolve_provider_display_name(ep, Some(e)),
-            ));
-        }
-        for (k, e) in &cfg.providers {
-            if k.eq_ignore_ascii_case(ep) {
-                return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
-            }
-        }
+        let entry = cfg.providers.get(ep)?;
+        return Some((
+            ep.to_string(),
+            entry,
+            resolve_provider_display_name(ep, Some(entry)),
+        ));
     }
     let def_pid = cfg.default_provider.trim();
     if !def_pid.is_empty() {
@@ -1089,9 +1351,7 @@ pub fn resolve_active_provider<'a>(
         }
     }
     for (k, e) in &cfg.providers {
-        if (!e.keys.is_empty() || cfg.sessions.slots(k, e).is_some())
-            && !e.base_url.trim().is_empty()
-        {
+        if e.usable(cfg, k) {
             return Some((k.clone(), e, resolve_provider_display_name(k, Some(e))));
         }
     }
@@ -1104,6 +1364,60 @@ pub fn resolve_active_provider<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_inference_is_only_for_loopback() {
+        let mut entry: ProviderEntry = serde_json::from_value(serde_json::json!({
+            "name":"test","base_url":"","keys":[" "]
+        }))
+        .unwrap();
+        for base in [
+            "http://localhost:8080/v1",
+            "http://127.0.0.2:8888",
+            "https://[::1]/test",
+        ] {
+            entry.base_url = base.into();
+            assert_eq!(entry.relay_key(), Some(""), "{base}");
+        }
+        for base in [
+            "http://0.0.0.0:8080",
+            "https://[::]",
+            "https://localhost.example.test/v1",
+            "https://192.168.1.1",
+            "http://example.test@localhost:9999",
+            "https://example.test/localhost",
+        ] {
+            entry.base_url = base.into();
+            assert_eq!(entry.relay_key(), None, "{base}");
+        }
+        entry.keys.push(" test-key ".into());
+        assert_eq!(entry.relay_key(), Some("test-key"));
+        entry.base_url = "http://127.0.0.1:8080".into();
+        assert_eq!(entry.relay_key(), Some("test-key"));
+    }
+
+    #[test]
+    fn credentials_only_travel_to_tls_or_loopback_addresses() {
+        for url in [
+            "file:///tmp/x",
+            "http://relay.example/v1",
+            "http://localhost.example/v1",
+            "https://name:password@relay.example",
+            "https://relay.example?key=fixture",
+            "https://relay.example/v1#other",
+            "https://relay.example/a b",
+        ] {
+            assert!(normalize_base_url(url).is_empty(), "{url}");
+        }
+        for url in [
+            "http://[::1]:8000",
+            "http://127.0.0.1:1234",
+            "http://localhost:9000",
+            "https://relay.example",
+        ] {
+            assert_eq!(normalize_base_url(url), format!("{url}/v1"));
+        }
+    }
 
     #[test]
     fn only_host_only_urls_get_the_default_v1_suffix() {
@@ -1141,7 +1455,8 @@ mod first_launch_tests {
         cfg.onboarding_seen = true;
         assert!(!cfg.mascot_hidden());
         cfg.hide_mascot = true;
-        let after: ProxyConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        let after: ProxyConfig =
+            serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
         assert!(after.mascot_hidden());
     }
 
@@ -1152,8 +1467,14 @@ mod first_launch_tests {
         assert!(!is_valid_env_name("BAD;rm"));
 
         let mut map = BTreeMap::new();
-        map.insert("OPENAI_BASE_URL".to_string(), "http://127.0.0.1:8791/v1".to_string());
-        map.insert("CUSTOM_NOTE".to_string(), "user's $HOME \"test\"".to_string());
+        map.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "http://127.0.0.1:8791/v1".to_string(),
+        );
+        map.insert(
+            "CUSTOM_NOTE".to_string(),
+            "user's $HOME \"test\"".to_string(),
+        );
         let sh = render_env_sh(&map);
         let parsed = parse_env_sh(&sh);
         assert_eq!(parsed, map);
@@ -1167,4 +1488,157 @@ mod first_launch_tests {
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true\n"));
         assert_eq!(extract_host("http://[::1]:8791/v1"), "::1");
     }
+}
+
+#[cfg(test)]
+mod damaged_settings_tests {
+    use super::*;
+    use crate::app_settings::tests::{fresh_profile, isolated_at};
+
+    fn with_provider() -> ProxyConfig {
+        let mut cfg = load_config();
+        let mut mine = cfg.providers.values().next().unwrap().clone();
+        mine.keys = vec!["fixture-only".into()];
+        cfg.providers.insert("mine".into(), mine);
+        save_config(&cfg).unwrap();
+        cfg
+    }
+
+    fn kept_aside() -> Vec<String> {
+        fs::read_dir(data_dir())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("damaged"))
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_damaged_settings_file_never_loses_providers() {
+        isolated_at(
+            "config::damaged_settings_tests::a_damaged_settings_file_never_loses_providers",
+            || {
+                for damage in [
+                    "",
+                    "{ \"providers\": {",
+                    "\0\0\0\0",
+                    "{\"providers\":\"not a list\"}",
+                ] {
+                    fresh_profile();
+                    with_provider();
+                    fs::write(config_path(), damage).unwrap();
+                    for start in 1..=2 {
+                        let cfg = load_config();
+                        assert_eq!(
+                            cfg.providers["mine"].keys,
+                            ["fixture-only"],
+                            "{damage:?}, start {start}"
+                        );
+                        save_config(&cfg).unwrap();
+                    }
+                    assert_eq!(kept_aside(), [damage]);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_damaged_file_without_a_backup_is_kept() {
+        isolated_at(
+            "config::damaged_settings_tests::a_damaged_file_without_a_backup_is_kept",
+            || {
+                fresh_profile();
+                fs::create_dir_all(data_dir()).unwrap();
+                let damaged = "{ \"providers\": { \"mine\": { \"api_key\": \"fixture-only\"";
+                fs::write(config_path(), damaged).unwrap();
+                assert!(!load_config().providers.is_empty());
+                load_config();
+                assert_eq!(kept_aside(), [damaged]);
+            },
+        );
+    }
+
+    #[test]
+    fn settings_that_cant_be_read_are_not_replaced() {
+        isolated_at(
+            "config::damaged_settings_tests::settings_that_cant_be_read_are_not_replaced",
+            || {
+                for has_backup in [true, false] {
+                    fresh_profile();
+                    with_provider();
+                    if !has_backup {
+                        fs::remove_file(backup_path()).unwrap();
+                    }
+                    let locked = lock(&config_path());
+                    let cfg = load_config();
+                    drop(locked);
+                    unlock(&config_path());
+                    assert!(settings_notice().is_some());
+                    assert_eq!(cfg.providers.contains_key("mine"), has_backup);
+                    assert!(save_config(&cfg).is_err());
+                    assert!(fs::read_to_string(config_path())
+                        .unwrap()
+                        .contains("fixture-only"));
+                    // Everything is normal again once the file can be read.
+                    assert!(load_config().providers.contains_key("mine"));
+                    assert_eq!(settings_notice(), None);
+                    save_config(&cfg).unwrap();
+                }
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    fn lock(path: &std::path::Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+    #[cfg(windows)]
+    fn unlock(_: &std::path::Path) {}
+
+    #[cfg(unix)]
+    fn lock(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+    }
+    #[cfg(unix)]
+    fn unlock(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn a_removed_provider_stays_removed() {
+        isolated_at(
+            "config::damaged_settings_tests::a_removed_provider_stays_removed",
+            || {
+                fresh_profile();
+                let mut cfg = with_provider();
+                cfg.providers.remove("mine");
+                save_config(&cfg).unwrap();
+                fs::write(config_path(), "{").unwrap();
+                assert!(!load_config().providers.contains_key("mine"));
+                assert!(!fs::read_to_string(backup_path())
+                    .unwrap()
+                    .contains("fixture-only"));
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_restart_requires_explicit_consent() {
+    assert!(!ProxyConfig::default().restart_codex_on_switch);
+    let load = |s: &str| {
+        serde_json::from_str::<ProxyConfig>(s)
+            .unwrap()
+            .restart_codex_on_switch
+    };
+    assert!(!load(r#"{"restart_codex_on_switch":true}"#));
+    assert!(load(r#"{"restart_desktop_after_wiring":true}"#));
 }

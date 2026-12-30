@@ -1,42 +1,38 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALL_DIR=%LOCALAPPDATA%\ExoSwitch"
-if exist "%INSTALL_DIR%\exo-switch.exe" (
-    set "EXE_PATH=%INSTALL_DIR%\exo-switch.exe"
-    set "WORK_DIR=%INSTALL_DIR%"
-    if exist "%INSTALL_DIR%\icon.ico" (
-        set "ICON_PATH=%INSTALL_DIR%\icon.ico"
-    ) else (
-        set "ICON_PATH=%~dp0assets\icon.ico"
-    )
-) else (
-    set "EXE_PATH=%~dp0target\release\exo-switch.exe"
-    set "WORK_DIR=%~dp0target\release"
-    set "ICON_PATH=%~dp0assets\icon.ico"
-)
-
+rem A portable copy takes precedence even if another copy is installed.
+set "EXE_PATH=%~dp0exo-switch.exe"
+if not exist "%EXE_PATH%" set "EXE_PATH=%LOCALAPPDATA%\ExoSwitch\exo-switch.exe"
+if not exist "%EXE_PATH%" set "EXE_PATH=%~dp0target\release\exo-switch.exe"
 if not exist "%EXE_PATH%" (
-    echo exo-switch.exe not found at "%EXE_PATH%". Run build.bat first.
-    if /i not "%~1"=="--quiet" pause
+    echo Exo Switch was not found. Extract the complete portable package or run build.bat.
+    if "%~1"=="" pause
     exit /b 1
 )
+for %%F in ("%EXE_PATH%") do set "WORK_DIR=%%~dpF"
+set "ICON_PATH=%WORK_DIR%icon.ico"
+if not exist "%ICON_PATH%" set "ICON_PATH=%~dp0assets\icon.ico"
+if not exist "%ICON_PATH%" set "ICON_PATH=%EXE_PATH%"
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ws = New-Object -ComObject WScript.Shell; " ^
-  "$exe = '%EXE_PATH%'; $wd = '%WORK_DIR%'; $ico = '%ICON_PATH%'; " ^
-  "$desktop = [Environment]::GetFolderPath('Desktop'); " ^
-  "$startMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Exo Switch.lnk'; " ^
-  "foreach ($lnkPath in @((Join-Path $desktop 'Exo Switch.lnk'), $startMenu)) { " ^
-  "  $sc = $ws.CreateShortcut($lnkPath); " ^
-  "  $sc.TargetPath = $exe; " ^
-  "  $sc.WorkingDirectory = $wd; " ^
-  "  if (Test-Path -LiteralPath $ico) { $sc.IconLocation = ($ico + ',0'); } " ^
-  "  $sc.Description = 'Exo Switch — Codex Switcher & Local AI Proxy'; " ^
+if /i "%~1"=="--dry-run" (
+    echo "%EXE_PATH%"
+    exit /b 0
+)
+
+powershell.exe -NoProfile -NonInteractive -Command ^
+  "$ErrorActionPreference = 'Stop'; $ws = New-Object -ComObject WScript.Shell; " ^
+  "foreach ($folder in 'Desktop', 'Programs') { " ^
+  "  $path = Join-Path ([Environment]::GetFolderPath($folder)) 'Exo Switch.lnk'; " ^
+  "  $sc = $ws.CreateShortcut($path); " ^
+  "  $sc.TargetPath = $env:EXE_PATH; " ^
+  "  $sc.WorkingDirectory = $env:WORK_DIR; " ^
+  "  $sc.IconLocation = $env:ICON_PATH + ',0'; " ^
+  "  $sc.Description = 'Exo Switch - local AI proxy'; " ^
   "  $sc.Save(); " ^
   "} " ^
-  "Write-Host ('Shortcuts updated to ' + $exe)"
-
+  "Write-Host ('Shortcuts updated to ' + $env:EXE_PATH)"
+set "RESULT=%ERRORLEVEL%"
 if /i not "%~1"=="--quiet" pause
-endlocal
+exit /b %RESULT%

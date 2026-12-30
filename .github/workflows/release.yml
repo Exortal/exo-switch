@@ -17,7 +17,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -28,12 +28,15 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve version & tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
         shell: pwsh
         run: |
           $cargoToml = Get-Content -Raw Cargo.toml
@@ -42,17 +45,23 @@ jobs:
           } else {
             throw "Could not parse version from Cargo.toml"
           }
-          $tag = if ("${{ github.event_name }}" -eq "push") {
-            "${{ github.ref_name }}"
-          } elseif ("${{ inputs.tag }}" -ne "") {
-            "${{ inputs.tag }}"
+          $tag = if ($env:GITHUB_EVENT_NAME -eq "push") {
+            $env:GITHUB_REF_NAME
+          } elseif ($env:INPUT_TAG) {
+            $env:INPUT_TAG
           } else {
             "v$cargoVer"
           }
-          $ver = $tag.TrimStart('v', 'V')
-          if ($ver -ne $cargoVer) {
-            throw "Tag version ($ver) differs from Cargo.toml ($cargoVer)."
+          if ($cargoVer -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "Only stable major.minor.patch releases are supported."
           }
+          if ($tag -cne "v$cargoVer") {
+            throw "Expected release tag v$cargoVer."
+          }
+          if ($env:DRY_RUN -ne 'true' -and $env:GITHUB_REF -cne "refs/tags/$tag") {
+            throw "Publish from the matching version tag or choose dry_run."
+          }
+          $ver = $cargoVer
           $tauriToml = Get-Content -Raw -LiteralPath "src-tauri\Cargo.toml"
           if ($tauriToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             $tauriVer = $Matches[1]
@@ -64,86 +73,48 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Resolved release: tag=$tag version=$ver"
 
-      - name: Security & secret hygiene audit
+      - name: Check tracked files for secrets
         shell: pwsh
-        run: |
-          $patterns = @('\bsk-proj-[A-Za-z0-9_-]{20,}\b', '\bsk-ant-[A-Za-z0-9_-]{20,}\b', '\bsk-or-v1-[A-Za-z0-9_-]{20,}\b', '\bAIzaSy[A-Za-z0-9_-]{25,}\b', '\bghp_[A-Za-z0-9]{20,}\b', '\bAKIA[0-9A-Z]{16}\b')
-          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1,*.sh |
-            Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
-          foreach ($f in $files) {
-            $txt = Get-Content -Raw -LiteralPath $f.FullName -ErrorAction SilentlyContinue
-            foreach ($p in $patterns) {
-              if ($txt -match $p) {
-                throw "Secret hygiene check failed: $($f.FullName) matched $p"
-              }
-            }
-          }
-          Write-Host "Hygiene audit passed: zero leaked keys."
+        run: ./scripts/check-secrets.ps1
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
             src-tauri
 
-      - name: Run Rust test suite
-        run: cargo test --locked
+      - name: Run locked tests in both workspaces
+        run: |
+          cargo test --locked --all-targets
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Build LTO-optimized Windows release binary
-        run: cargo build --release --locked
-
-      - name: Build Tauri window
-        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
-
-      - name: Build installer
+      - name: Build locked Windows executables with remapped source paths
         shell: pwsh
         run: |
-          function Find-Iscc {
-            Get-ChildItem "${env:ProgramFiles(x86)}", "$env:ProgramFiles" -Filter "Inno Setup *" -Directory |
-              ForEach-Object { Join-Path $_.FullName "ISCC.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not (Find-Iscc)) {
-            choco install innosetup --no-progress -y
-            if ($LASTEXITCODE -ne 0) { throw "Could not install Inno Setup" }
-          }
-          $iscc = Find-Iscc
-          & $iscc /Q "/DAppVersion=${{ steps.meta.outputs.version }}" installer\ExoSwitch.iss
-          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+          . ./scripts/release-env.ps1 -Package
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
 
-      - name: Package Windows release artifacts
+      - name: Verify executable versions, portable shortcuts and package contents
         shell: pwsh
-        run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+        run: ./scripts/package-windows.ps1
 
-          $exeSrc = "target\release\exo-switch.exe"
-          if (-not (Test-Path $exeSrc)) { throw "Missing $exeSrc" }
-          $uiSrc = "src-tauri\target\release\exo-switch-ui.exe"
-          if (-not (Test-Path $uiSrc)) { throw "Missing $uiSrc" }
-
-          Copy-Item $exeSrc "dist\exo-switch.exe" -Force
-
-          $stage = "dist\stage\exo-switch-$ver-windows-x64"
-          New-Item -ItemType Directory -Force -Path "$stage" | Out-Null
-          Copy-Item $exeSrc "$stage\exo-switch.exe" -Force
-          Copy-Item $uiSrc "$stage\exo-switch-ui.exe" -Force
-          if (Test-Path "assets\icon.ico") { Copy-Item "assets\icon.ico" "$stage\icon.ico" -Force }
-          Copy-Item "install-shortcuts.bat" "$stage\" -Force
-          Copy-Item ".env.example" "$stage\" -Force
-          Copy-Item "proxy_config.example.json" "$stage\" -Force
-          Copy-Item "README.md" "$stage\" -Force
-          Copy-Item "LICENSE","THIRD_PARTY_NOTICES.md","CHANGELOG.md" "$stage\" -Force
-
-          $zipPath = "dist\exo-switch-v$ver-windows-x64.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
-          Remove-Item -Recurse -Force "dist\stage"
+      - name: Compile the installer and verify its version
+        shell: pwsh
+        env:
+          EXO_RUNNER: ${{ runner.environment }}
+        run: ./scripts/build-installer.ps1 -InstallCompilerOnRunner
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-windows-x64
           path: |
@@ -157,7 +128,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux GTK3 & WebKitGTK 4.1 dependencies
         run: |
@@ -171,20 +144,27 @@ jobs:
             xdg-utils
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
             src-tauri
 
-      - name: Build LTO-optimized Linux release binary
-        run: cargo build --release --locked
+      - name: Run locked tests in both workspaces
+        run: |
+          cargo test --locked --all-targets
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Tauri window (Linux)
-        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+      - name: Build locked Linux executables with remapped source paths
+        run: |
+          source scripts/release-env.sh
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
 
       - name: Package Linux release artifacts
         env:
@@ -203,32 +183,33 @@ jobs:
           cp .env.example proxy_config.example.json README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md "$STAGE/"
 
           tar -C dist/stage -czf "dist/exo-switch-v${VER}-linux-x64.tar.gz" "exo-switch-v${VER}-linux-x64"
-          rm -rf dist/stage
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-linux-x64
           path: |
             dist/exo-switch-linux-x64
             dist/exo-switch-v${{ needs.build-windows.outputs.version }}-linux-x64.tar.gz
 
-  publish:
-    name: Checksums & Publish GitHub Release
+  bundle:
+    name: Checksums & Release Bundle
     needs: [build-windows, build-linux]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-windows-x64
           path: dist
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-linux-x64
           path: dist
@@ -266,7 +247,7 @@ jobs:
 
           # Exo Switch `{tag}`
 
-          **{title}**  
+          **{title}**<br/>
           *Native Rust Local AI Proxy for Codex Desktop · Claude Code · DeepSeek · OpenCode · Gemini CLI*
 
           <p>
@@ -289,7 +270,7 @@ jobs:
 
           ## How to Install / Upgrade
 
-          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). From v1.4 on, the in-app updater handles upgrades automatically.
+          **Windows x64:** Download **`ExoSwitch-Setup-v{ver}.exe`** and run it (or use portable **`exo-switch-v{ver}-windows-x64.zip`**). Requires WebView2. On Windows 10 and 11, these package builds do not need a separate Visual C++ redistributable. Quit the window and tray before a manual upgrade. The in-app installer needs a recent, signed-in GitHub CLI (gh) to verify the checksum manifest attestation.
 
           **Linux x64:** Download **`exo-switch-v{ver}-linux-x64.tar.gz`**, extract it, and run `./install-linux.sh` (add `--autostart` for login startup). Requires `webkit2gtk-4.1` and `gtk3` for the desktop window; the `exo-switch` backend also runs headless or in any browser with zero GTK deps.
 
@@ -301,7 +282,7 @@ jobs:
           ```
 
           > [!NOTE]
-          > **Windows SmartScreen:** Because this open-source binary is unsigned, Windows Defender SmartScreen may show a one-time *"Windows protected your PC"* dialog. Click **More info → Run anyway**, or verify the file hash against `SHA256SUMS.txt` above.
+          > Verify the downloaded `SHA256SUMS.txt` with `gh attestation verify SHA256SUMS.txt --repo {repo} --signer-workflow {repo}/.github/workflows/release.yml --source-ref refs/tags/{tag} --deny-self-hosted-runners`, then compare your download's SHA-256 with that file. Do not install on a mismatch. GitHub provenance is not an Authenticode signature; Windows may still report an unknown publisher.
 
           </details>
           """
@@ -309,7 +290,7 @@ jobs:
           PY
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
           path: |
@@ -321,15 +302,47 @@ jobs:
             dist/SHA256SUMS.txt
             dist/RELEASE_NOTES.md
 
+  attest:
+    if: ${{ inputs.dry_run != true && github.ref_type == 'tag' }}
+    name: Attest the versioned checksum manifest
+    needs: [build-windows, bundle]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
+          path: dist
+      - name: Verify the release files before attesting
+        run: cd dist && sha256sum --strict --check SHA256SUMS.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/SHA256SUMS.txt
+          create-storage-record: false
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, attest]
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: exo-switch-${{ needs.build-windows.outputs.tag }}-all
+          path: dist
       - name: Publish GitHub Release
-        if: ${{ inputs.dry_run != true }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ needs.build-windows.outputs.tag }}
           name: Exo Switch ${{ needs.build-windows.outputs.tag }}
           body_path: dist/RELEASE_NOTES.md
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
             dist/ExoSwitch-Setup-v${{ needs.build-windows.outputs.version }}.exe
             dist/exo-switch.exe

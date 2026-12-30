@@ -1,4 +1,4 @@
-use crate::config::{get_user_env_var, set_user_env_var, ProviderEntry, ProxyConfig};
+use crate::config::{get_user_env_var, ProviderEntry, ProxyConfig};
 use std::collections::BTreeMap;
 
 pub struct BuiltinProvider {
@@ -166,10 +166,7 @@ pub const BUILTIN_PROVIDERS: &[BuiltinProvider] = &[
         accent: "#22C55E",
         default_key: "",
         default_model: "gpt-6.3-astra:free",
-        headers: &[
-            ("X-ExosAI-Client", "codex"),
-            ("X-ExosAI-Free-Only", "true"),
-        ],
+        headers: &[("X-ExosAI-Client", "codex"), ("X-ExosAI-Free-Only", "true")],
     },
     BuiltinProvider {
         id: "fxqidian",
@@ -214,13 +211,10 @@ pub fn builtin_order_index(pid: &str) -> usize {
 }
 
 /// Seeds built-in providers without overwriting user customizations,
-/// and syncs Windows User env vars with default/configured keys.
+/// and reads existing keys without changing the user environment.
 pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
     for bp in BUILTIN_PROVIDERS {
         let env_val = get_user_env_var(bp.env_key);
-        if env_val.is_empty() && !bp.default_key.is_empty() {
-            set_user_env_var(bp.env_key, bp.default_key);
-        }
         let resolved_key = if !env_val.is_empty() {
             env_val
         } else {
@@ -240,7 +234,11 @@ pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
             if existing.default_model.is_empty() && !bp.default_model.is_empty() {
                 existing.default_model = bp.default_model.to_string();
             }
-            if existing.keys.is_empty() && !resolved_key.is_empty() {
+            if existing.keys.is_empty()
+                && !resolved_key.is_empty()
+                && crate::config::normalize_base_url(&existing.base_url)
+                    == crate::config::normalize_base_url(bp.base_url)
+            {
                 existing.keys.push(resolved_key);
             }
             for (hk, hv) in bp.headers {
@@ -280,6 +278,7 @@ pub fn merge_builtin_providers(cfg: &mut ProxyConfig) {
                     decacher_mode: String::new(),
                     stealth_pin_key: true,
                     stealth_skip_probes: true,
+                    stealth_protocol_retry: false,
                 },
             );
         }

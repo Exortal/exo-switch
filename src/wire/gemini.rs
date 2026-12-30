@@ -9,12 +9,12 @@
 //! call by tool name, in order. And a part flagged `thought` is the model's
 //! reasoning, which has no Responses counterpart: it is left out here.
 
-use super::{arr, data_of, now, num, s, split_data_url, sse, text_of, uid};
+use super::{arr, data_of, now, num, s, signatures, split_data_url, sse, text_of, uid};
+use crate::features::{numbered_event, responses_usage};
 use bytes::Bytes;
-use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -28,20 +28,39 @@ pub struct GeminiCall {
     pub stream: bool,
 }
 
-/// Reads the call off a path, with or without the `/v1beta` clients put in
-/// front of it.
+/// The last colon separates the action. Qualified model IDs can themselves
+/// contain slashes and colons (e.g. `exo/relay/org/model:free`).
+pub(crate) fn model_action(subpath: &str) -> Option<(&str, &str)> {
+    // Also recognize project-scoped paths for metering and Privacy Guard.
+    // Only the standard resource form is rewritten by the generation adapter.
+    let mut tail = subpath.trim_matches('/');
+    loop {
+        let (segment, rest) = tail.split_once('/')?;
+        tail = rest;
+        if segment.eq_ignore_ascii_case("models") {
+            break;
+        }
+    }
+    let (model, action) = tail.rsplit_once(':')?;
+    let model = model.strip_prefix("models/").unwrap_or(model).trim();
+    if model.is_empty()
+        || !["generateContent", "streamGenerateContent", "countTokens"]
+            .iter()
+            .any(|known| action.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    Some((model, action))
+}
+
 pub fn parse_call(subpath: &str) -> Option<GeminiCall> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r"^(?i)(?:v1(?:beta|alpha)?/)?models/([^:]+):(streamGenerateContent|generateContent)$",
-        )
-        .expect("gemini call regex")
-    });
-    let caps = re.captures(subpath.trim_matches('/'))?;
+    let (model, action) = model_action(subpath)?;
+    if action.eq_ignore_ascii_case("countTokens") {
+        return None;
+    }
     Some(GeminiCall {
-        model: bare_model(&caps[1]),
-        stream: caps[2].eq_ignore_ascii_case("streamGenerateContent"),
+        model: model.to_owned(),
+        stream: action.eq_ignore_ascii_case("streamGenerateContent"),
     })
 }
 
@@ -55,9 +74,19 @@ pub fn is_model_list(subpath: &str) -> bool {
 
 /// Whether a path is Gemini's `:countTokens`.
 pub fn is_count_tokens(subpath: &str) -> bool {
-    let path = subpath.trim_matches('/');
-    path.to_ascii_lowercase().ends_with(":counttokens")
-        && (path.starts_with("models/") || path.contains("/models/"))
+    model_action(subpath).is_some_and(|(_, action)| action.eq_ignore_ascii_case("countTokens"))
+}
+
+/// Vertex-style resource paths carry project/location/publisher segments before
+/// `models/`; standard Gemini requests start directly at `models/`.
+pub fn is_project_resource_path(subpath: &str) -> bool {
+    model_action(subpath).is_some_and(|_| {
+        !subpath
+            .trim_matches('/')
+            .split('/')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case("models"))
+    })
 }
 
 /// `models/gemini-2.5-pro` -> `gemini-2.5-pro`: the resource name clients
@@ -112,15 +141,24 @@ fn encode_segment(s: &str) -> String {
     out
 }
 
-/// Whether a base URL is Gemini's API by shape, which is what lets `auto`
-/// pick the Gemini bridge.
+/// Google's OpenAI compatibility path expects Chat Completions and bearer
+/// auth, even though it is on the same host as native Gemini.
+pub(crate) fn is_openai_compat(url: &str) -> bool {
+    url.trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with("/v1beta/openai")
+}
+
 pub fn is_gemini_endpoint(url: &str) -> bool {
+    if is_openai_compat(url) {
+        return false;
+    }
     let host = crate::config::extract_host(url);
-    let lower = url.to_ascii_lowercase();
+    let lower = url.trim_end_matches('/').to_ascii_lowercase();
     host == "generativelanguage.googleapis.com"
         || host == "ai.google.dev"
-        || lower.contains("/v1beta")
-        || lower.contains("/v1alpha")
+        || lower.ends_with("/v1beta")
+        || lower.ends_with("/v1alpha")
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +260,82 @@ fn tool_choice(src: Option<&Value>) -> Option<Value> {
         "ANY" => only.unwrap_or(json!("required")),
         _ => json!("auto"),
     })
+}
+
+// Gemini's OpenAPI dialect uses uppercase type names and nullable: true.
+// Walk only schema positions: properties named "nullable", examples, enum
+// values and default objects are user data, not schema keywords.
+fn json_schema(mut schema: Value) -> Value {
+    fn normalize(schema: &mut Value) {
+        let Some(obj) = schema.as_object_mut() else {
+            return;
+        };
+        for key in [
+            "properties",
+            "patternProperties",
+            "definitions",
+            "$defs",
+            "dependentSchemas",
+        ] {
+            if let Some(fields) = obj.get_mut(key).and_then(Value::as_object_mut) {
+                for field in fields.values_mut() {
+                    normalize(field);
+                }
+            }
+        }
+        for key in [
+            "items",
+            "prefixItems",
+            "contains",
+            "additionalProperties",
+            "propertyNames",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "not",
+            "if",
+            "then",
+            "else",
+            "unevaluatedProperties",
+        ] {
+            if let Some(child) = obj.get_mut(key) {
+                if let Some(list) = child.as_array_mut() {
+                    for sub in list {
+                        normalize(sub);
+                    }
+                } else {
+                    normalize(child);
+                }
+            }
+        }
+        match obj.get_mut("type") {
+            Some(Value::String(s)) => s.make_ascii_lowercase(),
+            Some(Value::Array(types)) => {
+                for ty in types {
+                    if let Value::String(s) = ty {
+                        s.make_ascii_lowercase();
+                    }
+                }
+            }
+            _ => {}
+        }
+        if obj.remove("nullable") == Some(Value::Bool(true)) {
+            // Adding "null" to type alone would still exclude it via enum,
+            // const, references or combinators.
+            let non_null = schema.take();
+            *schema = json!({"anyOf":[non_null, {"type":"null"}]});
+        }
+    }
+    normalize(&mut schema);
+    schema
+}
+
+fn parameters(declaration: &Value) -> Value {
+    ["parameters", "parametersJsonSchema"]
+        .into_iter()
+        .find_map(|k| declaration.get(k).filter(|v| v.is_object()).cloned())
+        .map(json_schema)
+        .unwrap_or_else(|| json!({ "type":"object", "properties":{} }))
 }
 
 /// Translates a `generateContent` request into a Responses request.
@@ -354,8 +468,7 @@ pub fn to_responses(body: &[u8], model: &str, stream: bool) -> Option<Bytes> {
                     "type": "function",
                     "name": name,
                     "description": declaration.get("description").cloned().unwrap_or(json!("")),
-                    "parameters": declaration.get("parameters").cloned()
-                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+                    "parameters": parameters(declaration)
                 }));
             }
         }
@@ -386,14 +499,14 @@ pub fn to_responses(body: &[u8], model: &str, stream: bool) -> Option<Bytes> {
         let json_wanted = s(cfg.get("responseMimeType")).is_some_and(|m| m.contains("json"));
         match cfg
             .get("responseJsonSchema")
-            .or_else(|| cfg.get("responseSchema"))
             .filter(|v| v.is_object())
+            .or_else(|| cfg.get("responseSchema").filter(|v| v.is_object()))
         {
             Some(schema) => {
                 out.insert(
                     "text".to_string(),
                     json!({
-                        "format": { "type": "json_schema", "name": "response", "schema": schema }
+                        "format": { "type": "json_schema", "name": "response", "schema": json_schema(schema.clone()) }
                     }),
                 );
             }
@@ -428,7 +541,7 @@ fn gemini_generation(model: &str) -> Option<u32> {
 
 /// The reasoning setting for a Gemini model: 2.5 takes a token budget, and
 /// 3 and later a level. Sending both is an error.
-fn thinking_config(model: &str, effort: &str) -> Value {
+pub fn thinking_config(model: &str, effort: &str) -> Value {
     if gemini_generation(model).is_some_and(|generation| generation >= 3) {
         let level = match effort {
             "none" | "minimal" => "minimal",
@@ -508,6 +621,7 @@ fn merge_turns(contents: Vec<Value>) -> Vec<Value> {
 /// Translates a Responses request into a `generateContent` request.
 pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
     let req: Value = serde_json::from_slice(body).ok()?;
+    let req = crate::codex_tools::with_plain_tools(req);
     let src = req.as_object()?;
     let mut out = Map::new();
 
@@ -573,10 +687,9 @@ pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
                     .and_then(|a| serde_json::from_str::<Value>(a).ok())
                     .filter(Value::is_object)
                     .unwrap_or_else(|| json!({}));
-                contents.push(json!({
-                    "role": "model",
-                    "parts": [{ "functionCall": { "name": name, "args": args } }]
-                }));
+                let mut part = json!({ "functionCall": { "name": name, "args": args } });
+                signatures::add_to_part(s(item.get("call_id")).unwrap_or(""), &mut part);
+                contents.push(json!({ "role": "model", "parts": [part] }));
             }
             "function_call_output" => {
                 let call_id = s(item.get("call_id")).unwrap_or("");
@@ -597,6 +710,7 @@ pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
         return None; // Do not substitute a fabricated prompt for unsupported input.
     }
     contents = merge_turns(contents);
+    signatures::fill_gaps(model, &mut contents);
     out.insert("contents".to_string(), Value::Array(contents));
     if !system.is_empty() {
         out.insert("systemInstruction".to_string(), json!({ "parts": system }));
@@ -656,8 +770,7 @@ pub fn from_responses(body: &[u8], model: &str) -> Option<Bytes> {
             tools.push(json!({
                 "name": name,
                 "description": declaration.get("description").cloned().unwrap_or(json!("")),
-                "parameters": declaration.get("parameters").cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+                "parametersJsonSchema": parameters(&declaration)
             }));
         }
     }
@@ -717,16 +830,16 @@ fn visible_parts(answer: &Value) -> Vec<&Value> {
 }
 
 /// A call part as a Responses `function_call` item. Gemini gives a call an
-/// id only sometimes, so one is made up for the rest.
-fn call_item(part: &Value, made_up: &mut usize, status: &str) -> (String, Value) {
+/// id only sometimes, so one that no other answer uses is made up for the rest.
+fn call_item(part: &Value, status: &str) -> (String, Value) {
     let call = part.get("functionCall").cloned().unwrap_or_default();
-    *made_up += 1;
     let call_id = call
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("call_{made_up}"));
+        .unwrap_or_else(|| format!("call_{}", uid()));
+    signatures::keep_from_part(&call_id, part);
     let args = call
         .get("args")
         .filter(|a| a.is_object())
@@ -745,7 +858,7 @@ fn call_item(part: &Value, made_up: &mut usize, status: &str) -> (String, Value)
 
 /// Usage as Gemini reports it: input, output and cached tokens. The prompt
 /// count already includes cache hits, and the total counts the reasoning.
-fn usage_of(answer: &Value) -> (u64, u64, u64) {
+pub(crate) fn usage_of(answer: &Value) -> (u64, u64, u64) {
     let usage = answer.get("usageMetadata");
     let input = num(usage.and_then(|u| u.get("promptTokenCount"))).unwrap_or(0);
     let cached = num(usage.and_then(|u| u.get("cachedContentTokenCount"))).unwrap_or(0);
@@ -786,12 +899,7 @@ fn response_body(
         "model": model,
         "output": output,
         "output_text": text,
-        "usage": {
-            "input_tokens": input,
-            "output_tokens": output_tokens,
-            "total_tokens": input + output_tokens,
-            "input_tokens_details": { "cached_tokens": cached }
-        },
+        "usage": responses_usage(input, output_tokens, cached),
         "error": null
     });
     if let Some(why) = why {
@@ -802,7 +910,6 @@ fn response_body(
 
 /// Translates a `generateContent` answer into a Responses answer.
 pub fn answer_to_responses(answer: &Value, requested_model: &str) -> Value {
-    let mut made_up = 0usize;
     let mut output: Vec<Value> = Vec::new();
     let mut text = String::new();
     for part in visible_parts(answer) {
@@ -810,7 +917,7 @@ pub fn answer_to_responses(answer: &Value, requested_model: &str) -> Value {
             text.push_str(t);
         }
         if part.get("functionCall").is_some() {
-            output.push(call_item(part, &mut made_up, "completed").1);
+            output.push(call_item(part, "completed").1);
         }
     }
     if !text.is_empty() || output.is_empty() {
@@ -865,10 +972,15 @@ pub struct FromGemini {
     text: String,
     text_open: bool,
     calls: Vec<Value>,
-    made_up: usize,
     /// Input, output and cached tokens, as far as the answers have said.
     pub usage: (u64, u64, u64),
     reason: Option<String>,
+    sequence: Cell<u64>,
+}
+
+/// Adds one numbered event of a Responses stream.
+fn add_event(sequence: &Cell<u64>, out: &mut Vec<u8>, event: &str, data: &Value) {
+    out.extend_from_slice(numbered_event(sequence, event, data).as_bytes());
 }
 
 impl FromGemini {
@@ -882,14 +994,10 @@ impl FromGemini {
             text: String::new(),
             text_open: false,
             calls: Vec::new(),
-            made_up: 0,
             usage: (0, 0, 0),
             reason: None,
+            sequence: Cell::new(0),
         }
-    }
-
-    fn event(out: &mut Vec<u8>, event: &str, data: &Value) {
-        out.extend(sse(Some(event), data));
     }
 
     fn start(&mut self, out: &mut Vec<u8>) {
@@ -897,7 +1005,8 @@ impl FromGemini {
             return;
         }
         self.started = true;
-        Self::event(
+        add_event(
+            &self.sequence,
             out,
             "response.created",
             &json!({
@@ -934,7 +1043,8 @@ impl FromGemini {
         // An error arrives as a chunk of its own, with the 200 already sent.
         if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
             self.start(&mut out);
-            Self::event(
+            add_event(
+                &self.sequence,
                 &mut out,
                 "error",
                 &json!({ "type": "error", "error": error }),
@@ -957,7 +1067,8 @@ impl FromGemini {
             if let Some(text) = text_of(part.get("text")) {
                 if !self.text_open {
                     self.text_open = true;
-                    Self::event(
+                    add_event(
+                        &self.sequence,
                         &mut out,
                         "response.output_item.added",
                         &json!({
@@ -966,7 +1077,8 @@ impl FromGemini {
                             "item": message_item(&self.msg_id, "in_progress", "")
                         }),
                     );
-                    Self::event(
+                    add_event(
+                        &self.sequence,
                         &mut out,
                         "response.content_part.added",
                         &json!({
@@ -979,7 +1091,8 @@ impl FromGemini {
                     );
                 }
                 self.text.push_str(text);
-                Self::event(
+                add_event(
+                    &self.sequence,
                     &mut out,
                     "response.output_text.delta",
                     &json!({
@@ -993,7 +1106,7 @@ impl FromGemini {
             }
             if part.get("functionCall").is_some() {
                 let index = self.call_index(self.calls.len());
-                let (call_id, _) = call_item(part, &mut self.made_up, "completed");
+                let (call_id, _) = call_item(part, "completed");
                 let args = part
                     .pointer("/functionCall/args")
                     .filter(|a| a.is_object())
@@ -1008,7 +1121,8 @@ impl FromGemini {
                     "arguments": "",
                     "status": "in_progress"
                 });
-                Self::event(
+                add_event(
+                    &self.sequence,
                     &mut out,
                     "response.output_item.added",
                     &json!({
@@ -1017,7 +1131,8 @@ impl FromGemini {
                         "item": item
                     }),
                 );
-                Self::event(
+                add_event(
+                    &self.sequence,
                     &mut out,
                     "response.function_call_arguments.delta",
                     &json!({
@@ -1029,7 +1144,8 @@ impl FromGemini {
                 );
                 item["arguments"] = json!(args);
                 item["status"] = json!("completed");
-                Self::event(
+                add_event(
+                    &self.sequence,
                     &mut out,
                     "response.function_call_arguments.done",
                     &json!({
@@ -1039,7 +1155,8 @@ impl FromGemini {
                         "arguments": args
                     }),
                 );
-                Self::event(
+                add_event(
+                    &self.sequence,
                     &mut out,
                     "response.output_item.done",
                     &json!({
@@ -1062,12 +1179,15 @@ impl FromGemini {
             return Vec::new();
         }
         self.finished = true;
-        sse(
-            Some("response.failed"),
-            &json!({"type":"response.failed","response":{
-            "id":self.id,"object":"response","model":self.model,"status":"failed","output":[],
-            "error":{"code":"upstream_error","message":message}}}),
-        )
+        let mut out = Vec::new();
+        let response = json!({
+            "id": self.id, "object": "response", "created_at": now(), "model": self.model,
+            "status": "failed", "output": [],
+            "error": { "code": "upstream_error", "message": message }
+        });
+        let event = json!({ "type": "response.failed", "response": response });
+        add_event(&self.sequence, &mut out, "response.failed", &event);
+        out
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
@@ -1079,7 +1199,8 @@ impl FromGemini {
         let mut output: Vec<Value> = Vec::new();
         if self.text_open {
             let done = message_item(&self.msg_id, "completed", &self.text);
-            Self::event(
+            add_event(
+                &self.sequence,
                 &mut out,
                 "response.output_text.done",
                 &json!({
@@ -1090,7 +1211,8 @@ impl FromGemini {
                     "text": self.text
                 }),
             );
-            Self::event(
+            add_event(
+                &self.sequence,
                 &mut out,
                 "response.output_item.done",
                 &json!({
@@ -1110,14 +1232,10 @@ impl FromGemini {
             None,
             self.reason.as_deref(),
         );
-        resp["usage"] = json!({
-            "input_tokens": self.usage.0,
-            "output_tokens": self.usage.1,
-            "total_tokens": self.usage.0 + self.usage.1,
-            "input_tokens_details": { "cached_tokens": self.usage.2 }
-        });
+        resp["usage"] = responses_usage(self.usage.0, self.usage.1, self.usage.2);
         let status = resp["status"].as_str().unwrap_or("completed").to_string();
-        Self::event(
+        add_event(
+            &self.sequence,
             &mut out,
             &format!("response.{status}"),
             &json!({
@@ -1288,6 +1406,26 @@ impl ToGemini {
         })
     }
 
+    /// Where a call of the final list is in the stream. Hidden thoughts take a place
+    /// there too, so its position in the list alone would make it a second call.
+    fn place_of(&self, position: usize, item: &Value) -> u64 {
+        let id = s(item.get("call_id"));
+        if let Some((at, _)) = self
+            .tools
+            .iter()
+            .find(|(_, tool)| Some(tool.call_id.as_str()) == id)
+        {
+            return *at;
+        }
+        let position = position as u64;
+        match self.tools.get(&position) {
+            Some(other) if other.name.is_some() => {
+                self.tools.keys().max().map_or(0, |last| last + 1)
+            }
+            _ => position,
+        }
+    }
+
     fn describe(&mut self, index: u64, item_id: Option<&str>, item: &Value) {
         let tool = self.tool(index, item_id);
         if let Some(call_id) = s(item.get("call_id")) {
@@ -1417,7 +1555,7 @@ impl ToGemini {
                     let output = arr(resp.get("output")).to_vec();
                     for (i, item) in output.iter().enumerate() {
                         if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                            self.describe(i as u64, None, item);
+                            self.describe(self.place_of(i, item), None, item);
                         }
                     }
                 }
@@ -1533,7 +1671,7 @@ mod tests {
                 "type": "function",
                 "name": "book_table",
                 "description": "Books a table",
-                "parameters": { "type": "OBJECT", "properties": { "people": { "type": "NUMBER" } } }
+                "parameters": { "type": "object", "properties": { "people": { "type": "number" } } }
             }])
         );
         assert_eq!(out["tool_choice"], "auto");
@@ -1541,6 +1679,39 @@ mod tests {
         assert_eq!(out["top_p"], 0.9);
         assert_eq!(out["max_output_tokens"], 256);
         assert_eq!(out["reasoning"]["effort"], "low");
+    }
+
+    #[test]
+    fn json_schema_fallback_and_nullable_survive_both_directions() {
+        let schema = json!({"type":"OBJECT","properties":{
+            "nullable":{"type":"ARRAY","items":{"type":"STRING","nullable":true,"enum":["yes"]}},
+            "type":{"type":["NUMBER","NULL"],"nullable":false},
+            "other":{"anyOf":[{"type":"BOOLEAN","nullable":true}],"default":{"nullable":true}}
+        }});
+        let request = json!({
+            "contents":[{"role":"user","parts":[{"text":"pick"}]}],
+            "tools":[{"functionDeclarations":[
+                {"name":"pick", "parameters":null, "parametersJsonSchema":schema},
+                {"name":"preferred","parameters":{"type":"OBJECT"},"parametersJsonSchema":schema}
+            ]}],
+            "generationConfig":{"responseSchema":schema}
+        });
+        let converted = to_responses(&bytes(&request), "m", false).unwrap();
+        let out = parse(converted.clone());
+        let params = &out["tools"][0]["parameters"];
+        let props = &params["properties"];
+        assert_eq!(
+            props["nullable"]["items"],
+            json!({"anyOf":[{"type":"string","enum":["yes"]},{"type":"null"}]})
+        );
+        assert_eq!(props["type"], json!({"type":["number","null"]}));
+        assert_eq!(props["other"]["default"], json!({"nullable":true}));
+        assert_eq!(props["other"]["anyOf"][0]["anyOf"][1]["type"], "null");
+        assert_eq!(out["text"]["format"]["schema"], *params);
+        assert_eq!(out["tools"][1]["parameters"], json!({"type":"object"}));
+        let back = from_responses(&converted, "m").unwrap();
+        let again = parse(to_responses(&back, "m", false).unwrap());
+        assert_eq!(out["tools"], again["tools"]);
     }
 
     #[test]
@@ -1736,6 +1907,31 @@ mod tests {
             "gemini-2.5-pro"
         );
         assert_eq!(parse_call("models/gemini-2.5-pro:countTokens"), None);
+        let alias = "v1beta/models/exo/relay/org/name:free:streamGenerateContent";
+        assert_eq!(
+            parse_call(alias),
+            Some(GeminiCall {
+                model: "exo/relay/org/name:free".into(),
+                stream: true,
+            })
+        );
+        assert_eq!(model_action("models/:generateContent"), None);
+        assert_eq!(model_action("models/m:unknown"), None);
+        let project = "projects/p/locations/us/publishers/google/models/m:generateContent";
+        assert_eq!(model_action(project), Some(("m", "generateContent")));
+        assert_eq!(
+            parse_call(project),
+            Some(GeminiCall {
+                model: "m".into(),
+                stream: false,
+            })
+        );
+        assert_eq!(
+            model_action("models/org/model:free:countTokens"),
+            Some(("org/model:free", "countTokens"))
+        );
+        assert!(!is_project_resource_path("models/m:generateContent"));
+        assert!(is_project_resource_path(project));
         assert_eq!(parse_call("v1beta/models"), None);
         assert_eq!(parse_call("v1/responses"), None);
 
@@ -1766,6 +1962,10 @@ mod tests {
             "https://generativelanguage.googleapis.com"
         ));
         assert!(is_gemini_endpoint("https://relay.example.com/V1BETA"));
+        assert!(!is_gemini_endpoint(
+            "https://generativelanguage.googleapis.com/v1beta/openai/"
+        ));
+        assert!(!is_gemini_endpoint("https://relay.example.com/v1beta-test"));
         assert!(!is_gemini_endpoint("https://relay.example.com/v1"));
         assert!(!is_gemini_endpoint(
             "https://us-central1-aiplatform.googleapis.com/v1/projects/p"

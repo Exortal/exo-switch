@@ -1,21 +1,69 @@
 # Changelog
 
-## Unreleased
+## v2.1.0 | 2026-12-29 | Many Providers, Balances & Safer Tool Calls
 
+This proposed release combines BrokenDecoder’s Alpha (A1), PR #15 and the changes on main since v2.0.4. Choose models from several providers for one app; apps with a single model slot keep a separate list in Exo. Cross-provider tool calls use the selected wire format.
+
+### New
+- Connect an app to models from several providers at once, undo changes to its settings step by step, or remove Exo from it.
+- Connect **b3 code**, T3 Code's server written in Blood, like any other app: pick its models from any provider, and see its requests on the Routing page. It needs a b3 code build that has the Exo Switch provider.
+- See what is left at each provider in the list and on its page: money, or the 5 hour, weekly and monthly quota of a plan and when it starts again. Exo warns when little is left, and says why when a provider doesn't share it. Works with DeepSeek, OpenRouter, Kimi, GLM, MiniMax, SiliconFlow, StepFun, Novita, MiMo, OpenCode Go, Ollama Cloud, common relays, and signed-in ChatGPT and Claude accounts.
+- Set a reasoning level per app and model. Exo translates it for compatible providers and can try a lower level after an explicit effort rejection.
+- Offer low, medium and high thinking in OpenCode, and keep your own model settings and adapter there when the same provider is connected again (#14).
+- Stop showing Exo's own address and "Proxy On" in the window. Pause and copy the address under Apps.
+- The Routing page shows which app uses which model from which provider, with requests moving along the lines. Click an app, model or provider to follow it.
+- Choose round, slight or square corners for the whole window under Appearance. Labels are plain text instead of pills, and dropdown lists match the rest of the page.
+- Wire apps on the Providers page: providers on the left, then models, then the rules each app adds (ECC, instructions, skills, agents, MCP servers, hooks) and Exo's own, then apps, with lines between them. Click an app, tick models from any provider, pick a thinking level for each, and save. This replaces "Use in Codex" and the app buttons.
+- Say why a model, provider or app can't be used, right where it is listed.
+- Read chats with code blocks and grouped by day or folder, hide the steps in between, copy a message or the whole chat, and save it as Markdown or JSON.
+- See which skills were really called, in which app and how many tokens they added, and how many tokens each app spends on its list of skills.
+- Choose how many prompts Dubias sends (1, 2 or 3) and whether they go together or one by one, for providers with limits.
+- Compare up to six providers and models with one prompt, side by side.
+- Settings has one clear layout with plain words, and a change Exo can't save is no longer shown as saved.
+- Choose the light around the window while Exo works: a flowing frame, the classic ring, or off.
+- **On this PC** in Tools scans for skills, MCP servers and plugins that other programs, projects and plugins already have. Tick what you want in Exo; the originals stay as they are.
+- Sync puts everything that is switched on under Tools back into the apps.
+- Tools is a table with one column for each app. Tick single apps, or switch something in every app or everything in one app with one click.
+- Add a searchable list of provider presets.
+- Add Usage, Chats and Tools pages, and split Wiring & Engine into Apps and Settings.
+- Find, install and update skills from GitHub repositories and skills.sh, for any app.
+- Install, switch, update and remove the plugins of Claude Code, Codex, Grok Build, MCode, OpenClaw and Pi, and choose their marketplaces.
+- Add `scripts/demo.mjs`, which runs Exo with made-up data to work on the page.
+- Keep headers, unrelated settings and newer options when importing an older settings file, and say so when settings cannot be saved.
 - Synchronize OpenCode V2 and existing legacy routes and preserve malformed configs for manual repair (#12, fixes #10).
 - Limit Linux shutdown and relaunch to the current user, retry rejected launchers and honor XDG defaults (#9, #11).
 - Check model policy before cache hits, skip failed streams and fallback writes, and preserve unrelated files when clearing the cache.
-
-- Restore provider and model instructions and provider multi-select actions from PR #4.
 - Preview custom provider imports from 9Router and OmniRoute and import Claude Code session credentials.
 - Edit additional harness workspaces, resolve local marketplace entries, and configure a local sub2api gateway.
 - Configure redaction categories, tool handling, Stealth key pinning and activation probes.
 - Carry JSON output schemas, tool choices and supported image parts across protocol bridges.
-- Preserve route notes through Silent Compaction and model fallbacks, carry sampling/user metadata across adapters, and cover metadata, user IDs and common editor tool payloads in Privacy Guard.
 - Add local `web2api` alongside the existing `sub2api` provider preset and document their default local ports/protocol choices.
 - Add opt-in local plugins with deterministic regex routes, JSONL provider telemetry, explicit harness/provider/app actions, a `provider.quota` bridge for session OAuth accounts, a native-first harness themer demo (native Codex/OpenCode TUI + Desktop config and an OpenCode Desktop GUI theme plugin, Claude Desktop injection/patch fallback), an OAuth quota viewer demo (Codex/Anthropic usage) and detailed docs.
 - Add an opt-in External Cache for exact repeated responses with TTL/entry limits, streaming capture, Privacy Guard bypass and local status/clear controls.
 - Expand Decacher into prompt-key, session-affinity, prompt-nonce and aggressive modes with per-provider overrides.
+
+### Safety and compatibility
+- Open the management dashboard from the tray, desktop window or private local launcher. A bare loopback address no longer grants access to keys, settings, history or event streams.
+- Keep saved keys and custom header values out of provider reads and key-free backups. Confirm exports, mirror promotion and desktop restarts. Restore profile-specific Codex backups and roll back incomplete wiring.
+- Choose which local histories can be read. Automatic network checks, catalog scans and on-wire model tests require a local opt-in. A catalog refresh never sends inference prompts. Restrict disk cache files to named buckets and rotate usage logs.
+- Review provider counts, address changes and affected settings before importing a backup. Protect against concurrent edits; importing a file cannot grant local permissions. Ask separately before bringing in CC Switch usage history.
+- Choose a new protocol per upstream candidate before the first response byte. In strict Auto mode, trying other protocols on the same provider is opt-in. Support keyless loopback endpoints, service-specific OAuth wiring, Gemini schemas and honest HTTP stream errors.
+- In-app installation requires a newer official stable release and GitHub CLI verification of the release workflow's attested checksum manifest. Quit the tray and window before a manual upgrade. The updater no longer force-closes processes by name.
+- Silent Compaction is lossy. Older messages, tool arguments and results can be shortened or omitted. Turn compaction off if exact history is required.
+- Treat failed, cancelled and interrupted streams as such even after HTTP 200. Release idle streams when clients disconnect, reject empty model probes and include Gemini cached and thinking tokens in usage.
+
+### Fixed
+- Fix ZCode not showing the models Exo gave it, also when its data folder was moved. Save the models for ZCode again under Apps to repair its settings.
+- Fix Gemini CLI asking for a Google sign-in and never using Exo, Hermes on Windows not finding Exo's settings, and Grok Build failing with Claude and Chat Completions providers. Save the models for Gemini CLI and Hermes again under Apps to repair their settings.
+- Fix Codex being unable to run commands or edit files with models from Claude, Chat Completions and Gemini providers. Save the models for Codex again under Apps to repair its model list.
+- Fix Claude Code and Gemini CLI getting the same tool call twice when a model from another provider used a tool without writing any text first.
+- Fix chats with Gemini 3 models stopping after the first tool call in Codex, Claude Code and other apps. Exo now gives Gemini the signature of its own calls back.
+- Fix tool calls from Google and some relays being mixed into one, losing their input or getting a doubled name.
+- Let newer Claude models write up to 32,000 tokens when an app such as Codex names no limit; answers were cut at 8,192. Count tokens that a provider only reports at the end of an answer.
+- Update SQLite and zbus with their security fixes (#15).
+- Keep the thinking level when a Responses request goes to a Chat Completions provider (#14).
+- Restore provider and model instructions and provider multi-select actions from PR #4.
+- Preserve route notes through Silent Compaction and model fallbacks, carry sampling/user metadata across adapters, and cover metadata, user IDs and common editor tool payloads in Privacy Guard.
 
 ## v2.0.4 | 2026-12-26 | Silent Compaction & Long-Session Reliability
 

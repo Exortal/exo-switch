@@ -1,0 +1,37 @@
+{
+ "installed": [],
+ "available": [
+  {
+   "pluginId": "computer-use@official",
+   "name": "computer-use",
+   "displayName": "电脑操控",
+   "marketplaceName": "official",
+   "version": "1.1.1",
+   "description": "通过原生桌面能力查看应用、点击、输入和验证操作结果。",
+   "author": "MiniMax",
+   "installed": false,
+   "enabled": false,
+   "capabilities": {
+    "appCount": 0,
+    "mcpServerCount": 0,
+    "skillCount": 1
+   }
+  },
+  {
+   "pluginId": "browser-use@official",
+   "name": "browser-use",
+   "displayName": "浏览器控制",
+   "marketplaceName": "official",
+   "version": "1.0.11",
+   "description": "让 Agent 安全复用当前会话内置 Browser 的页面、标签页与登录态，完成网页查看、交互和调试。",
+   "author": "MiniMax",
+   "installed": false,
+   "enabled": false,
+   "capabilities": {
+    "appCount": 0,
+    "mcpServerCount": 0,
+    "skillCount": 1
+   }
+  }
+ ]
+}

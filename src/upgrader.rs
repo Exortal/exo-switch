@@ -103,7 +103,7 @@ pub fn matches_pattern(pattern_list: &str, model: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    for raw_token in pattern_list.split(|c| c == ',' || c == ';' || c == '\n') {
+    for raw_token in pattern_list.split([',', ';', '\n']) {
         let tok = raw_token.trim();
         if tok.is_empty() {
             continue;
@@ -208,7 +208,9 @@ fn flagship_score(id: &str, live_status: Option<&str>) -> i32 {
     match live_status {
         Some("ok") => score += 500,
         Some("ratelimit") => score += 350,
-        Some("fail") | Some("error") | Some("auth401") | Some("netfail") | Some("mismatch") => score -= 800,
+        Some("fail") | Some("error") | Some("auth401") | Some("netfail") | Some("mismatch") => {
+            score -= 800
+        }
         _ => score += 100,
     }
 
@@ -261,11 +263,12 @@ fn best_provider_model(
             candidates.push((m.clone(), st));
         }
     }
-    for cfg_m in [
-        entry.default_model.trim(),
-        entry.fallback_model.trim(),
-    ] {
-        if !cfg_m.is_empty() && !candidates.iter().any(|(x, _)| x.eq_ignore_ascii_case(cfg_m)) {
+    for cfg_m in [entry.default_model.trim(), entry.fallback_model.trim()] {
+        if !cfg_m.is_empty()
+            && !candidates
+                .iter()
+                .any(|(x, _)| x.eq_ignore_ascii_case(cfg_m))
+        {
             let st = probe.and_then(|ps| ps.model_results.get(cfg_m).map(|r| r.state.as_str()));
             candidates.push((cfg_m.to_string(), st));
         }
@@ -276,7 +279,14 @@ fn best_provider_model(
             .filter(|(m, st)| {
                 !m.eq_ignore_ascii_case(exclude_model)
                     && is_chat_capable(m)
-                    && !matches!(*st, Some("fail") | Some("error") | Some("auth401") | Some("netfail") | Some("mismatch"))
+                    && !matches!(
+                        *st,
+                        Some("fail")
+                            | Some("error")
+                            | Some("auth401")
+                            | Some("netfail")
+                            | Some("mismatch")
+                    )
             })
             .max_by_key(|(m, st)| flagship_score(m, *st))
             .map(|(m, _)| m.clone())
@@ -303,7 +313,10 @@ fn best_provider_model(
         && !is_weak_tier(def_m)
     {
         let st = probe.and_then(|ps| ps.model_results.get(def_m).map(|r| r.state.as_str()));
-        if !matches!(st, Some("fail") | Some("error") | Some("auth401") | Some("netfail") | Some("mismatch")) {
+        if !matches!(
+            st,
+            Some("fail") | Some("error") | Some("auth401") | Some("netfail") | Some("mismatch")
+        ) {
             return Some(def_m.to_string());
         }
     }
@@ -351,38 +364,42 @@ pub fn evaluate_upgrade_with_rules(
         }
 
         let raw_target = rule.target_model.trim();
-        let (resolved, strategy) = if raw_target.is_empty()
-            || raw_target.eq_ignore_ascii_case("auto:same-family")
-        {
-            let best = best_provider_model(entry, probe, Some(req_fam), clean_req)?;
-            (best, "auto:same-family".to_string())
-        } else if raw_target.eq_ignore_ascii_case("auto") {
-            let best = best_provider_model(entry, probe, None, clean_req)?;
-            (best, "auto".to_string())
-        } else {
-            if is_luna_model(raw_target) {
-                continue;
-            }
-            // Smart fallback: if provider has a scanned catalog and explicitly does NOT carry
-            // or failed the target model, safely fall back to the provider's best live model.
-            let target_unavailable = rule.smart_fallback
-                && probe.map_or(false, |ps| {
-                    let failed = ps
-                        .model_results
-                        .get(raw_target)
-                        .map(|r| matches!(r.state.as_str(), "fail" | "error" | "auth401" | "netfail" | "mismatch"))
-                        .unwrap_or(false);
-                    let missing_from_scanned = !ps.models.is_empty()
-                        && !ps.models.iter().any(|m| m.eq_ignore_ascii_case(raw_target));
-                    failed || missing_from_scanned
-                });
-            if target_unavailable {
-                let fallback = best_provider_model(entry, probe, Some(req_fam), clean_req)?;
-                (fallback, "smart-fallback".to_string())
+        let (resolved, strategy) =
+            if raw_target.is_empty() || raw_target.eq_ignore_ascii_case("auto:same-family") {
+                let best = best_provider_model(entry, probe, Some(req_fam), clean_req)?;
+                (best, "auto:same-family".to_string())
+            } else if raw_target.eq_ignore_ascii_case("auto") {
+                let best = best_provider_model(entry, probe, None, clean_req)?;
+                (best, "auto".to_string())
             } else {
-                (raw_target.to_string(), "explicit".to_string())
-            }
-        };
+                if is_luna_model(raw_target) {
+                    continue;
+                }
+                // Smart fallback: if provider has a scanned catalog and explicitly does NOT carry
+                // or failed the target model, safely fall back to the provider's best live model.
+                let target_unavailable = rule.smart_fallback
+                    && probe.is_some_and(|ps| {
+                        let failed = ps
+                            .model_results
+                            .get(raw_target)
+                            .map(|r| {
+                                matches!(
+                                    r.state.as_str(),
+                                    "fail" | "error" | "auth401" | "netfail" | "mismatch"
+                                )
+                            })
+                            .unwrap_or(false);
+                        let missing_from_scanned = !ps.models.is_empty()
+                            && !ps.models.iter().any(|m| m.eq_ignore_ascii_case(raw_target));
+                        failed || missing_from_scanned
+                    });
+                if target_unavailable {
+                    let fallback = best_provider_model(entry, probe, Some(req_fam), clean_req)?;
+                    (fallback, "smart-fallback".to_string())
+                } else {
+                    (raw_target.to_string(), "explicit".to_string())
+                }
+            };
 
         if resolved.is_empty()
             || is_luna_model(&resolved)

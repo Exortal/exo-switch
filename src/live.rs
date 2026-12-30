@@ -116,7 +116,8 @@ pub async fn forward(
     let guarded_path = is_inference_path(&clean_sub)
         || clean_sub == "responses/compact"
         || clean_sub == "responses/input_tokens"
-        || clean_sub.ends_with("count_tokens");
+        || clean_sub.ends_with("count_tokens")
+        || crate::wire::gemini::is_count_tokens(&clean_sub);
     if method != Method::POST || !guarded_path {
         return proxy_forward(state, explicit_pid, subpath, method, uri, headers, body).await;
     }
@@ -149,7 +150,11 @@ pub async fn forward(
     }
 
     let current = Arc::new(Current {
-        client: classify_client(&headers),
+        client: if crate::b3code::is_asking(&uri) {
+            crate::b3code::APP
+        } else {
+            classify_client(&headers)
+        },
         rec: AtomicU64::new(0),
         route: Mutex::new(None),
     });
@@ -335,7 +340,7 @@ impl Drop for Meter {
 
 /// Approximate token count: about four ASCII characters per token, and most of a
 /// token per character in other scripts.
-fn text_tokens(s: &str) -> f64 {
+pub(crate) fn text_tokens(s: &str) -> f64 {
     let ascii = s.bytes().filter(u8::is_ascii).count();
     let other = s.chars().count() - ascii;
     ascii as f64 / 4.0 + other as f64 * 0.7
@@ -636,7 +641,11 @@ struct Usage {
 
 pub fn context_snapshot(state: &AppState) -> Value {
     let activity = state.activity_snapshot();
-    let codex = codex_usage();
+    let cfg = state.config_snapshot();
+    let allowed = |id: &str, read: fn() -> Option<Usage>| {
+        cfg.history_sources.contains(id).then(read).flatten()
+    };
+    let codex = allowed("codex", codex_usage);
     // Codex records the real window for the model it runs; reuse it for others.
     let known = codex
         .as_ref()
@@ -656,7 +665,7 @@ pub fn context_snapshot(state: &AppState) -> Value {
             "Claude",
             file_route(&claude_desktop_profile_path())
                 .or_else(|| file_route(&claude_settings_path())),
-            claude_usage().or_else(|| from_proxy("claude")),
+            allowed("claude", claude_usage).or_else(|| from_proxy("claude")),
         ),
         (
             "opencode",
@@ -670,7 +679,7 @@ pub fn context_snapshot(state: &AppState) -> Value {
             "gemini",
             "Gemini CLI",
             file_route(&gemini_env_path()),
-            gemini_usage().or_else(|| from_proxy("gemini")),
+            allowed("gemini", gemini_usage).or_else(|| from_proxy("gemini")),
         ),
         (
             "deepseek",
@@ -1062,7 +1071,7 @@ fn walk(dir: &Path, depth: usize, keep: &dyn Fn(&Path) -> bool, best: &mut Vec<(
         } else if keep(&p) {
             best.push((mtime_of(&meta), p));
             if best.len() > 64 {
-                best.sort_by(|a, b| b.0.cmp(&a.0));
+                best.sort_by_key(|entry| std::cmp::Reverse(entry.0));
                 best.truncate(8);
             }
         }
@@ -1081,13 +1090,13 @@ fn newest_files(root: PathBuf, keep: &dyn Fn(&Path) -> bool) -> Vec<(u64, PathBu
                 .into_iter()
                 .filter_map(|(_, p)| Some((mtime_of(&fs::metadata(&p).ok()?), p)))
                 .collect();
-            list.sort_by(|a, b| b.0.cmp(&a.0));
+            list.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             return list;
         }
     }
     let mut best = Vec::new();
     walk(&root, 7, keep, &mut best);
-    best.sort_by(|a, b| b.0.cmp(&a.0));
+    best.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     best.truncate(8);
     if let Ok(mut c) = cache.lock() {
         c.insert(root, (Instant::now(), best.clone()));
@@ -1230,7 +1239,10 @@ mod tests {
         data["provider"]["exoproxy"] = json!({"options": {"baseURL": url("legacy")}});
         assert_eq!(opencode_route(&data.to_string()).as_deref(), Some("legacy"));
         data["providers"] = json!({"exoproxy": {"settings": {"baseURL": url("current")}}});
-        assert_eq!(opencode_route(&data.to_string()).as_deref(), Some("current"));
+        assert_eq!(
+            opencode_route(&data.to_string()).as_deref(),
+            Some("current")
+        );
     }
 
     #[test]

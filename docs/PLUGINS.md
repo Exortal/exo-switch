@@ -2,8 +2,8 @@
 
 Exo Switch plugins are local, opt-in extension folders. They can route
 inference deterministically, record provider telemetry, expose explicit
-actions for harness, provider or app integrations, and receive imported OAuth
-accounts for provider-scoped quota actions. The plugin layer is loaded from
+actions for harness, provider or app integrations, and format normalized usage
+for a selected subscription. The plugin layer is loaded from
 `~/ExoProxy/plugins/` and is **disabled by default**.
 
 ## Folder layout
@@ -16,7 +16,7 @@ accounts for provider-scoped quota actions. The plugin layer is loaded from
 ```
 
 Copy a checked-in sample folder from `plugins/` into `~/ExoProxy/plugins/`, open
-**Wiring & Engine → Plugins**, enable the master switch, and click **Reload
+**Apps → Plugins**, enable the master switch, and click **Reload
 catalog**. A malformed manifest is shown as a catalog error and is not loaded.
 The `harness-themer` and `oauth-quota` demos use dependency-free Node.js
 scripts; see their READMEs for runtime requirements.
@@ -31,7 +31,7 @@ grow, but the fields below are validated:
 | `slug` | Stable identifier, 1–64 characters: letters, digits, `-`, `_`. Must start with a letter or digit. |
 | `name` | Display name, required, at most 120 bytes. |
 | `version`, `author`, `description` | Optional metadata (bounded lengths). |
-| `capabilities` | Subset of `provider.route`, `provider.observe`, `provider.quota`, `actions`. Capabilities are advisory: the host only invokes declared hooks, except that `provider.quota` controls whether `context.oauth_accounts` is attached to provider-scoped actions (see below). |
+| `capabilities` | Subset of `provider.route`, `provider.observe`, `provider.quota`, `actions`. Capabilities are advisory: the host only invokes declared hooks, except that `provider.quota` controls whether `context.oauth_quota` is attached to provider-scoped actions (see below). |
 | `routes` | Ordered deterministic route rules for `provider.route`. |
 | `actions` | Explicit user-triggered commands for `actions`. |
 | `commands` | Platform command arrays: `windows`, `linux`, `macos`. Each is an argv array, not a shell string. Commands run with the plugin folder as cwd. |
@@ -56,8 +56,8 @@ grow, but the fields below are validated:
 The first matching enabled plugin and rule wins. `provider` can be a fixed
 provider ID, or `provider_capture` can select capture group `N` from
 `model_regex`. `model_capture` optionally rewrites the model to that capture.
-The selected provider must already exist in Exo Switch; an unknown provider is
-skipped and written to the trace log. `exo/<provider>/<model>` aggregation
+The selected provider must already exist in Exo Switch; an unknown provider fails the
+request without changing destinations. A matched route disables failover. `exo/<provider>/<model>` aggregation
 routes are pinned before plugin routing and are never overridden.
 
 With the sample rule, a client request whose model is
@@ -92,7 +92,7 @@ host sends one JSON object on stdin:
   "action": "report",
   "input": {},
   "context": {
-    "app_version": "2.0.4",
+    "app_version": "2.1.0",
     "platform": "windows",
     "provider_ids": ["relay", "local"]
   }
@@ -101,7 +101,9 @@ host sends one JSON object on stdin:
 
 The command must write one JSON value to stdout. Plain text is wrapped as
 `{"ok":true,"output":"..."}`. A non-zero exit, timeout, invalid UTF-8 or output
-over 1 MiB fails the action. The process receives a minimal environment
+over 1 MiB per stream fails the action. Serialized stdin is limited to
+1 MiB as well. One deadline covers writing stdin, draining both output
+streams and waiting for the direct child. The process receives a minimal environment
 (`PATH`, platform shell variables and `EXO_PLUGIN_*`), not inherited provider
 API keys. It still runs with the user's filesystem permissions and can read
 files; only install plugins you trust.
@@ -121,40 +123,19 @@ unsupported instead of silently faking them.
 
 ### Provider-scoped actions and `provider.quota`
 
-Actions may declare `"scope": "app" | "harness" | "provider"` (empty defaults to
-`app`). When a plugin declares the `provider.quota` capability **and** the
-selected action has `"scope": "provider"`, the host adds the current session's
-imported OAuth accounts to the action payload:
+Declare both `actions` and `provider.quota`, and give the action
+`"scope": "provider"`. The user picks **one** imported Codex or Anthropic
+account. The host checks the official usage endpoint for that position and
+adds a normalized `context.oauth_quota` object. The plugin does not receive
+session credentials, account IDs, raw responses or the other accounts.
+App and harness actions receive no report. The old `oauth_accounts`
+payload is retired. Replace or update plugins that expect it.
 
-```json
-{
-  "context": {
-    "app_version": "2.0.4",
-    "platform": "windows",
-    "provider_ids": ["codex-session", "anthropic-session"],
-    "oauth_accounts": [
-      { "provider": "codex-session", "slot": "3f9d...", "account_id": "acct_...", "access_token": "<session-only>" },
-      { "provider": "anthropic-session", "slot": "7a1c...", "access_token": "<session-only>" }
-    ]
-  }
-}
-```
-
-- Only `codex-session` and `anthropic-session` OAuth imports are included;
-  API-key imports (`openai-session`) and normal providers are never included.
-- `oauth_accounts` is attached only to provider-scoped actions of plugins that
-  declare `provider.quota`; app/harness-scoped actions never receive tokens.
-- Tokens are written to the reviewed command's **stdin** only — never to its
-  environment, state files, trace log or dashboard state.
-- Refresh tokens are never retained by Exo Switch and are never passed.
-- The plugin command is still a local process with the user's permissions.
-  Only enable plugins you have reviewed; `provider.quota` is not a sandbox.
-- Actions receive the imported accounts of the current Exo Switch run; session
-  imports are memory-only and must be re-imported after restarting Exo Switch.
+See the [sample payload and dry-run behavior](../plugins/oauth-quota/README.md).
 
 ## Local API
 
-`GET /_api/plugins` is a local read-only discovery route. Mutating routes
+All routes require a paired local dashboard session. Mutating routes
 require the same `X-Exo-Editor: 1` local-editor guard as the dashboard's other
 tools:
 
@@ -178,9 +159,8 @@ capability.
   telemetry.
 - Capability manifests are not a sandbox. A local command can access files as
   the current user; review source before enabling it.
-- `provider.quota` actions receive imported session OAuth access tokens on
-  stdin. Install such plugins only from sources you trust, and keep their
-  output free of token values.
+- Never enter credentials in an action input. Plugins see the input and may
+  read the same files as you.
 - Route rules are intentionally small and deterministic. They do not evaluate
   arbitrary code or inspect prompt contents.
 - Plugin changes take effect after **Reload catalog** or an app restart.
@@ -245,28 +225,6 @@ layout and troubleshooting.
 
 ### Provider quota action: `oauth-quota`
 
-[`plugins/oauth-quota`](../plugins/oauth-quota) declares `provider.quota` and a
-provider-scoped `quota` action. It queries the same official usage endpoints
-the Codex and Claude Code CLIs use:
-
-- **Codex OAuth:** `GET https://chatgpt.com/backend-api/wham/usage` with
-  `Authorization: Bearer <token>`, `chatgpt-account-id` and `User-Agent:
-  codex-cli`.
-- **Anthropic OAuth:** `GET https://api.anthropic.com/api/oauth/usage` with
-  `Authorization: Bearer <token>`, `anthropic-beta: oauth-2025-04-20` and a
-  Claude Code style user agent.
-
-It accepts the host-supplied `context.oauth_accounts` (imported session
-accounts), explicit `accounts`/`authFiles`, or the default local files
-(`$CODEX_HOME/auth.json`, `~/.claude/.credentials.json`). Results are
-normalized to `{ provider, slot, accountId, source, windows:
-[{ id, name, usedPercent, resetsAt }], ... }` with Codex plan/credits and
-additional limits and Anthropic `extra_usage` when present. `dryRun: true`
-returns the account/request plan without network calls or tokens. Tokens are
-used only against the two fixed HTTPS endpoints with redirects disabled,
-never printed, and redacted from error text. It does not refresh tokens or
-consume reset credits.
-
-See [`plugins/oauth-quota/README.md`](../plugins/oauth-quota/README.md) for the
-input reference, endpoint mappings, example output, security notes and
-troubleshooting.
+The [OAuth Quota Viewer](../plugins/oauth-quota/README.md) shows how to format
+one account's normalized report. `{"dryRun":true}` validates the selection
+without contacting the provider. Managed actions never read local auth files.

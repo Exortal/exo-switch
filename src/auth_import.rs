@@ -32,20 +32,6 @@ struct Pool {
     rotate: bool,
 }
 
-/// One imported OAuth account for an explicit, provider-scoped plugin action.
-///
-/// This is the only type that exposes the session-only access token. It is
-/// serialized directly to a reviewed plugin's stdin and is never written to
-/// config, logs or the dashboard state. Refresh tokens are never retained.
-#[derive(Clone, serde::Serialize)]
-pub struct OAuthAccount {
-    pub provider: String,
-    pub slot: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
-    pub access_token: String,
-}
-
 #[derive(Clone, Default)]
 pub struct Sessions(HashMap<String, Pool>);
 
@@ -64,49 +50,28 @@ impl Sessions {
         self.0.clear();
     }
 
-    pub fn slots(&self, pid: &str, entry: &ProviderEntry) -> Option<Vec<String>> {
-        let pool = self.0.get(pid)?;
-        // Never reuse credentials if a provider was edited or replaced.
-        if !matches!(pid, CODEX | API | ANTHROPIC) || !compatible(pid, entry) {
+    /// Do not infer permissions from a user-chosen provider ID. A session
+    /// requires a live pool and an unchanged, official destination.
+    pub fn service(&self, pid: &str, entry: &ProviderEntry) -> Option<&'static str> {
+        if self.0.get(pid)?.credentials.is_empty() || !compatible(pid, entry) {
             return None;
         }
+        match pid {
+            CODEX => Some("codex"),
+            ANTHROPIC => Some("anthropic"),
+            API => Some("openai"),
+            _ => None,
+        }
+    }
+
+    pub fn slots(&self, pid: &str, entry: &ProviderEntry) -> Option<Vec<String>> {
+        self.service(pid, entry)?;
+        let pool = self.0.get(pid)?;
         Some(pool.credentials.iter().map(|c| c.slot.clone()).collect())
     }
 
     pub fn rotates(&self, pid: &str) -> bool {
         self.0.get(pid).is_some_and(|pool| pool.rotate)
-    }
-
-    /// Imported Codex and Anthropic OAuth accounts, sorted for a stable plugin
-    /// payload. API-key imports and unknown providers are never included.
-    pub fn oauth_accounts(&self) -> Vec<OAuthAccount> {
-        let mut out = Vec::new();
-        for (pid, pool) in &self.0 {
-            if pid != CODEX && pid != ANTHROPIC {
-                continue;
-            }
-            for credential in &pool.credentials {
-                let Ok(raw) = credential.token.to_str() else {
-                    continue;
-                };
-                let access_token = raw.strip_prefix("Bearer ").unwrap_or(raw).to_owned();
-                let account_id = credential
-                    .account
-                    .as_ref()
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                out.push(OAuthAccount {
-                    provider: pid.clone(),
-                    slot: credential.slot.clone(),
-                    account_id,
-                    access_token,
-                });
-            }
-        }
-        out.sort_by(|a, b| {
-            (a.provider.as_str(), a.slot.as_str()).cmp(&(b.provider.as_str(), b.slot.as_str()))
-        });
-        out
     }
 
     pub fn authorize(&self, pid: &str, slot: &str, headers: &mut HeaderMap) -> bool {
@@ -271,6 +236,7 @@ fn add(cfg: &mut ProxyConfig, req: Import) -> Result<usize, &'static str> {
                     decacher_mode: String::new(),
                     stealth_pin_key: true,
                     stealth_skip_probes: true,
+                    stealth_protocol_retry: false,
                 });
             if !compatible(pid, entry) {
                 return Err("Session provider conflicts with an existing provider. No credentials were imported.");
@@ -326,11 +292,15 @@ impl Sessions {
             value.set_sensitive(true);
             value
         });
-        self.0.entry(pid.to_owned()).or_default().credentials.push(Credential {
-            slot: slot.to_owned(),
-            token,
-            account,
-        });
+        self.0
+            .entry(pid.to_owned())
+            .or_default()
+            .credentials
+            .push(Credential {
+                slot: slot.to_owned(),
+                token,
+                account,
+            });
     }
 }
 
@@ -338,28 +308,6 @@ impl Sessions {
 mod tests {
     use super::*;
 
-    #[test]
-    fn oauth_accounts_export_only_session_oauth_in_stable_order() {
-        let mut sessions = Sessions::default();
-        sessions.test_insert(CODEX, "b-slot", "synthetic-codex-two", Some("account-b"));
-        sessions.test_insert(CODEX, "a-slot", "synthetic-codex-one", None);
-        sessions.test_insert(ANTHROPIC, "c-slot", "synthetic-claude", None);
-        sessions.test_insert(API, "d-slot", "synthetic-api-key", None);
-        let accounts = sessions.oauth_accounts();
-        assert_eq!(
-            accounts.iter().map(|a| (a.provider.as_str(), a.slot.as_str())).collect::<Vec<_>>(),
-            vec![
-                (ANTHROPIC, "c-slot"),
-                (CODEX, "a-slot"),
-                (CODEX, "b-slot"),
-            ]
-        );
-        assert_eq!(accounts[0].access_token, "synthetic-claude");
-        assert_eq!(accounts[1].access_token, "synthetic-codex-one");
-        assert!(accounts[1].account_id.is_none());
-        assert_eq!(accounts[2].account_id.as_deref(), Some("account-b"));
-        assert_eq!(accounts[2].access_token, "synthetic-codex-two");
-    }
     fn fixture() -> Import {
         Import {
             model: "demo".into(),
@@ -381,6 +329,15 @@ mod tests {
         let mut h = HeaderMap::new();
         assert!(cfg.sessions.authorize(ANTHROPIC, &slots[0], &mut h));
         assert_eq!(h["authorization"], "Bearer synthetic-local-fixture");
+        for (app, works) in [("claude", true), ("codex", false), ("opencode", false)] {
+            assert_eq!(
+                crate::wiring::check_wiring(&cfg, ANTHROPIC, &cfg.providers[ANTHROPIC], app, true)
+                    .is_ok(),
+                works,
+                "{app}"
+            );
+        }
+        let entry = cfg.providers.get_mut(ANTHROPIC).unwrap();
         entry.mirror_urls.push("https://invalid.example/v1".into());
         assert!(cfg.sessions.slots(ANTHROPIC, entry).is_none());
         assert!(!serde_json::to_string(&cfg)
@@ -393,6 +350,13 @@ mod tests {
         let mut cfg = ProxyConfig::default();
         assert_eq!(add(&mut cfg, fixture()), Ok(3));
         assert_eq!(add(&mut cfg, fixture()), Ok(0));
+        for (app, works) in [("codex", true), ("claude", false), ("opencode", false)] {
+            assert_eq!(
+                crate::wiring::check_wiring(&cfg, CODEX, &cfg.providers[CODEX], app, true).is_ok(),
+                works,
+                "{app}"
+            );
+        }
         let serialized = serde_json::to_string(&cfg).unwrap();
         assert!(
             !serialized.contains("synthetic")

@@ -312,7 +312,7 @@ const Batch = {
     if (!names.length) return;
     const shown = names.slice(0, 4).join(', ') + (names.length > 4 ? ', …' : '');
     const what = names.length === 1 ? `provider '${shown}'` : `these ${names.length} providers: ${shown}`;
-    if (!confirm(`Remove ${what}? You can restore presets anytime in Wiring & Engine.`)) return;
+    if (!confirm(`Remove ${what}? You can restore presets anytime under Settings, Backup and import.`)) return;
     const gone = await this.each(async (pid) => (await fetch('/_api/provider/' + encodeURIComponent(pid), { method: 'DELETE' })).ok);
     const n = gone.filter(Boolean).length;
     if (chosen.includes(selectedPid)) { selectedPid = ''; hideToolResult(); }
@@ -469,21 +469,27 @@ const Context = {
   data: {},
   openMeters: new Set(),
   timer: 0,
+  stale: false,
+  /// The other pages don't show any of this, so they don't ask for it either.
+  inUse: () => ['providers', 'apps', 'traffic'].some(onTab),
   async refresh() {
+    Context.stale = false;
     try {
-      const d = await (await fetch('/_api/context')).json();
+      const d = await getJson('/_api/context');
       Context.data = Object.fromEntries((d.services || []).map((s) => [s.id, s]));
-    } catch { return; }
-    Context.render();
+    } catch { Context.stale = true; return; }
+    if (onTab('apps')) Context.render();
     Relay.layout();
     Load.paint();
     if (onTab('providers')) renderProviderList();
   },
   /* Right after a request the tool still has to write its log. */
   soon() {
+    Context.stale = true;
     clearTimeout(Context.timer);
-    Context.timer = setTimeout(Context.refresh, 1200);
+    Context.timer = setTimeout(Context.catchUp, 1200);
   },
+  catchUp() { if (Context.stale && Context.inUse()) Context.refresh(); },
   ago(ts) {
     const s = Math.max(0, Date.now() / 1000 - ts);
     if (s < 60) return 'just now';
@@ -524,7 +530,7 @@ const Context = {
         </div></div>`);
       host.classList.toggle('open', open);
     }
-    if (typeof renderHarnessStrip === 'function') renderHarnessStrip();
+    AppRail.paint();
   },
   attach(root) {
     root.addEventListener('click', (e) => {
@@ -562,7 +568,7 @@ function comet(host, path, { back = false, ms = 700, loop = false }) {
   return { el, run: el.animate(frames, { duration: ms, iterations: loop ? Infinity : 1 }) };
 }
 
-/* ---------- Routing map: providers to Exo to tools ---------- */
+/* ---------- Shared by the routing map (wire-map.js) and the load card ---------- */
 const AURA = '<i class="aura" aria-hidden="true"><i></i></i>';
 const APPS = [
   ['codex', 'Codex'], ['claude', 'Claude Code'], ['opencode', 'OpenCode'],
@@ -570,152 +576,6 @@ const APPS = [
 ];
 const appName = (id) => (APPS.find((a) => a[0] === id) || [id, id])[1];
 
-const Relay = {
-  flows: new Map(),
-  wires: {},
-  paintTimer: 0,
-
-  routers() {
-    const ids = [];
-    const add = (id) => { if (id && !ids.includes(id) && S.providers.some((p) => p.id === id)) ids.push(id); };
-    for (const f of Relay.flows.values()) add(f.pid);
-    add(S.codex_active_provider);
-    Object.values(Context.data).forEach((s) => add(s.pid));
-    add(S.default_provider);
-    S.activity.slice(0, 40).forEach((a) => add(a.pid));
-    S.providers.filter((p) => p.key_count).forEach((p) => add(p.id));
-    // Fixed order, so nodes don't jump around as traffic moves.
-    return S.providers.filter((p) => ids.slice(0, 5).includes(p.id));
-  },
-  layout() {
-    if (!onTab('traffic')) return;
-    const routers = Relay.routers();
-    const changed = setHtml(byId('relayRouters'), routers.map((p) => `
-      <button type="button" class="node" data-pid="${esc(p.id)}" title="Open ${esc(p.name)}">
-        <span class="node-mark" style="--c:${esc(p.accent)}">${esc(p.name.slice(0, 2))}</span>
-        <span class="node-text"><b>${esc(p.name)}</b><small></small></span>${AURA}</button>`).join('')
-      || '<div class="node-none">Add a provider key to start routing.</div>');
-    const apps = setHtml(byId('relayApps'), APPS.map(([id, name]) => `
-      <button type="button" class="node" data-app="${id}" title="Open wiring for ${name}">
-        <span class="node-text"><b>${name}</b><small></small></span><span class="node-dial"></span>${AURA}</button>`).join(''));
-    if (changed || apps) Relay.draw();
-    Relay.paint();
-  },
-  draw() {
-    const root = byId('relay'), canvas = byId('relayWires');
-    const box = root.getBoundingClientRect();
-    if (!box.width) return;
-    canvas.setAttribute('viewBox', `0 0 ${box.width} ${box.height}`);
-    canvas.textContent = '';
-    root.querySelectorAll('.comet').forEach((c) => c.remove());
-    Relay.wires = {};
-    const hub = byId('relayHub').getBoundingClientRect();
-    const cy = hub.top + hub.height / 2 - box.top;
-    const link = (key, x1, y1, x2, y2) => {
-      const m = (x1 + x2) / 2;
-      const d = `M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}`;
-      Relay.wires[key] = { d, el: svg('path', { d, class: 'wire' }, canvas) };
-    };
-    for (const n of root.querySelectorAll('.node')) {
-      const r = n.getBoundingClientRect();
-      const y = r.top + r.height / 2 - box.top;
-      if (n.dataset.pid) link(`r:${n.dataset.pid}`, r.right - box.left, y, hub.left - box.left, cy);
-      else link(`a:${n.dataset.app}`, hub.right - box.left, cy, r.left - box.left, y);
-    }
-  },
-  /* Text and highlights, at most eight times a second. */
-  paint() {
-    if (!onTab('traffic')) return;
-    Relay.paintTimer ||= setTimeout(() => {
-      Relay.paintTimer = 0;
-      if (!onTab('traffic')) return;
-      const open = S.activity.filter((a) => !a.status);
-      const sum = (key, id) => {
-        const out = { n: 0, rate: 0, tokens: 0 };
-        for (const a of open) if (a[key] === id) out.n++;
-        for (const f of Relay.flows.values()) if (f[key] === id && f.phase === 'out') { out.rate += f.rate; out.tokens += f.tokens; }
-        return out;
-      };
-      const live = (t) => (t.rate ? `${Math.round(t.rate)} tok/s` : t.tokens ? `${fmtTokSmart(t.tokens)} tok` : t.n ? 'Waiting for reply' : '');
-      let rate = 0;
-      for (const n of byId('relayRouters').querySelectorAll('.node')) {
-        const p = S.providers.find((x) => x.id === n.dataset.pid);
-        if (!p) continue;
-        const t = sum('pid', p.id);
-        rate += t.rate;
-        n.classList.toggle('busy', t.n > 0 || t.rate > 0);
-        setText(n.querySelector('small'), live(t) || (p.is_codex_active ? 'Active in Codex' : getEffectiveBadge(p).label));
-        Relay.wires[`r:${p.id}`]?.el.classList.toggle('on', t.n > 0);
-      }
-      for (const n of byId('relayApps').querySelectorAll('.node')) {
-        const svc = Context.data[n.dataset.app];
-        const t = sum('client', n.dataset.app);
-        const last = S.activity.find((a) => a.client === n.dataset.app);
-        n.classList.toggle('busy', t.n > 0 || t.rate > 0);
-        n.classList.toggle('off', !svc?.wired && !last);
-        setText(n.querySelector('small'), live(t) || svc?.context?.model || last?.selected_model || (svc?.wired ? 'Ready' : 'Not wired'));
-        const c = svc?.context;
-        setHtml(n.querySelector('.node-dial'), c ? `${dial(c, 26, 20)}<b>${pct(c.used / c.limit)}</b>` : '');
-        Relay.wires[`a:${n.dataset.app}`]?.el.classList.toggle('on', t.n > 0);
-      }
-      setText(byId('relayRate'), rate ? `${Math.round(rate)} tok/s` : S.enabled ? (open.length ? 'Working' : 'Idle') : 'Paused');
-      byId('relayHub').classList.toggle('busy', open.length > 0);
-      byId('relayHub').classList.toggle('paused', !S.enabled);
-    }, 120);
-  },
-  pulse(key, back) {
-    const wire = Relay.wires[key], way = back ? 'back' : 'forth';
-    if (!wire || calm.matches) return;
-    // One streak per wire and direction, replayed, so nothing is added to the page.
-    if (wire[way]) wire[way].run.play();
-    else {
-      wire[way] = comet(byId('relay'), wire.el, { back, ms: 620 });
-      if (back) wire[way].el.classList.add('back');
-    }
-  },
-  /* Prompts travel tool to provider; tokens come back the other way. */
-  send(client, pid, back) {
-    if (!onTab('traffic')) return;
-    const [a, b] = back ? [`a:${client}`, `r:${pid}`] : [`r:${pid}`, `a:${client}`];
-    Relay.pulse(a, back);
-    setTimeout(() => Relay.pulse(b, back), 480);
-  },
-  onFlow(d) {
-    // Off screen, only remember routes that are still running.
-    if (!onTab('traffic')) {
-      if (d.phase === 'end') Relay.flows.delete(d.id);
-      else Relay.flows.set(d.id, { sent: 0, ...d });
-      return;
-    }
-    const now = performance.now();
-    if (d.phase === 'end') {
-      const f = Relay.flows.get(d.id);
-      if (f) { f.rate = 0; f.tokens = d.tokens; }
-      setTimeout(() => { Relay.flows.delete(d.id); Relay.paint(); }, 900);
-      Relay.paint();
-      return;
-    }
-    const f = Relay.flows.get(d.id) || { sent: 0 };
-    const isNew = !Relay.flows.has(d.id);
-    Object.assign(f, d);
-    Relay.flows.set(d.id, f);
-    if (isNew && d.pid && !byId('relayRouters').querySelector(`[data-pid="${CSS.escape(d.pid)}"]`)) Relay.layout();
-    if (d.phase === 'in') Relay.send(d.client, d.pid, true);
-    else if (now - f.sent > 420) { f.sent = now; Relay.send(d.client, d.pid, false); ServerMap.pulse(d.pid); }
-    Relay.paint();
-  },
-  attach() {
-    byId('relay').addEventListener('click', (e) => {
-      const n = e.target.closest('.node');
-      if (!n) return;
-      if (n.dataset.app) { switchView('wiring'); return; }
-      selectedPid = n.dataset.pid;
-      selectedModel = '';
-      switchView('providers');
-    });
-    new ResizeObserver(() => { if (onTab('traffic')) Relay.draw(); }).observe(byId('relay'));
-  },
-};
 
 /* ---------- Load card ---------- */
 const Load = {
@@ -729,7 +589,7 @@ const Load = {
   },
   async refresh() {
     if (!onTab('traffic')) return;
-    try { Load.data = await (await fetch('/_api/load')).json(); } catch { return; }
+    try { Load.data = await getJson('/_api/load'); } catch { return; }
     Load.paint();
   },
   paint() {
@@ -891,7 +751,7 @@ const Changelog = {
     const btn = byId('clCheck');
     btn.disabled = true;
     try {
-      const d = await (await fetch('/_api/changelog' + (refresh ? '?refresh=1' : ''))).json();
+      const d = await getJson('/_api/changelog' + (refresh ? '?refresh=1' : ''));
       Changelog.data = d;
       const newerRel = d.releases.find((r) => r.newer);
       if (refresh && newerRel) {
@@ -900,10 +760,10 @@ const Changelog = {
         Changelog.pick = (newerRel || d.releases.find((r) => r.installed) || d.releases[0])?.version || '';
       }
       Changelog.render();
-      const why = { offline: 'Could not reach GitHub', rate_limited: 'GitHub is limiting requests, try again later', error: 'GitHub returned an error', not_configured: 'Set an update repository in Wiring & Engine' }[d.status];
+      const why = { offline: 'Could not reach GitHub', rate_limited: 'GitHub is limiting requests, try again later', error: 'GitHub returned an error', not_configured: 'Press Check for updates to contact GitHub' }[d.status];
       setText(byId('clStatus'), why ? `${why}. Showing notes included with this version.` : '');
       if (refresh) checkForUpdates(true);
-      else if (newerRel && !window._updInfo?.isNewer) checkForUpdates(false);
+      else if (S.settings?.background_updates && newerRel && !window._updInfo?.isNewer) checkForUpdates(false);
     } catch {
       setText(byId('clStatus'), 'Could not load release notes.');
     } finally { btn.disabled = false; }
@@ -924,7 +784,7 @@ const Changelog = {
     const safeUrl = (typeof r.url === 'string' && /^https:\/\//i.test(r.url)) ? r.url : '';
     const cols = r.sections.map((s) => `<section><h4>${esc(s.title)}</h4><ul>${s.items.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></section>`).join('');
     const changed = setHtml(byId('clCard'), `
-      <header><span class="cl-tag">v${esc(r.version)}</span><time>${Changelog.day(r.date, true)}</time>
+      <header><span class="cl-tag">Version ${esc(r.version)}</span><time>${Changelog.day(r.date, true)}</time>
         <span class="cl-side">${r.installed ? '<span class="cl-now">Installed</span>' : ''}${r.newer ? '<button class="btn btn-primary btn-sm" onclick="openUpdateModal(true)">Update</button>' : ''}${safeUrl ? `<a class="btn btn-sm" href="${esc(safeUrl)}" target="_blank" rel="noopener">View on GitHub</a>` : ''}</span></header>
       <h2>${esc(r.title)}</h2>${r.summary ? `<p class="cl-sum">${esc(r.summary)}</p>` : ''}
       ${Changelog.timeline(all, r)}<div class="cl-cols">${cols}</div>`);
@@ -948,7 +808,7 @@ const Changelog = {
     }
     const bars = rows.map(({ r, from, to }) => {
       const left = Math.min(at(from), 78);
-      return `<div class="tl-bar ${r.version === sel.version ? 'on' : ''}" style="margin-left:${left}%;width:max(${at(to) - at(from)}%, 92px)"><b>v${esc(r.version)}</b></div>`;
+      return `<div class="tl-bar ${r.version === sel.version ? 'on' : ''}" style="margin-left:${left}%;width:max(${at(to) - at(from)}%, 92px)"><b>${/^\d/.test(r.version) ? 'v' : ''}${esc(r.version)}</b></div>`;
     }).join('');
     return `<figure class="tl"><figcaption><b>Release timeline</b><span>${rows.length} releases</span></figcaption>
       <div class="tl-body"><div class="tl-grid">${grid}</div><div class="tl-now" style="left:${at(now + DAY / 2)}%"></div>${bars}</div></figure>`;
@@ -968,7 +828,8 @@ const Changelog = {
 /* ---------- Appearance: saved per window profile ---------- */
 const HOST = window.__TAURI__?.window ? window.__TAURI__ : null;
 const Look = {
-  state: { glass: 0, material: 'acrylic', accent: '#fafafa', glow: '#8b5cf6', secondary: '#b6bed4', radius: 18, blur: true, motion: true, rail: false },
+  state: { glass: 0, material: 'acrylic', accent: '#fafafa', glow: '#8b5cf6', secondary: '#b6bed4', radius: 18, blur: true, motion: true, rail: false, edge: 'frame' },
+  color: (value, fallback) => (/^#[\da-f]{6}$/i.test(value) ? value : fallback),
   load() {
     try { Object.assign(Look.state, JSON.parse(localStorage.getItem('exo.look') || '{}')); } catch { /* use defaults */ }
     if (Look.state.material === 'blur') Look.state.material = 'clear';
@@ -976,8 +837,11 @@ const Look = {
   },
   set(key, value) {
     Look.state[key] = value;
+    // Shows the light for a moment, so you see what you picked.
+    if (key === 'edge' || key === 'glow') WinFrame.until = Date.now() + 5000;
     try { localStorage.setItem('exo.look', JSON.stringify(Look.state)); } catch { /* lasts until closed */ }
     Look.apply();
+    WinFrame.show();
   },
   apply() {
     const { glass, material, accent, glow, motion, rail } = Look.state;
@@ -986,7 +850,7 @@ const Look = {
     root.classList.toggle('still', !motion);
     // Never thinner than about half, or text gets lost on a bright wallpaper.
     root.style.setProperty('--solid', `${100 - glass * 0.8}%`);
-    const color = (value, fallback) => /^#[\da-f]{6}$/i.test(value) ? value : fallback;
+    const { color } = Look;
     const primary = color(accent, '#fafafa'), secondary = color(Look.state.secondary, '#b6bed4'), tertiary = color(glow, '#8b5cf6');
     const radius = Math.min(32, Math.max(0, Number(Look.state.radius) || 0));
     const luminance = primary.slice(1).match(/../g).map((n) => parseInt(n, 16) / 255)
@@ -995,6 +859,9 @@ const Look = {
     root.style.setProperty('--on-primary', luminance > .179 ? '#000' : '#fff');
     root.style.setProperty('--secondary', secondary);
     root.style.setProperty('--corner', radius + 'px');
+    // Everything else follows: smaller corners shrink with it, and round buttons stop being round.
+    root.style.setProperty('--round', Math.min(1, radius / 18));
+    root.style.setProperty('--pill', radius < 18 ? radius / 2 + 'px' : '999px');
     root.classList.toggle('no-blur', !Look.state.blur);
     root.style.setProperty('--glow', tertiary);
     document.body.classList.toggle('rail', rail);
@@ -1007,11 +874,16 @@ const Look = {
       HOST.core.invoke('set_glass', { material: want }).catch(() => toast('Could not apply that window background'));
     }
     if (!byId('lookPop')) return;
+    EdgeLight.colors();
+    document.querySelectorAll('[data-edge]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.edge === WinFrame.style())));
+    byId('setMotion').classList.toggle('on', motion);
+    byId('setMotion').parentElement.setAttribute('aria-checked', String(motion));
     byId('lookPrimary').value = primary;
     byId('lookSecondary').value = secondary;
     byId('lookTertiary').value = tertiary;
     byId('lookRadius').value = radius;
     setText(byId('lookRadiusVal'), radius + ' px');
+    document.querySelectorAll('#lookCorners button').forEach((b) => b.setAttribute('aria-pressed', Number(b.dataset.v) === radius));
     byId('lookBlur').checked = Look.state.blur;
     byId('lookMotion').parentElement.setAttribute('aria-pressed', String(motion));
     byId('lookGlass').value = glass;
@@ -1034,6 +906,7 @@ const Look = {
       byId(id).addEventListener('input', e => Look.set(key, e.target.value));
     }
     byId('lookRadius').addEventListener('input', e => Look.set('radius', Number(e.target.value)));
+    byId('lookCorners').addEventListener('click', (e) => { const v = e.target.closest('button')?.dataset.v; if (v) Look.set('radius', Number(v)); });
     byId('lookBlur').addEventListener('change', e => Look.set('blur', e.target.checked));
     byId('lookGlass').addEventListener('input', (e) => Look.set('glass', Number(e.target.value)));
     byId('lookMaterial').addEventListener('click', (e) => { const v = e.target.closest('button')?.dataset.v; if (v) Look.set('material', v); });
@@ -1069,18 +942,49 @@ const WinFrame = {
   working() {
     const now = Date.now(), ids = new Set();
     let open = Relay.flows.size > 0;
+    WinFrame.expires = Infinity;
     for (const a of S.activity || []) {
       if (a.status) continue;
       ids.add(a.id);
-      if (!WinFrame.seen.has(a.id)) WinFrame.seen.set(a.id, now);
+      if (!WinFrame.seen.has(a.id)) { WinFrame.seen.set(a.id, now); EdgeLight.pulse(); }
       // A request that never reported back must not light the window forever.
-      open ||= now - WinFrame.seen.get(a.id) < 5 * 60000;
+      const expires = WinFrame.seen.get(a.id) + 5 * 60000;
+      if (expires > now) { open = true; WinFrame.expires = Math.min(WinFrame.expires, expires); }
     }
     for (const id of WinFrame.seen.keys()) if (!ids.has(id)) WinFrame.seen.delete(id);
     return open || !!Setup.job || !!Exa.data.checking || !!S.batch_running || Dubias.working || (S.providers || []).some((p) => p.probe?.testing);
   },
+  until: 0,
+  style: () => (['ring', 'off'].includes(Look.state.edge) ? Look.state.edge : 'frame'),
+  wake: 0, fade: 0,
+  show() {
+    clearTimeout(WinFrame.wake);
+    WinFrame.wake = 0;
+    const box = byId('winFrame'), style = WinFrame.style(), now = Date.now();
+    const enabled = !document.hidden && style !== 'off';
+    const busy = enabled && (WinFrame.working() || WinFrame.until > now);
+    if (busy && style === 'frame') {
+      clearTimeout(WinFrame.fade);
+      WinFrame.fade = 0;
+      box.classList.toggle('drawn', EdgeLight.start());
+    } else if (EdgeLight.running && !WinFrame.fade) {
+      // Let the CSS transition finish. There is no polling when the window is idle.
+      WinFrame.fade = setTimeout(() => {
+        WinFrame.fade = 0;
+        EdgeLight.stop();
+        box.classList.remove('drawn');
+      }, 900);
+    }
+    if (style !== 'frame') box.classList.remove('drawn');
+    box.classList.toggle('busy', busy);
+    if (enabled) {
+      const next = Math.min(WinFrame.expires, WinFrame.until > now ? WinFrame.until : Infinity);
+      if (Number.isFinite(next)) WinFrame.wake = setTimeout(WinFrame.show, next - now);
+    }
+  },
   attach() {
-    setInterval(() => { if (!document.hidden) byId('winFrame').classList.toggle('busy', WinFrame.working()); }, 300);
+    document.addEventListener('visibilitychange', WinFrame.show);
+    WinFrame.show();
   },
 };
 
@@ -1142,9 +1046,13 @@ const Speed = {
       b.className = 'btn btn-primary btn-sm';
       b.textContent = `Use mirror ${res[0].i}`;
       b.onclick = async () => {
+        const target = res[0].url;
+        if (!confirm('Use ' + target + ' as primary? Future requests send your API keys and custom headers there. Speed tests do not verify credentials.')) return;
         b.disabled = true;
-        await fetch('/_api/speedtest/' + encodeURIComponent(pid), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ promote: true }) });
-        toast('Fastest address is now the primary one');
+        const response = await fetch('/_api/speedtest/' + encodeURIComponent(pid), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ promote: true, approved_url: target }) });
+        const result = await response.json();
+        if (!result.ok) { b.disabled = false; toast(result.message || 'Could not change address'); return; }
+        toast('Approved mirror is now the primary address');
         hideToolResult();
         fetchState();
       };
@@ -1160,7 +1068,7 @@ const Speed = {
 const Setup = {
   NAMES: { codex: 'Codex', claude: 'Claude', deepseek: 'DeepSeek', opencode: 'OpenCode', gemini: 'Gemini CLI', cli: 'CLI' },
   queue: [], job: null, timer: 0,
-  name: (kind) => Setup.NAMES[kind] || document.querySelector(`.harness-btn[data-harness="${kind}"] .hname`)?.textContent || kind,
+  name: (kind) => Setup.NAMES[kind] || AppRail.name(kind) || kind,
 
   /* Sends the request and resolves with the answer. */
   run(kind, pid, url, payload) {
@@ -1172,8 +1080,9 @@ const Setup = {
   },
   async next() {
     const j = Setup.job = Setup.queue.shift() || null;
+    WinFrame.show();
     if (!j) { Exa.badge(); return; }
-    Object.assign(j, { phase: 'check', began: 0, tested: false });
+    Object.assign(j, { phase: S.settings?.test_on_wire ? 'check' : 'save', began: 0, tested: false });
     Setup.build('busy');
     Setup.paint();
     Exa.badge();
@@ -1219,7 +1128,7 @@ const Setup = {
   },
   left(j, t) {
     const n = t.done - j.first;
-    if (n < 2 || !t.total) return '';
+    if (!j.began || !(n >= 2) || !t.total) return '';
     const s = Math.ceil((Date.now() - j.began) / n * (t.total - t.done) / 1000);
     return s < 5 ? 'almost done' : s < 90 ? `about ${Math.ceil(s / 5) * 5} s left` : `about ${Math.round(s / 60)} min left`;
   },
@@ -1258,16 +1167,16 @@ const Setup = {
     skip.hidden = !(counting && t.works && t.total - t.done > 1) || j.skipped;
     setText(skip, t.works === 1 ? 'Use the 1 that works' : `Use the ${t.works} that work`);
     // The button that was clicked counts along.
-    document.querySelectorAll('.harness-btn').forEach((b) => {
-      const mine = b.dataset.harness === j.kind, waits = Setup.queue.some((q) => q.kind === b.dataset.harness);
+    document.querySelectorAll('.app-row').forEach((b) => {
+      const mine = b.dataset.app === j.kind, waits = Setup.queue.some((q) => q.kind === b.dataset.app);
       b.classList.toggle('busy', mine || waits);
       if (mine || waits) setText(b.querySelector('.hstate'), waits ? 'Waiting' : counting ? `${t.done}/${t.total}` : check ? 'Checking' : 'Saving');
     });
   },
   finish(j, d) {
     const t = Setup.tally(j), ok = !!d?.ok, none = j.tested && !t.works;
-    document.querySelectorAll(`.harness-btn[data-harness="${j.kind}"]`).forEach((b) => b.classList.remove('busy'));
-    renderHarnessStrip();
+    document.querySelectorAll(`.app-row[data-app="${j.kind}"]`).forEach((b) => b.classList.remove('busy'));
+    AppRail.paint();
     Setup.build(!ok || none ? 'bad' : 'good');
     byId('suWork').hidden = true;
     const title = !ok && none ? `${j.name} was not changed` : !ok ? `Could not set up ${j.name}` : none ? `${j.name} is set up, but no model answered` : `${j.name} is ready`;
@@ -1285,6 +1194,7 @@ const Setup = {
     }
     const wait = Setup.queue.length ? 2500 : ok && !none ? 7000 : 15000;
     Setup.job = null;
+    WinFrame.show();
     Setup.timer = setTimeout(() => (Setup.queue.length ? Setup.next() : Setup.close()), wait);
     Exa.badge();
   },
@@ -1327,7 +1237,18 @@ const Exa = {
     if (Exa.mood !== mood) { Exa.mood = mood; byId('exaFace').innerHTML = mascotHidden() ? icon('chevron', 18) : exaArt(mood, 28, true); }
   },
   async load() {
-    try { Exa.data = await (await fetch('/_api/notices')).json(); } catch { return; }
+    try {
+      const response = await fetch('/_api/notices', { cache: 'no-store' });
+      const data = await response.json();
+      Exa.data = {
+        ...data,
+        notices: Array.isArray(data?.notices) ? data.notices : [],
+        checking: !!data?.checking,
+      };
+    } catch {
+      Exa.data = { notices: [], checking: false };
+      return;
+    }
     Exa.paint();
   },
   onNotice(n) {
@@ -1365,7 +1286,7 @@ const Exa = {
   paint() {
     Exa.badge();
     if (!byId('exaMenu').open) return;
-    const plan = Exa.plan(), keyed = S.providers.filter((p) => p.key_count && !p.session_only);
+    const plan = Exa.plan(), keyed = S.providers.filter((p) => providerReady(p) && !p.session_only);
     byId('ocOn').classList.toggle('on', plan.enabled);
     byId('ocLuna').classList.toggle('on', S.settings.notify_luna !== false);
     byId('ocTop').classList.toggle('on', S.settings.exa_overlay !== false);
@@ -1444,7 +1365,14 @@ const ServerMap = {
       switchView('providers');
     });
   },
+  off() {
+    ServerMap.data = { servers: [], you: null };
+    setText(byId('mapNote'), 'Server locations are off. Enable them in Settings → Data and connections.');
+    setHtml(byId('mapList'), '');
+    ServerMap.draw();
+  },
   async load(refresh) {
+    if (!S.settings?.location_lookups) return ServerMap.off();
     ServerMap.asked = true;
     const btn = byId('mapRefresh');
     btn.disabled = true;
@@ -1453,6 +1381,7 @@ const ServerMap = {
       ServerMap.data = await (await fetch(`/_api/locations?all=${ServerMap.all ? 1 : 0}${refresh ? '&refresh=1' : ''}`)).json();
     } catch { setText(byId('mapNote'), 'Could not look up servers.'); btn.disabled = false; return; }
     btn.disabled = false;
+    if (!S.settings?.location_lookups || ServerMap.data.disabled) return ServerMap.off();
     ServerMap.list();
     ServerMap.draw();
   },
@@ -1542,12 +1471,13 @@ function startComponents() {
   AnimatedList.attach(byId('providerList'), '.prow', (el) => el.click());
   AnimatedList.attach(byId('modelsGrid'), '.mchip', (el) => el.click());
   KeyField.attach(byId('quickKeyInput'));
-  Context.attach(byId('view-wiring'));
+  Context.attach(byId('view-apps'));
   Relay.attach();
   Load.attach();
   Ribbon.attach();
   Changelog.attach();
-  setInterval(() => { if (onTab('traffic') || onTab('wiring')) Context.refresh(); }, 15000);
+  setInterval(() => { if (onTab('traffic') || onTab('apps')) Context.refresh(); }, 15000);
+  document.addEventListener('visibilitychange', Context.catchUp);
   document.addEventListener('click', (e) => {
     document.querySelectorAll('details.menu[open]').forEach((d) => { if (!e.composedPath().includes(d) || e.target.closest('.menu-pop button')) d.open = false; });
   });

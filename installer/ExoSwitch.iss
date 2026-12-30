@@ -32,9 +32,9 @@ LicenseFile=LICENSE
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-; Exo Switch is closed and started again below. Windows' own restart manager
-; does not reliably close tray apps during a silent update.
-CloseApplications=no
+; Let Restart Manager identify only the files of this installation.
+CloseApplications=yes
+CloseApplicationsFilter=exo-switch.exe,exo-switch-ui.exe
 RestartApplications=no
 
 [Tasks]
@@ -62,43 +62,12 @@ Name: "{userdesktop}\Exo Switch"; Filename: "{app}\exo-switch.exe"; WorkingDir: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ExoSwitch"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
-; Runs after silent updates too, so the proxy comes straight back.
-Filename: "{app}\exo-switch.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Exo Switch}"; Flags: nowait postinstall
+; The in-app updater preserves the previous headless mode itself.
+Filename: "{app}\exo-switch.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Exo Switch}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-procedure CloseExo;
-var
-  Code, Attempt: Integer;
-begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM exo-switch-ui.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM exo-switch.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  for Attempt := 1 to 14 do
-  begin
-    Sleep(250);
-    Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq exo-switch.exe" /NH | find /I "exo-switch.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, Code);
-    if Code <> 0 then
-    begin
-      Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq exo-switch-ui.exe" /NH | find /I "exo-switch-ui.exe" >NUL', '', SW_HIDE, ewWaitUntilTerminated, Code);
-      if Code <> 0 then
-        Break;
-    end;
-  end;
-end;
-
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  CloseExo;
-  Result := '';
-end;
-
 function InitializeUninstall: Boolean;
 begin
   Result := UninstallSilent or (MsgBox('Tools that are wired to Exo Switch, such as Codex, stop working once it is gone. '
-    + 'Restore their own settings first under Wiring & Engine.' + #13#10#13#10 + 'Uninstall now?', mbConfirmation, MB_YESNO) = IDYES);
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if CurUninstallStep = usUninstall then
-    CloseExo;
+    + 'Restore their own settings first under Apps.' + #13#10#13#10 + 'Uninstall now?', mbConfirmation, MB_YESNO) = IDYES);
 end;

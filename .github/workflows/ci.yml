@@ -15,52 +15,82 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Security & secret hygiene check
+      - name: Check tracked files for secrets
         shell: pwsh
-        run: |
-          $patterns = @('\bsk-proj-[A-Za-z0-9_-]{20,}\b', '\bsk-ant-[A-Za-z0-9_-]{20,}\b', '\bsk-or-v1-[A-Za-z0-9_-]{20,}\b', '\bAIzaSy[A-Za-z0-9_-]{25,}\b', '\bghp_[A-Za-z0-9]{20,}\b', '\bAKIA[0-9A-Z]{16}\b')
-          $files = Get-ChildItem -Recurse -File -Include *.rs,*.html,*.toml,*.json,*.md,*.bat,*.ps1,*.sh |
-            Where-Object { $_.FullName -notmatch '\\target\\' -and $_.Name -ne 'features.rs' }
-          $found = @()
-          foreach ($f in $files) {
-            $txt = Get-Content -Raw -LiteralPath $f.FullName -ErrorAction SilentlyContinue
-            foreach ($p in $patterns) {
-              if ($txt -match $p) { $found += "$($f.FullName) matched $p" }
-            }
-          }
-          if ($found.Count -gt 0) {
-            Write-Error ("Secret hygiene check failed:`n" + ($found -join "`n"))
-            exit 1
-          }
-          Write-Host "Secret hygiene check passed."
+        run: ./scripts/check-secrets.ps1
+
+      - name: Set up Node.js for plugin tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Run offline plugin tests
+        run: >-
+          node --test plugins/harness-themer/themer.test.mjs
+          plugins/harness-themer/themer.gui.test.mjs plugins/oauth-quota/quota.test.mjs
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - name: Check Rust formatting in both workspaces
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
             src-tauri
 
       - name: Cargo tests
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
 
-      - name: Cargo release build
-        run: cargo build --release --locked
+      - name: Test the desktop shell
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Tauri window release build
-        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+      - name: Smoke test the dashboard
+        run: node scripts/smoke-dashboard.mjs
+
+      - name: Check pairing, CSP and the embedded UI against an isolated router
+        run: node scripts/smoke-pairing.mjs
+
+      - name: Build locked Windows executables with remapped source paths
+        shell: pwsh
+        run: |
+          . ./scripts/release-env.ps1 -Package
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+
+      - name: Verify executable versions, portable shortcuts and package contents
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
+      - name: Compile the installer and verify its version
+        shell: pwsh
+        env:
+          EXO_RUNNER: ${{ runner.environment }}
+        run: ./scripts/build-installer.ps1 -InstallCompilerOnRunner
 
   check-linux:
     name: Build & Test (Linux x64)
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux GTK3 & WebKitGTK 4.1 dependencies
         run: |
@@ -77,22 +107,29 @@ jobs:
         run: |
           bash -n install-linux.sh
           bash -n build-linux.sh
+          bash -n scripts/release-env.sh
+          sh -n scripts/update-linux.sh
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
             src-tauri
 
       - name: Cargo tests (Linux)
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
 
-      - name: Cargo release build (Linux)
-        run: cargo build --release --locked
+      - name: Test the desktop shell (Linux)
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Tauri window release build (Linux)
-        run: cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+      - name: Build locked Linux executables with remapped source paths
+        run: |
+          source scripts/release-env.sh
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target

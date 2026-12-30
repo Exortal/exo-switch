@@ -1,200 +1,75 @@
-# OAuth Quota Viewer (demo plugin)
+# OAuth Quota Viewer
 
-A sample **provider plugin** for Exo Switch. It fetches the subscription usage
-windows of imported OAuth accounts from the official Codex and Anthropic usage
-endpoints and returns them as stable JSON. It demonstrates the
-`provider.quota` capability: a provider-scoped action can receive the OAuth
-accounts imported into the current Exo Switch session on stdin — no browser
-login, no token files written by Exo Switch and no token printing.
+This sample formats usage for one imported Codex or Anthropic subscription.
+Exo Switch makes the request. The plugin receives the result, not an OAuth
+token, account ID or session slot. It does not sign in or refresh credentials.
 
-The plugin itself is a dependency-free Node.js script. Exo Switch does not
-ship this plugin as a built-in feature; it is a reference implementation.
+## Try it
 
-## Requirements
+1. Install Node.js 24 and put its executable on the desktop app's PATH.
+2. Review this directory, then copy it to `~/ExoProxy/plugins/oauth-quota/`.
+   Replace any older copy: version 1 expects a different action payload.
+3. Import an OAuth account through the dashboard. API-key imports do not
+   have subscription windows. Session imports expire when Exo exits.
+4. In **Apps → Plugins**, enable local plugins and reload the catalog.
+   Choose a provider and account by its position in the current import.
+5. Select **Fetch OAuth quotas**. To check the selection without contacting a
+   provider, first enter `{"dryRun":true}` in the action input.
+   **Explain quota sources** does not read accounts or contact a provider.
 
-- **Node.js 18 or newer** (uses built-in `fetch`; Node 22+ also works).
-- Exo Switch **Local plugins** enabled and this plugin enabled.
-- For per-session quotas: at least one Codex or Claude OAuth account imported
-  through **Import auth.json / session credentials** in Exo Switch (tokens stay
-  in memory for the current Exo Switch run).
-- Or standalone use: local `~/.codex/auth.json` /
-  `~/.claude/.credentials.json`, or explicit `accounts` / `authFiles` input.
+## Host contract
 
-## Install and use
+For a provider-scoped action in a manifest declaring both `actions` and
+`provider.quota`, the dashboard sends a selection such as
+`{"provider":"codex-session","account":2}`. Positions start at 1. Select again
+after reimporting; positions are not stable identities. Only `codex-session`
+and `anthropic-session` are eligible. Missing providers and invalid positions
+fail before launching the command. Exo uses the selected account at its fixed
+official HTTPS endpoint, with redirects disabled, and normalizes the reply.
 
-1. Copy this folder to `~/ExoProxy/plugins/oauth-quota/`.
-2. In Exo Switch, open **Wiring & Engine → Codex & model tools → Plugins**,
-   enable **local plugins**, and reload the catalog.
-3. Import Codex `auth.json` and/or Claude credentials through the normal
-   **Import auth.json** dialog (see the main README). Up to 64 credentials per
-   session provider are supported by Exo Switch; this plugin queries each one.
-4. Click **Fetch OAuth quotas**. The result appears in the Plugins pane as
-   JSON. No input is required; the host supplies the imported accounts in
-   `context.oauth_accounts`.
-5. For a dry run that lists accounts and endpoints without network calls or
-   tokens in the output, enter `{"dryRun": true}` as the action input.
-
-Click **Explain quota sources** (action `explain`) to see which local files
-exist, the endpoints used and the supported input fields — without reading
-tokens or making requests.
-
-### Example: quota from imported session accounts
-
-Action: `quota`, input: `{}` (or click the button with the text area empty).
-
-```json
-{
-  "ok": true,
-  "dryRun": false,
-  "timeoutMs": 6000,
-  "fetchedAt": "2026-12-27T16:40:00.000Z",
-  "accounts": [
-    {
-      "provider": "anthropic-session",
-      "providerKind": "anthropic",
-      "slot": "7a1c...",
-      "source": "session",
-      "windows": [
-        { "id": "five_hour", "name": "5-hour", "usedPercent": 23.5, "resetsAt": "2026-12-27T18:00:00.000Z" },
-        { "id": "seven_day", "name": "7-day", "usedPercent": 7, "resetsAt": "2027-01-02T00:00:00.000Z" }
-      ],
-      "extraUsage": { "enabled": true, "monthlyLimit": 500, "usedCredits": 42.5, "utilization": 8.5 }
-    },
-    {
-      "provider": "codex-session",
-      "providerKind": "codex",
-      "slot": "3f9d...",
-      "accountId": "acct_...",
-      "source": "session",
-      "plan": "pro",
-      "windows": [
-        { "id": "primary", "name": "5-hour", "usedPercent": 42, "windowSeconds": 18000, "resetsAt": "2026-12-27T19:00:00.000Z" },
-        { "id": "secondary", "name": "7-day", "usedPercent": 84, "windowSeconds": 604800, "resetsAt": "2027-01-02T19:00:00.000Z" },
-        { "id": "codex_other:primary", "name": "codex_other · 5-hour", "usedPercent": 70, "windowSeconds": 18000, "resetsAt": "2026-12-27T19:00:00.000Z" }
-      ],
-      "credits": { "hasCredits": true, "unlimited": false, "balance": "12.50" },
-      "reached": null,
-      "additional": [ { "name": "codex_other", "windows": [ "..." ] } ]
-    }
-  ],
-  "errors": [],
-  "notes": []
-}
-```
-
-Tokens are never present in this output. `slot` is Exo Switch's random
-per-run credential slot ID; `accountId` is the ChatGPT account ID when the
-imported file included one.
-
-### Example: dry run
-
-Input: `{"dryRun": true}`
-
-```json
-{
-  "ok": true,
-  "dryRun": true,
-  "timeoutMs": 6000,
-  "filesChecked": [],
-  "accounts": [
-    { "provider": "codex-session", "providerKind": "codex", "slot": "3f9d...", "accountId": "acct_...", "source": "session", "hasAccessToken": true }
-  ],
-  "requests": [
-    { "provider": "codex", "method": "GET", "url": "https://chatgpt.com/backend-api/wham/usage" }
-  ],
-  "notes": ["Dry run: no network requests were made and access tokens are not included in this output."]
-}
-```
-
-### Example: read local auth files instead of session imports
-
-Run with input `{}` when no session accounts are imported (or pass
-`"readLocalAuth": true` explicitly). The plugin checks:
-
-- **Codex:** `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`) — reads
-  `tokens.access_token` / `tokens.account_id` (or root `access_token`).
-- **Claude Code:** `~/.claude/.credentials.json` — reads
-  `claudeAiOauth.accessToken`.
-
-```json
-{ "readLocalAuth": true, "timeoutMs": 5000 }
-```
-
-Only OAuth access tokens are used. Refresh tokens, ID tokens and API-key-only
-files (`OPENAI_API_KEY`, `api_key`) are ignored.
-
-### Example: explicit accounts or auth files
-
-```json
-{
-  "authFiles": ["C:\\Users\\me\\.codex\\auth.json", "C:\\Users\\me\\.claude\\.credentials.json"]
-}
-```
-
-```json
-{
-  "accounts": [
-    { "provider": "codex", "accessToken": "...", "accountId": "acct_..." },
-    { "provider": "anthropic", "accessToken": "..." }
-  ]
-}
-```
-
-Prefer session imports or local files over pasting tokens into `accounts`:
-the action input textarea is part of the dashboard UI, even though Exo Switch
-does not log it.
-
-## Input reference
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `dryRun` | `false` | Build the account/request plan without network calls; omits tokens. |
-| `readLocalAuth` | `true` only when no session/explicit/`authFiles` accounts exist | Read `~/.codex/auth.json` and `~/.claude/.credentials.json`. |
-| `accounts` | `[]` | Explicit accounts: `{ "provider": "codex"|"anthropic", "accessToken": "...", "accountId": "..." }` or `{ "provider": "...", "authFile": "path" }`. |
-| `authFiles` | `[]` | Paths to Codex `auth.json` or Claude credentials JSON files (shape auto-detected). |
-| `timeoutMs` | `6000` | Per-request timeout, clamped to `1000`–`12000` ms. Requests run concurrently. |
-| `userAgent` | `claude-code/2.1.88` | Optional `User-Agent` for the Anthropic usage request. Codex uses `codex-cli`. |
-
-Provider aliases accepted: `codex`, `codex-session`, `openai-codex`, `chatgpt`
-and `anthropic`, `anthropic-session`, `claude`, `claude-code`.
-
-## What the host sends (`provider.quota`)
-
-When this plugin's manifest declares both `actions` and `provider.quota`, the
-plugin host attaches the current session's imported **OAuth** accounts to the
-action payload for actions whose scope is **`provider`**:
+Example stdin, abbreviated:
 
 ```json
 {
   "hook": "action",
-  "slug": "oauth-quota",
   "action": "quota",
-  "input": {},
+  "slug": "oauth-quota",
+  "input": {"provider": "codex-session", "account": 2},
   "context": {
-    "app_version": "2.0.4",
-    "platform": "windows",
-    "provider_ids": ["codex-session", "anthropic-session", "..."],
-    "oauth_accounts": [
-      { "provider": "codex-session", "slot": "3f9d...", "account_id": "acct_...", "access_token": "<session-only>" },
-      { "provider": "anthropic-session", "slot": "7a1c...", "access_token": "<session-only>" }
-    ]
+    "oauth_quota": {
+      "provider": "codex-session", "account": 2, "status": "ok",
+      "windows": [{"name": "Week", "left": 75, "resets_at": 1800000000}],
+      "amounts": [], "plan": "Plus", "low": false, "checked_at": 1799999000
+    }
   }
 }
 ```
 
-Rules enforced by the host:
+`left` is a percentage **remaining** for a usage window. Timestamps are Unix
+seconds. A missing reset, plan or amount is not a zero balance. `refused`,
+`not_shared` and `unreachable` distinguish permission, missing data and
+transport problems. Dry runs include only the provider, position and dry-run
+flag. The plugin writes a single JSON result. Managed calls never fall back to
+local auth files, even if their input asks for a file.
 
-- `oauth_accounts` is present **only** for plugins that declare
-  `provider.quota` **and** only for actions with `"scope": "provider"`.
-  The `explain` action in this plugin has scope `app` and receives no tokens.
-- Only `codex-session` and `anthropic-session` OAuth imports are included.
-  API-key imports (`openai-session`) and providers are never included.
-- Tokens are sent on **stdin** to the reviewed plugin command only; they are
-  not placed in the environment, state files, trace log or dashboard state.
-- The host does not log action input or output; the plugin's JSON output is
-  displayed in the Plugins result pane.
-- The action runs with Exo Switch's normal command limits (minimal environment,
-  15 s timeout, 1 MiB output cap).
+Exo's commands are ordinary local processes, **not sandboxes**. Only install
+reviewed code. Do not paste secrets into the action input. Installing this
+sample is optional; the Providers page also has a built-in balance reader.
+
+## Standalone Node usage
+
+The standalone reader remains available outside the dashboard. Use explicit
+input on stdin, for example a dry run with an explicitly chosen file:
+
+```sh
+echo '{"input":{"authFiles":["/path/to/your/auth.json"],"dryRun":true}}' | node plugins/oauth-quota/quota.mjs
+```
+
+Implicit credential discovery is off. Only `"readLocalAuth":true` opts into
+the standalone Codex and Claude home paths. A dry run with an explicit file
+**reads that file** but makes no requests. Do not use real credentials in
+tests, arguments, issue reports or shared logs. The following mappings refer
+to the standalone reader, not the managed report above.
 
 ## Endpoints and normalization
 
@@ -244,62 +119,6 @@ in `accounts[]` with an `error` object and in `errors[]`:
 `invalid_response` or `unsupported`. Error messages are truncated to 300
 characters and the account token plus `Bearer …` and common token-like
 `key=value` patterns are redacted before output.
-
-## Security notes
-
-- Access tokens are used only for the two official HTTPS endpoints above.
-- No token is printed, cached, logged or written to disk by this plugin. The
-  normalized output and dry-run plan intentionally omit token values.
-- The plugin never refreshes tokens. An expired token returns `401`; re-import
-  a fresh `auth.json` / credentials file into Exo Switch and run the action
-  again.
-- The plugin runs with your filesystem permissions (local plugin commands are
-  not sandboxed). Review `quota.mjs` before enabling it; only import OAuth
-  accounts you are willing to send to the plugin for this action.
-- The action is explicit: it does not run on the request path and is not
-  triggered automatically by traffic.
-- If you paste tokens through `input.accounts`, they are visible in the
-  dashboard's action input box while it is open; prefer session imports or
-  local auth files.
-
-## Files
-
-| File | Purpose |
-| --- | --- |
-| `exo-plugin.json` | Manifest: `actions` + `provider.quota`, `quota` (scope `provider`) and `explain` (scope `app`). |
-| `quota.mjs` | Dependency-free implementation and CLI entry point. |
-| `quota.test.mjs` | `node --test` suite with a fake `fetch` (headers, normalization, redaction, local files, dry run). |
-| `README.md` | This document. |
-
-## Troubleshooting
-
-| Symptom | Fix |
-| --- | --- |
-| `Node.js 18+ is required` / no built-in `fetch` | Install Node.js 18+ (22+ recommended) and ensure `node` is on `PATH`. |
-| `No OAuth accounts were available` | Import Codex/Claude session accounts first, or add `~/.codex/auth.json` / `~/.claude/.credentials.json`, or pass `accounts`/`authFiles`. |
-| `status: 401, kind: "auth"` | The access token expired or is invalid; re-import it (this plugin does not refresh tokens). |
-| `status: 429, kind: "rate_limit"` | Wait for `retryAfter` (or the provider window reset) and run the action again. |
-| `kind: "timeout"` | Increase `timeoutMs` up to 12000 or retry when the network is responsive. |
-| Codex 403 on `chatgpt-account-id` | The imported auth file lacked `account_id` or the account does not have subscription access; re-import a current `auth.json`. |
-| No output change on dry run | Expected: dry run never calls the endpoints. Remove `dryRun` or set it to `false`. |
-
-## Limitations
-
-- The `/wham/usage` (Codex) and `/api/oauth/usage` (Anthropic) endpoints are the
-  same unofficial endpoints their CLIs use; they can change or be restricted
-  without notice.
-- Only OAuth subscription accounts are supported. API-key imports (`openai-session`)
-  and third-party providers have no equivalent here.
-- Each invocation queries every account concurrently (up to the per-session
-  import limit) and does not cache results. Repeated clicks make new requests.
-- No refresh-token flow, no automatic rotation on 401, no reset-credit
-  consumption and no billing/credit purchase actions. This plugin is
-  read-only with respect to provider accounts.
-- Usage semantics (windows, percentages, plan names, credits) are shown as the
-  provider returns them; `usedPercent` is a 0–100 number and can exceed 100
-  when a provider reports overage.
-- `reset`/`apply` state from the themer plugin is unrelated; this plugin has no
-  state and nothing to reset.
 
 ## Self-tests
 

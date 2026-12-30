@@ -10,7 +10,6 @@ INSTALL_DIR="${EXO_INSTALL_DIR:-$HOME/.local/lib/exo-switch}"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
-USER_UID="$(id -u)"
 APP_DIR="$DATA_HOME/applications"
 ICON_DIR="$DATA_HOME/icons/hicolor/512x512/apps"
 AUTOSTART_DIR="$CONFIG_HOME/autostart"
@@ -67,22 +66,27 @@ for cand in "$SCRIPT_DIR/assets/icon.png" "$SCRIPT_DIR/icon.png"; do
   fi
 done
 
-echo "Stopping any running Exo Switch instance..."
-pkill -u "$USER_UID" -TERM -x exo-switch-ui 2>/dev/null || true
-pkill -u "$USER_UID" -TERM -x exo-switch 2>/dev/null || true
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if ! pgrep -u "$USER_UID" -x exo-switch >/dev/null 2>&1 && ! pgrep -u "$USER_UID" -x exo-switch-ui >/dev/null 2>&1; then
-    break
+# Do not terminate a different installation or a same-named program.
+for exe in "$INSTALL_DIR/exo-switch" "$INSTALL_DIR/exo-switch-ui"; do
+  if [[ -f "$exe" && -d /proc ]]; then
+    for running in /proc/[0-9]*/exe; do
+      if [[ "$running" -ef "$exe" ]]; then
+        echo "Quit this installation of Exo Switch and try again." >&2
+        exit 1
+      fi
+    done
   fi
-  sleep 0.2
 done
-pkill -u "$USER_UID" -KILL -x exo-switch-ui 2>/dev/null || true
-pkill -u "$USER_UID" -KILL -x exo-switch 2>/dev/null || true
 
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
 install -m 0755 "$SRC_BACKEND" "$INSTALL_DIR/exo-switch"
 ln -sf "$INSTALL_DIR/exo-switch" "$BIN_DIR/exo-switch"
+for doc in LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md; do
+  if [ -f "$SCRIPT_DIR/$doc" ]; then
+    install -m 0644 "$SCRIPT_DIR/$doc" "$INSTALL_DIR/$doc"
+  fi
+done
 
 if [ -n "$SRC_UI" ]; then
   install -m 0755 "$SRC_UI" "$INSTALL_DIR/exo-switch-ui"

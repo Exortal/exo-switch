@@ -101,11 +101,7 @@ pub fn effective_mode(cfg: &ProxyConfig, entry: &ProviderEntry) -> Mode {
 pub fn apply_body(body: Bytes, format: WireFormat, mode: Mode, fresh: &Fresh) -> Bytes {
     let mut out = body;
     if mode.rotates_affinity() {
-        out = crate::session_filter::apply_alias_to_body_if_present(
-            out,
-            &fresh.affinity,
-            true,
-        );
+        out = crate::session_filter::apply_alias_to_body_if_present(out, &fresh.affinity, true);
     }
     if mode.rotates_prompt_key() && format == WireFormat::Responses {
         out = set_prompt_key(out, &fresh.cache_key);
@@ -162,6 +158,7 @@ mod tests {
             decacher_mode: mode.into(),
             stealth_pin_key: true,
             stealth_skip_probes: true,
+            stealth_protocol_retry: false,
         }
     }
 
@@ -172,14 +169,18 @@ mod tests {
         cfg.decacher_enabled = true;
         cfg.decacher_mode = "aggressive".into();
         assert_eq!(effective_mode(&cfg, &provider("")), Mode::Aggressive);
-        assert_eq!(effective_mode(&cfg, &provider("session_affinity")), Mode::SessionAffinity);
+        assert_eq!(
+            effective_mode(&cfg, &provider("session_affinity")),
+            Mode::SessionAffinity
+        );
         assert_eq!(effective_mode(&cfg, &provider("off")), Mode::Off);
     }
 
     #[test]
     fn prompt_cache_key_mode_changes_only_responses_cache_key() {
         let fresh = Fresh::new();
-        let body = Bytes::from_static(br#"{"model":"gpt-x","input":"hello","prompt_cache_key":"old"}"#);
+        let body =
+            Bytes::from_static(br#"{"model":"gpt-x","input":"hello","prompt_cache_key":"old"}"#);
         let out: Value = serde_json::from_slice(&apply_body(
             body.clone(),
             WireFormat::Responses,
@@ -189,8 +190,16 @@ mod tests {
         .unwrap();
         assert_eq!(out["input"], "hello");
         assert_eq!(out["prompt_cache_key"], fresh.cache_key);
-        let chat = apply_body(body, WireFormat::ChatCompletions, Mode::PromptCacheKey, &fresh);
-        assert_eq!(&chat[..], br#"{"model":"gpt-x","input":"hello","prompt_cache_key":"old"}"#);
+        let chat = apply_body(
+            body,
+            WireFormat::ChatCompletions,
+            Mode::PromptCacheKey,
+            &fresh,
+        );
+        assert_eq!(
+            &chat[..],
+            br#"{"model":"gpt-x","input":"hello","prompt_cache_key":"old"}"#
+        );
     }
 
     #[test]
@@ -220,7 +229,10 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("<exo-cache-bust"));
-        assert!(nonce["instructions"].as_str().unwrap().contains(&fresh.nonce));
+        assert!(nonce["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(&fresh.nonce));
     }
 
     #[test]
