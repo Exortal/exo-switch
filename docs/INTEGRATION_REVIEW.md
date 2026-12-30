@@ -202,6 +202,9 @@ The integration found several issues neither report fully captured:
   pending callback and resumes when the system's reduced-motion preference
   changes. The dashboard smoke test exercises both preferences explicitly and
   waits for the selected corner radius to reach the rendered surfaces.
+- The mascot notice loader now treats an unavailable or malformed notice
+  response as an empty notice list, so the unpaired dashboard cannot crash
+  while the management session is being established.
 
 ## Protocol coverage matrix
 

@@ -1237,7 +1237,18 @@ const Exa = {
     if (Exa.mood !== mood) { Exa.mood = mood; byId('exaFace').innerHTML = mascotHidden() ? icon('chevron', 18) : exaArt(mood, 28, true); }
   },
   async load() {
-    try { Exa.data = await (await fetch('/_api/notices')).json(); } catch { return; }
+    try {
+      const response = await fetch('/_api/notices', { cache: 'no-store' });
+      const data = await response.json();
+      Exa.data = {
+        ...data,
+        notices: Array.isArray(data?.notices) ? data.notices : [],
+        checking: !!data?.checking,
+      };
+    } catch {
+      Exa.data = { notices: [], checking: false };
+      return;
+    }
     Exa.paint();
   },
   onNotice(n) {
