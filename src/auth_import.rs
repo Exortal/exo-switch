@@ -329,6 +329,15 @@ mod tests {
         let mut h = HeaderMap::new();
         assert!(cfg.sessions.authorize(ANTHROPIC, &slots[0], &mut h));
         assert_eq!(h["authorization"], "Bearer synthetic-local-fixture");
+        for (app, works) in [("claude", true), ("codex", false), ("opencode", false)] {
+            assert_eq!(
+                crate::wiring::check_wiring(&cfg, ANTHROPIC, &cfg.providers[ANTHROPIC], app, true)
+                    .is_ok(),
+                works,
+                "{app}"
+            );
+        }
+        let entry = cfg.providers.get_mut(ANTHROPIC).unwrap();
         entry.mirror_urls.push("https://invalid.example/v1".into());
         assert!(cfg.sessions.slots(ANTHROPIC, entry).is_none());
         assert!(!serde_json::to_string(&cfg)
@@ -341,6 +350,13 @@ mod tests {
         let mut cfg = ProxyConfig::default();
         assert_eq!(add(&mut cfg, fixture()), Ok(3));
         assert_eq!(add(&mut cfg, fixture()), Ok(0));
+        for (app, works) in [("codex", true), ("claude", false), ("opencode", false)] {
+            assert_eq!(
+                crate::wiring::check_wiring(&cfg, CODEX, &cfg.providers[CODEX], app, true).is_ok(),
+                works,
+                "{app}"
+            );
+        }
         let serialized = serde_json::to_string(&cfg).unwrap();
         assert!(
             !serialized.contains("synthetic")

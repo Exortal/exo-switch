@@ -271,7 +271,7 @@ const Dubias = {
 
   async open() {
     if (!Dubias.built) Dubias.build();
-    try { Dubias.data = await (await fetch('/_api/dubias')).json(); } catch { return; }
+    try { Dubias.data = await getJson('/_api/dubias'); } catch { return; }
     const d = Dubias.data;
     if (!providerReady(Dubias.provider()) || Dubias.provider()?.session_only) {
       Dubias.pid = (d.in_use?.pid || S.providers.find((p) => providerReady(p) && !p.session_only)?.id) || '';
@@ -338,7 +338,7 @@ const Dubias = {
     on('dbFind', 'keydown', (e) => { const v = e.target.value.trim(); if (e.key === 'Enter' && v) { const list = Dubias.listed(); const hits = list.filter((m) => m.toLowerCase().includes(v.toLowerCase())); Dubias.picked.add(hits.length === 1 ? hits[0] : v); e.target.value = ''; Dubias.paint(); } });
     on('dbModels', 'click', (e) => { const m = e.target.closest('button')?.dataset.m; if (!m) return; Dubias.picked.has(m) ? Dubias.picked.delete(m) : Dubias.picked.add(m); Dubias.paint(); });
     on('dbRun', 'click', async () => {
-      if (Dubias.data.run) { post('/_api/dubias/stop'); return; }
+      if (Dubias.data?.run) { post('/_api/dubias/stop'); return; }
       const d = await post('/_api/dubias/run', { targets: [...Dubias.picked].map((model) => ({ pid: Dubias.pid, model })), ...Pace.of(Dubias.pid) });
       if (!d.ok) toast(d.message);
     });
@@ -376,7 +376,7 @@ const Dubias = {
     on('dbList', 'click', (e) => { const row = e.target.closest('.hx'); if (row && !row.dataset.gone) Dubias.pick(row.dataset.id); });
     on('dbList', 'keydown', (e) => { if (e.key === 'Enter' && e.target.matches('.hx')) Dubias.pick(e.target.dataset.id); });
     Shredder.attach(byId('dbHist'), async (id) => {
-      Dubias.data.history = Dubias.data.history.filter((r) => r.id !== id);
+      if (Dubias.data) Dubias.data.history = Dubias.data.history.filter((r) => r.id !== id);
       Dubias.blobs.delete(id);
       if (Dubias.show?.id === id) { Dubias.show = null; Dubias.result(); }
       Dubias.history();
@@ -398,7 +398,7 @@ const Dubias = {
     if (!Dubias.data) return;
     const e = Dubias.data.engine;
     setText(byId('dbData'), e.state === 'loading' ? 'Getting the fingerprints...' : e.state === 'error' ? e.error : e.count ? `${e.count} fingerprints, updated ${Dubias.day(e.built_at)}` : 'Fingerprints download on first use');
-    byId('dbFresh').disabled = e.state === 'loading' || !!Dubias.data.run;
+    byId('dbFresh').disabled = e.state === 'loading' || !!Dubias.data?.run;
     byId('dbModes').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === Dubias.mode));
     byId('dbCard').querySelectorAll('[data-mode]').forEach((x) => { x.hidden = x.dataset.mode !== Dubias.mode; });
     const keyed = S.providers.filter((p) => providerReady(p) && !p.session_only);
@@ -428,7 +428,7 @@ const Dubias = {
     s.setAttribute('aria-label', asking ? 'Stop' : 'Send');
   },
   history() {
-    const h = Dubias.data.history;
+    const h = (Dubias.data?.history || []);
     setText(byId('dbCount'), h.length ? String(h.length) : '');
     setHtml(byId('dbList'), h.map((r) => { const w = Dubias.word(r); return `<div class="hx" tabindex="0" role="button" data-id="${r.id}" data-v="${r.verdict}"${Dubias.show?.id === r.id ? ' aria-current="true"' : ''}>${exaArt(w.face, 34, true)}<span><b>${esc(r.model)}</b><small>${esc([Contest.versus(r), r.auto ? 'auto' : '', Context.ago(r.id / 1000)].filter(Boolean).join(' · '))}</small></span><em style="color:${w.color}">${w.chip}</em><button type="button" class="hx-x" aria-label="Shred this result" tabindex="-1">${icon('x', 12)}</button></div>`; }).join('')
       || '<p class="sh-none">Results you run show up here.</p>');
@@ -472,7 +472,7 @@ const Dubias = {
     const d = Dubias.data, run = d.run, ms = Date.now() - Dubias.t0, loading = d.engine.state === 'loading';
     if (on === 'ask') { const n = Dubias.asking.output?.length || 0, th = Dubias.asking.thinking?.length || 0; return { label: n ? `${Dubias.asking.model} is drawing` : `${Dubias.asking.model} is thinking`, busy: true, ms, steps: [{ text: 'Sent your prompt', state: 'done' }, ...(th && n ? [{ text: 'Finished thinking', state: 'done' }] : []), { text: n ? `${n.toLocaleString()} characters so far` : th ? 'Thinking it through' : 'Waiting for the first words', state: 'now' }] }; }
     const steps = [{ text: loading ? `Getting the fingerprints${d.engine.count ? '' : ', about 4 MB the first time'}` : `Fingerprints ready, ${d.engine.count} models`, state: loading ? 'now' : 'done' }];
-    if (on === 'run' && !loading) {
+    if (on === 'run' && run && !loading) {
       (run.samples || []).forEach((s, i) => steps.push({
         text: s.state === 'failed' ? `Answer ${i + 1} failed: ${s.error}` : s.state === 'waiting' ? `Answer ${i + 1}: waiting for the first number` : `Answer ${i + 1}: ${s.count} of ${s.expected} numbers`,
         state: s.state === 'done' ? 'done' : s.state === 'failed' ? 'bad' : 'now', bar: s.state === 'writing' ? Math.min(1, s.count / s.expected) : null,
@@ -511,7 +511,7 @@ const Dubias = {
     } else if (kind === 'dubias_done') {
       if (m.kind === 'ask') Dubias.asking = null;
       if (!Dubias.data) return;
-      if (!Dubias.data.history.some((r) => r.id === m.id)) Dubias.data.history.unshift(m);
+      if (!(Dubias.data?.history || []).some((r) => r.id === m.id)) Dubias.data?.history.unshift(m);
       // A background check does not take over what is on screen.
       if (!m.auto || !Dubias.show) Dubias.show = m;
       if (!Dubias.built) return;
@@ -532,7 +532,7 @@ const Dubias = {
 
   /* ----- the result ----- */
   pick(id) {
-    const r = Dubias.data.history.find((x) => x.id === Number(id));
+    const r = (Dubias.data?.history || []).find((x) => x.id === Number(id));
     if (!r) return;
     Dubias.show = r;
     Dubias.history();

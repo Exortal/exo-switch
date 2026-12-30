@@ -2914,6 +2914,47 @@ mod port_tests {
     }
 }
 
+/// Brings up the dashboard window that a browser already shows. False if there is none.
+#[cfg(windows)]
+fn show_browser_window() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowExW(
+            parent: *mut c_void,
+            after: *mut c_void,
+            class: *const u16,
+            title: *const u16,
+        ) -> *mut c_void;
+        fn IsWindowVisible(window: *mut c_void) -> i32;
+        fn IsIconic(window: *mut c_void) -> i32;
+        fn ShowWindow(window: *mut c_void, how: i32) -> i32;
+        fn SetForegroundWindow(window: *mut c_void) -> i32;
+    }
+    const SW_RESTORE: i32 = 9;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // Only an app window has the page's title alone. A tab adds the browser's name.
+    let (class, title) = (wide("Chrome_WidgetWin_1"), wide("Exo Switch"));
+    let mut window = std::ptr::null_mut();
+    // SAFETY: both strings end in a zero, and every handle comes from the system.
+    unsafe {
+        loop {
+            window = FindWindowExW(std::ptr::null_mut(), window, class.as_ptr(), title.as_ptr());
+            if window.is_null() {
+                return false;
+            }
+            if IsWindowVisible(window) != 0 {
+                break;
+            }
+        }
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        }
+        SetForegroundWindow(window);
+    }
+    true
+}
+
 pub(crate) fn launch_app_window() {
     if crate::config::sandboxed() {
         return;
@@ -2959,6 +3000,15 @@ pub(crate) fn launch_app_window() {
 
     #[cfg(windows)]
     {
+        static ASKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        // A new backend has a new pairing session. Its first launch must
+        // deliver the private launcher even if an old dashboard is still open.
+        if asked.is_some_and(|at| at.elapsed() < Duration::from_secs(8))
+            || (asked.is_some() && show_browser_window())
+        {
+            return;
+        }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let app_arg = format!("--app={}", url);
@@ -2989,6 +3039,7 @@ pub(crate) fn launch_app_window() {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             if launched.is_ok() {
+                *asked = Some(std::time::Instant::now());
                 return;
             }
         }

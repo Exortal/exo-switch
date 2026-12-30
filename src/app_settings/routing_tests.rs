@@ -1600,14 +1600,14 @@ fn automatic_protocol_negotiation_is_scoped_bounded_and_optional() {
                 });
                 let (status, _, calls) = exo.ask("messages", "m").await;
                 assert_eq!(status, 404);
-                assert_eq!(calls.len(), 3);
+                assert_eq!(calls.len(), 4);
                 assert_eq!(
                     calls
                         .iter()
                         .map(|call| &call.path)
                         .collect::<std::collections::HashSet<_>>()
                         .len(),
-                    3
+                    4
                 );
             })
         },

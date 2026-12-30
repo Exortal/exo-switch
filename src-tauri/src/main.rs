@@ -77,7 +77,23 @@ fn backend_healthy() -> bool {
 /// The backend sits next to this executable.
 fn backend_exe() -> Option<PathBuf> {
     let name = format!("exo-switch{}", std::env::consts::EXE_SUFFIX);
-    Some(std::env::current_exe().ok()?.with_file_name(name))
+    let exe = std::env::current_exe().ok()?;
+    let beside = exe.with_file_name(&name);
+    // Started from the source folder: src-tauri/target/<profile>/ here, target/<profile>/ there.
+    let built = || {
+        let (profile, tauri) = (exe.parent()?, exe.parent()?.parent()?.parent()?);
+        let built = tauri
+            .parent()?
+            .join("target")
+            .join(profile.file_name()?)
+            .join(&name);
+        (tauri.file_name()? == "src-tauri" && built.exists()).then_some(built)
+    };
+    if beside.exists() {
+        Some(beside)
+    } else {
+        built().or(Some(beside))
+    }
 }
 
 /// Never close a shell for another install or a backend-only swap. Only the

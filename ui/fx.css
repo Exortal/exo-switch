@@ -456,15 +456,27 @@ tbody td { font-family: inherit; font-size: 12.5px; padding: 9px 18px; }
 
 /* ---- Window frame ---- */
 .brand { min-width: 0; }
-.win { display: none; margin-left: 4px; gap: 2px; }
+/* The window buttons fill the corner, as in other Windows programs, and are never pushed out. */
+.win { display: none; flex: none; align-self: stretch; margin-left: 6px; }
 .framed .win { display: flex; }
-.win button { width: 34px; height: 30px; display: grid; place-items: center; border: 0; border-radius: calc(10px * var(--round)); background: none; color: var(--text-2); cursor: pointer; }
-.win svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.1; stroke-linecap: round; }
-.win button:hover { background: rgba(255, 255, 255, .1); color: var(--text); }
-#winClose:hover { background: #e5484d; color: #fff; }
+.win button { width: 46px; height: 100%; display: grid; place-items: center; padding: 0; border: 0; border-radius: 0; background: none; color: var(--text); cursor: default; }
+.win svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
+.win button:hover { background: rgba(255, 255, 255, .1); }
+.win button:active { background: rgba(255, 255, 255, .06); }
+.win button:focus-visible { outline-offset: -3px; }
+.win #winClose:hover { background: #c42b1c; color: #fff; }
+.win #winClose:active { background: #b3271a; }
 .w-res, .maxed .w-max { display: none; }
 .maxed .w-res { display: inline; }
-.framed .topbar { padding-right: 8px; }
+/* Without this the bar's contents set the least width of the whole page. */
+.topbar { min-width: 0; }
+.framed .topbar { padding-right: 0; }
+.framed .top-right { align-self: stretch; }
+/* With little room the pages scroll sideways instead of covering the buttons. */
+.framed .nav-tabs { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.framed .nav-tab { flex: none; }
+@media (max-width: 920px) { .framed .topbar { gap: 8px; } .framed .brand-name { display: none; } }
+@media (max-width: 830px) { .framed .topbar { gap: 4px; } .framed .top-right { gap: 4px; } .framed .nav-tabs { gap: 0; } .framed .nav-tab { padding: 6px 5px; font-size: 12px; } .framed .win { margin-left: 2px; } .framed .win button { width: 42px; } }
 
 /* ---- Transparency (only the Tauri window can be seen through) ----
    Every surface becomes a tint, so nothing shows up as a solid patch. */

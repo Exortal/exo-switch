@@ -5,13 +5,27 @@ use axum::{
     body::{to_bytes, Body},
     extract::OriginalUri,
 };
+use futures_util::StreamExt as _;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 
 #[test]
 fn round_trip() {
+    isolated("routing_fixture::round_trip", exercise());
+}
+
+#[test]
+fn every_format_with_every_provider() {
+    isolated(
+        "routing_fixture::every_format_with_every_provider",
+        check_every_format_with_every_provider(),
+    );
+}
+
+fn isolated(name: &str, work: impl std::future::Future<Output = ()>) {
     if std::env::var_os("EXO_INTEGRATION_CHILD").is_some() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), exercise())
+            tokio::time::timeout(std::time::Duration::from_secs(180), work)
                 .await
                 .unwrap();
         });
@@ -20,7 +34,7 @@ fn round_trip() {
     let home = std::env::temp_dir().join(format!("exo-routing-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&home).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "routing_fixture::round_trip", "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .env("EXO_INTEGRATION_CHILD", "1")
         .env("EXO_TEST_PROFILE", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -31,7 +45,8 @@ fn round_trip() {
     std::fs::remove_dir_all(&home).unwrap();
     assert!(
         out.status.success(),
-        "fixture: {}",
+        "fixture: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -393,6 +408,486 @@ async fn exercise() {
     server.abort();
     check_session_filter_e2e().await;
     check_cut_streams_are_not_whole().await;
+    check_responses_only_provider().await;
+}
+
+/// OpenCode asks in Chat Completions. A relay that only takes Responses must still answer it,
+/// with permitted negotiation and without a key on this PC. Explicit protocol choices stay fixed.
+async fn check_responses_only_provider() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    let mock = Router::new().fallback(move |OriginalUri(uri): OriginalUri, body: Bytes| {
+        let log = log.clone();
+        async move {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            log.lock().unwrap().push(uri.path().to_string());
+            if uri.path() == "/v1/chat/completions" {
+                let error = if v["model"] == "bad" {
+                    json!({"message":"bad request","code":"invalid"})
+                } else {
+                    json!({"message":"use the other one","code":"chat_completions_disabled"})
+                };
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response();
+            }
+            assert_eq!(v["input"][0]["content"], "hi");
+            assert_eq!(v["tools"][0]["name"], "read");
+            assert_eq!(v["reasoning"]["effort"], "max");
+            let call = json!({"type":"function_call","call_id":"c1","name":"read","arguments":"{}"});
+            let done = json!({"id":"r","model":"m","status":"completed","output":[call],"usage":{"input_tokens":3,"output_tokens":2}});
+            if v["stream"] != true {
+                return Json(done).into_response();
+            }
+            let stream: String = [
+                json!({"type":"response.created","response":{"id":"r","model":"m"}}),
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                json!({"type":"response.output_item.done","item":call}),
+                json!({"type":"response.completed","response":done}),
+            ]
+            .iter()
+            .map(|e| format!("data: {e}\n\n"))
+            .collect();
+            ([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let provider = |protocol: &str| json!({"name":protocol,"base_url":format!("http://{addr}/v1"),"protocol":protocol,"stealth_protocol_retry":true,"keys":if protocol == "auto" { json!([]) } else { json!(["fixture"]) }});
+    let state = AppState::new(
+        serde_json::from_value(
+            json!({"default_provider":"a","max_retries":1,"notify_luna":false,"auto_failover":false,
+            "aggregated_models":["exo/a/gpt-6.3-astra","exo/a/bad","exo/c/gpt-6.3-astra"],
+            "providers":{"a":provider("auto"),"c":provider("chat_completions")}}),
+        )
+        .unwrap(),
+    );
+    let ask = |pid: &'static str, model: &'static str, stream: bool| {
+        let state = state.clone();
+        let seen = seen.clone();
+        async move {
+            seen.lock().unwrap().clear();
+            let res = wire::serve(
+                state, Some(pid.into()), "chat/completions".into(), Method::POST,
+                "/v1/chat/completions".parse().unwrap(), HeaderMap::new(),
+                Bytes::from(json!({"model":format!("exo/{pid}@max/{model}"),"stream":stream,
+                    "messages":[{"role":"user","content":"hi"}],
+                    "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}).to_string()),
+            )
+            .await;
+            let status = res.status();
+            let text = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            let paths = seen.lock().unwrap().clone();
+            (status, String::from_utf8(text.to_vec()).unwrap(), paths)
+        }
+    };
+    let (chat, responses) = ("/v1/chat/completions", "/v1/responses");
+
+    let (status, text, paths) = ask("a", "gpt-6.3-astra", true).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(paths, [chat, responses]);
+    assert!(
+        text.contains("\"content\":\"hello\"") && text.contains("\"name\":\"read\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"finish_reason\":\"tool_calls\"") && text.contains("[DONE]"),
+        "{text}"
+    );
+
+    let (status, text, paths) = ask("a", "gpt-6.3-astra", false).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        paths,
+        [chat, responses],
+        "streaming and non-streaming hints are independent"
+    );
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        answer["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "read"
+    );
+
+    let (status, _, paths) = ask("a", "bad", false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(paths.iter().all(|p| p == chat), "{paths:?}");
+    let (status, _, paths) = ask("c", "gpt-6.3-astra", false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        paths.iter().all(|p| p == chat),
+        "an explicit protocol stays fixed"
+    );
+    server.abort();
+}
+
+/// What a provider says about an address or format it doesn't have.
+const REFUSALS: &[(u16, &str, &str)] = &[
+    (404, "text/plain", "404 page not found"),
+    (404, "application/json", ""),
+    (404, "application/json", r#"{"detail":"Not Found"}"#),
+    (
+        404,
+        "text/html",
+        "<html><title>404</title><body>nginx</body></html>",
+    ),
+    (
+        404,
+        "application/json",
+        r#"{"error":{"message":"Invalid URL (POST /v1/PATH)","type":"invalid_request_error"}}"#,
+    ),
+    (
+        405,
+        "application/json",
+        r#"{"detail":"Method Not Allowed"}"#,
+    ),
+    (501, "application/json", r#"{"error":"not implemented"}"#),
+    (
+        400,
+        "application/json",
+        r#"{"error":{"message":"This model is not supported on /v1/PATH. See https://docs.example.test/api"}}"#,
+    ),
+    (
+        403,
+        "application/json",
+        r#"{"error":{"message":"/v1/PATH is disabled for this group","code":"forbidden"}}"#,
+    ),
+    (
+        500,
+        "application/json",
+        r#"{"error":{"message":"not implemented","type":"new_api_error","code":"convert_request_failed"}}"#,
+    ),
+    (
+        400,
+        "application/json",
+        "{\"error\":{\"message\":\"该模型不支持 /v1/PATH 接口\"}}",
+    ),
+    (
+        200,
+        "text/html; charset=utf-8",
+        "<!doctype html><html><body>Welcome</body></html>",
+    ),
+];
+/// Errors that have nothing to do with the format.
+const OTHER_ERRORS: &[(u16, &str)] = &[
+    (
+        404,
+        r#"{"error":{"message":"The model `m` does not exist","code":"model_not_found"}}"#,
+    ),
+    (
+        400,
+        r#"{"error":{"message":"Unsupported parameter: 'top_k'. See https://docs.example.test/api-reference/chat/completions and https://docs.example.test/responses"}}"#,
+    ),
+    (
+        400,
+        r#"{"error":{"message":"/messages/0/content: unsupported part"}}"#,
+    ),
+    (
+        403,
+        r#"{"error":{"message":"official clients only","code":"client_not_allowed"}}"#,
+    ),
+    (401, r#"{"error":{"message":"bad key"}}"#),
+    (402, r#"{"error":{"message":"no balance left"}}"#),
+    (413, r#"{"error":{"message":"too long"}}"#),
+];
+
+/// "hello" and a call of `read`, in the format of `path`.
+fn provider_answer(path: &str, stream: bool) -> Response {
+    let args = r#"{"path":"a.txt"}"#;
+    let (whole, events) = match path {
+        "/v1/responses" => {
+            let text = json!({"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]});
+            let call = json!({"type":"function_call","id":"f1","call_id":"c1","name":"read","arguments":args,"status":"completed"});
+            let done = json!({"id":"r","object":"response","model":"m","status":"completed","output":[text,call],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}});
+            (
+                done.clone(),
+                vec![
+                    json!({"type":"response.created","response":{"id":"r","model":"m","status":"in_progress","output":[]}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m1","role":"assistant","content":[]}}),
+                    json!({"type":"response.output_text.delta","item_id":"m1","output_index":0,"content_index":0,"delta":"hello"}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":text}),
+                    json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"f1","call_id":"c1","name":"read","arguments":""}}),
+                    json!({"type":"response.function_call_arguments.delta","item_id":"f1","output_index":1,"delta":args}),
+                    json!({"type":"response.function_call_arguments.done","item_id":"f1","output_index":1,"arguments":args}),
+                    json!({"type":"response.output_item.done","output_index":1,"item":call}),
+                    json!({"type":"response.completed","response":done}),
+                ],
+            )
+        }
+        "/v1/chat/completions" => {
+            let call = json!({"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":args}});
+            let part = |delta: Value, why: Value| json!({"id":"r","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":delta,"finish_reason":why}]});
+            (
+                json!({"id":"r","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"hello","tool_calls":[call]}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}),
+                vec![
+                    part(json!({"role":"assistant","content":"hello"}), Value::Null),
+                    part(json!({"tool_calls":[call]}), Value::Null),
+                    part(json!({}), json!("tool_calls")),
+                ],
+            )
+        }
+        _ => {
+            let call = json!({"type":"tool_use","id":"c1","name":"read","input":{"path":"a.txt"}});
+            (
+                json!({"id":"r","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"},call],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}),
+                vec![
+                    json!({"type":"message_start","message":{"id":"r","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c1","name":"read","input":{}}}),
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":args}}),
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":2}}),
+                    json!({"type":"message_stop"}),
+                ],
+            )
+        }
+    };
+    if !stream {
+        return Json(whole).into_response();
+    }
+    let mut out: String = events
+        .iter()
+        .map(|e| match e["type"].as_str() {
+            Some(kind) => format!("event: {kind}\ndata: {e}\n\n"),
+            None => format!("data: {e}\n\n"),
+        })
+        .collect();
+    if path == "/v1/chat/completions" {
+        out.push_str("data: [DONE]\n\n");
+    }
+    ([(header::CONTENT_TYPE, "text/event-stream")], out).into_response()
+}
+
+/// Every app format against every provider format and every way to refuse one: the app must get
+/// the text and the tool call in its own format, and the second time without a detour.
+async fn check_every_format_with_every_provider() {
+    const PROVIDERS: &[&str] = &["/v1/responses", "/v1/chat/completions", "/v1/messages"];
+    // Which addresses each provider was asked at. A provider is known by its key.
+    let seen = Arc::new(std::sync::Mutex::new(HashMap::<String, Vec<String>>::new()));
+    let log = seen.clone();
+    let mock = Router::new().fallback(
+        move |OriginalUri(uri): OriginalUri, h: HeaderMap, body: Bytes| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_string();
+                let key = h
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.trim_start_matches("Bearer ").to_string())
+                    .or_else(|| {
+                        h.get("x-goog-api-key")
+                            .or(h.get("x-api-key"))
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                log.lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_default()
+                    .push(path.clone());
+                let mut parts = key.split('-').skip(1).map(|n| n.parse::<usize>().unwrap());
+                let (speaks, how) = (parts.next().unwrap(), parts.next().unwrap());
+                if key.starts_with("other") {
+                    let (status, text) = OTHER_ERRORS[how];
+                    return (
+                        StatusCode::from_u16(status).unwrap(),
+                        [(header::CONTENT_TYPE, "application/json")],
+                        text,
+                    )
+                        .into_response();
+                }
+                if path != PROVIDERS[speaks] {
+                    let (status, kind, text) = REFUSALS[how];
+                    let text = text.replace("PATH", path.trim_start_matches("/v1/"));
+                    return (
+                        StatusCode::from_u16(status).unwrap(),
+                        [(header::CONTENT_TYPE, kind)],
+                        text,
+                    )
+                        .into_response();
+                }
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["model"], "m");
+                assert_eq!(
+                    v["tools"].as_array().map(Vec::len),
+                    Some(1),
+                    "{key} {path}: {v}"
+                );
+                assert!(v.to_string().contains("say hello"), "{key} {path}: {v}");
+                provider_answer(&path, v["stream"] == true)
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
+    let apps: [(&str, Box<dyn Fn(bool) -> (String, Value)>); 4] = [
+        (
+            "responses",
+            Box::new(|stream| {
+                (
+                    "responses".into(),
+                    json!({"model":"m","stream":stream,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"say hello"}]}],
+            "tools":[{"type":"function","name":"read","description":"","parameters":schema}]}),
+                )
+            }),
+        ),
+        (
+            "chat",
+            Box::new(|stream| {
+                (
+                    "chat/completions".into(),
+                    json!({"model":"m","stream":stream,"messages":[{"role":"system","content":"be nice"},{"role":"user","content":"say hello"}],
+            "tools":[{"type":"function","function":{"name":"read","parameters":schema}}]}),
+                )
+            }),
+        ),
+        (
+            "messages",
+            Box::new(|stream| {
+                (
+                    "messages".into(),
+                    json!({"model":"m","stream":stream,"max_tokens":64,"messages":[{"role":"user","content":"say hello"}],
+            "tools":[{"name":"read","input_schema":schema}]}),
+                )
+            }),
+        ),
+        (
+            "gemini",
+            Box::new(|stream| {
+                (
+                    format!(
+                        "models/m:{}",
+                        if stream {
+                            "streamGenerateContent?alt=sse"
+                        } else {
+                            "generateContent"
+                        }
+                    ),
+                    json!({"contents":[{"role":"user","parts":[{"text":"say hello"}]}],"tools":[{"functionDeclarations":[{"name":"read","parametersJsonSchema":schema}]}]}),
+                )
+            }),
+        ),
+    ];
+
+    let mut rounds = Vec::new();
+    for (a, _) in apps.iter().enumerate() {
+        for stream in [false, true] {
+            for stealth in [true, false] {
+                for speaks in 0..PROVIDERS.len() {
+                    rounds.extend((0..REFUSALS.len()).map(|how| {
+                        (
+                            a,
+                            stream,
+                            stealth,
+                            format!(
+                                "speaks-{speaks}-{how}-{a}-{}-{}",
+                                stream as u8, stealth as u8
+                            ),
+                        )
+                    }));
+                }
+                rounds.extend((0..OTHER_ERRORS.len()).map(|how| {
+                    (
+                        a,
+                        stream,
+                        stealth,
+                        format!("other-0-{how}-{a}-{}-{}", stream as u8, stealth as u8),
+                    )
+                }));
+            }
+        }
+    }
+    let providers: serde_json::Map<String, Value> = rounds.iter().map(|(_, _, stealth, id)| (id.clone(), json!({
+        "name":id,"base_url":format!("http://{addr}/v1"),"protocol":"auto","stealth_mode":stealth,"stealth_protocol_retry":true,"keys":[id]}))).collect();
+    let state = AppState::new(serde_json::from_value(json!({"default_provider":"none","max_retries":1,"notify_luna":false,"auto_failover":false,"providers":providers})).unwrap());
+
+    let run = |(a, stream, _, id): &(usize, bool, bool, String)| {
+        let (a, stream, id) = (*a, *stream, id.clone());
+        let (apps, seen, state) = (&apps, &seen, &state);
+        async move {
+            let mut bad = Vec::new();
+            let (name, request) = &apps[a];
+            for again in [false, true] {
+                seen.lock().unwrap().remove(&id);
+                let (path, body) = request(stream);
+                let (sub, version) = (
+                    path.split('?').next().unwrap().to_string(),
+                    if *name == "gemini" { "v1beta" } else { "v1" },
+                );
+                let res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    let res = wire::serve(
+                        state.clone(),
+                        Some(id.clone()),
+                        sub,
+                        Method::POST,
+                        format!("/{version}/{path}").parse().unwrap(),
+                        HeaderMap::new(),
+                        Bytes::from(body.to_string()),
+                    )
+                    .await;
+                    let status = res.status();
+                    let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                    (status, String::from_utf8(bytes.to_vec()).unwrap())
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let asked = seen.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                    panic!("{name} {id} again={again}: request timed out after {asked:?}")
+                });
+                let (status, text) = res;
+                let asked = seen.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                let ok = if id.starts_with("other") {
+                    // Asked at one address only, and told as it was.
+                    !asked.is_empty()
+                        && asked.iter().all(|p| *p == asked[0])
+                        && !status.is_success()
+                } else {
+                    let call = match *name {
+                        "responses" => "\"type\":\"function_call\"",
+                        "chat" => "\"tool_calls\"",
+                        "messages" => "\"tool_use\"",
+                        _ => "\"functionCall\"",
+                    };
+                    status == StatusCode::OK
+                        && text.contains("hello")
+                        && text.contains(call)
+                        && text.contains("read")
+                        && text.contains("a.txt")
+                        && (!again || asked.len() == 1)
+                };
+                if !ok {
+                    bad.push(format!(
+                        "{name} {id} again={again}: {status} asked {asked:?}: {}",
+                        text.chars().take(260).collect::<String>()
+                    ));
+                }
+            }
+            bad
+        }
+    };
+    let bad: Vec<String> = futures_util::stream::iter(&rounds)
+        .map(run)
+        .buffer_unordered(32)
+        .collect::<Vec<_>>()
+        .await
+        .concat();
+    assert!(rounds.len() > 600, "{}", rounds.len());
+    assert!(
+        bad.is_empty(),
+        "{} of {} rounds:\n{}",
+        bad.len(),
+        rounds.len() * 2,
+        bad.iter()
+            .step_by(bad.len().div_ceil(25))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    server.abort();
 }
 
 /// A provider that drops the connection must never look like a finished answer.

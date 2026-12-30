@@ -475,7 +475,7 @@ const Context = {
   async refresh() {
     Context.stale = false;
     try {
-      const d = await (await fetch('/_api/context')).json();
+      const d = await getJson('/_api/context');
       Context.data = Object.fromEntries((d.services || []).map((s) => [s.id, s]));
     } catch { Context.stale = true; return; }
     if (onTab('apps')) Context.render();
@@ -589,7 +589,7 @@ const Load = {
   },
   async refresh() {
     if (!onTab('traffic')) return;
-    try { Load.data = await (await fetch('/_api/load')).json(); } catch { return; }
+    try { Load.data = await getJson('/_api/load'); } catch { return; }
     Load.paint();
   },
   paint() {
@@ -751,7 +751,7 @@ const Changelog = {
     const btn = byId('clCheck');
     btn.disabled = true;
     try {
-      const d = await (await fetch('/_api/changelog' + (refresh ? '?refresh=1' : ''))).json();
+      const d = await getJson('/_api/changelog' + (refresh ? '?refresh=1' : ''));
       Changelog.data = d;
       const newerRel = d.releases.find((r) => r.newer);
       if (refresh && newerRel) {
@@ -1128,7 +1128,7 @@ const Setup = {
   },
   left(j, t) {
     const n = t.done - j.first;
-    if (n < 2 || !t.total) return '';
+    if (!j.began || !(n >= 2) || !t.total) return '';
     const s = Math.ceil((Date.now() - j.began) / n * (t.total - t.done) / 1000);
     return s < 5 ? 'almost done' : s < 90 ? `about ${Math.ceil(s / 5) * 5} s left` : `about ${Math.round(s / 60)} min left`;
   },

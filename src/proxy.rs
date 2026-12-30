@@ -3171,13 +3171,22 @@ async fn forward_routed(
 
             match resp_res {
                 Ok(upstream_resp) => {
-                    let status_u16 = upstream_resp.status().as_u16();
-                    let ct = upstream_resp
+                    let upstream_status = upstream_resp.status().as_u16();
+                    let mut ct = upstream_resp
                         .headers()
                         .get("content-type")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("application/json")
                         .to_string();
+                    // Some relay frontends serve their home page for an absent
+                    // API route. It cannot count as a successful inference.
+                    let web_page = track_inference
+                        && upstream_status == 200
+                        && ct.to_ascii_lowercase().starts_with("text/html");
+                    let status_u16 = if web_page { 404 } else { upstream_status };
+                    if web_page {
+                        ct = "application/json".into();
+                    }
                     let retry_after = upstream_resp
                         .headers()
                         .get("retry-after")
@@ -3704,6 +3713,9 @@ async fn forward_routed(
                         1 << 20
                     };
                     let resp_bytes = match crate::reply::bytes(upstream_resp, limit).await {
+                        Ok(_) if web_page => Bytes::from_static(
+                            br#"{"error":{"message":"The provider returned a web page at this API endpoint. Check its base URL.","type":"proxy_error"}}"#,
+                        ),
                         Ok(b) => b,
                         Err(crate::reply::Error::TooLarge) if status_u16 != 200 => {
                             // Keep the status for authentication, cooldown and queue decisions.

@@ -2060,6 +2060,17 @@ let renderedModelsSig = '';
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+async function getJson(url) {
+  const response = await fetch(url, { cache: 'no-store' });
+  if (!response.ok) throw new TypeError('Failed to fetch');
+  return response.json();
+}
+addEventListener('unhandledrejection', (event) => {
+  const error = event.reason;
+  if (!(error?.name === 'SyntaxError' || (error?.name === 'TypeError' && /fetch|network/i.test(error.message)))) return;
+  event.preventDefault();
+  toast("Exo didn't answer, so this may not be done. Try again.", 6000);
+});
 function toast(msg, ms = 3000) {
   const t = document.getElementById('toast');
   t.textContent = msg; t.classList.add('show');
@@ -3039,7 +3050,7 @@ const toolLabels = {
   catalog: ['Model aggregation', 'Save selection'],
   plugins: ['Plugins', 'Close']
 };
-let activeTool, openedFile, catalogRows, catalogSelection;
+let activeTool, openedFile, catalogRows, catalogSelection = new Set();
 /* The app whose models are being picked, or null for the shared /v1/models list. */
 let catalogApp = null;
 
@@ -3899,6 +3910,7 @@ async function editModelAgents() {
   document.getElementById('modelAgentsText').focus();
 }
 async function saveModelAgents(remove) {
+  if (!editingModelNote) return;
   const text = remove ? '' : document.getElementById('modelAgentsText').value;
   const r = await fetch(`/_api/provider/${encodeURIComponent(editingModelNote.provider)}/agents-md`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ model: editingModelNote.model, text }) });
   const d = await r.json();

@@ -23,6 +23,9 @@ param([switch]$Package)
     } elseif ($env:RUSTFLAGS) {
         $flags += $env:RUSTFLAGS.Trim() -split '\s+'
     }
+    # Encoded flags override .cargo/config.toml. Keep the static MSVC runtime
+    # in package builds so Windows does not need a separate VC redistributable.
+    $flags += '-Ctarget-feature=+crt-static'
     $prefixes = [ordered]@{}
     $prefixes[$env:USERPROFILE] = "/home/builder"
     # Some toolchains use the DOS short name of the profile in debug locations.

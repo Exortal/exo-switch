@@ -13,6 +13,10 @@ and retains both requested source histories:
   `8db81d06569edce312fc03a059c066bfdbf074a8`.
 - [BrokenDecoder's Alpha branch](https://github.com/BrokenDecoder/exo-switch/tree/alpha),
   `cb1411ac9e820466701f8b03c9808b391b86afd1`.
+- [BrokenDecoder's Alpha 2A follow-up on main](https://github.com/BrokenDecoder/exo-switch/commit/730e4593c9cb840e3979a2f64475a18aea29d29b),
+  `730e4593c9cb840e3979a2f64475a18aea29d29b`. The original `alpha` ref
+  still points to A1. The `feat/safe-settings-many-providers-usage` ref is an
+  ancestor already included in the integration.
 
 The two histories are joined by the genuine two-parent merge `d543736`; attribution
 and the original commits remain visible in git history. The source version is now
@@ -205,6 +209,40 @@ The integration found several issues neither report fully captured:
 - The mascot notice loader now treats an unavailable or malformed notice
   response as an empty notice list, so the unpaired dashboard cannot crash
   while the management session is being established.
+
+## Alpha 2A follow-up
+
+The later Alpha 2A commit is retained through a further merge. Its desktop
+changes locate sibling development builds, reuse an existing Windows browser
+dashboard from the tray, and keep full-height window controls visible in narrow
+windows. Browser reuse is limited to launches from the current backend so its
+first launch can deliver a fresh management pairing after a restart. Windows
+binaries use the static MSVC runtime, including package builds
+whose environment flags override Cargo configuration.
+
+Its relay compatibility cases revealed additional gaps. Auto negotiation now
+recognizes disabled-format replies, localized endpoint refusals and relay
+conversion errors. It can offer Messages for any model and Gemini for a generic
+relay. A home page returned as HTTP 200 becomes an endpoint error, preventing
+false inference success and allowing permitted negotiation. The source's HTTP
+matrix is adapted to the existing isolated fixtures and exercises text, tools,
+streaming, ordinary replies, learned routes and unrelated errors.
+
+The integration retains the existing per-request candidate plan, bounded
+endpoint/model/client/streaming hints, explicit protocol selections, and the
+Stealth protocol-retry switch. The source's global format caches and implicit
+override of an explicitly selected protocol would bypass those settings.
+Anonymous inference continues to use empty credentials on validated loopback
+addresses. Unspecified bind addresses and arbitrary `.localhost` names are not
+treated as authenticated destinations.
+
+Most remaining 2A audit repairs were already covered by the integration,
+including session-family restrictions, keyless readiness, schema normalization,
+rate-limit aliases, IPv6 removal, skill and plugin validation, stale UI state
+and package path checks. The stronger schema and OAuth implementations remain
+in place. Additional JSON-fetch failure handling, empty catalog selection,
+model-note guards and setup timing checks complete the remaining UI changes.
+Source/package metadata stays consistent at 2.1.0.
 
 ## Protocol coverage matrix
 

@@ -517,6 +517,19 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await until("byId('pluginResult').textContent.includes('Fixture action ran')");
   assert.ok(posts.some(x => x.p === '/_api/plugins/action' && x.data.action === 'report'));
   await evaluate("closeTool();closeDrawer();selectedPid='mock';selectedModel='local-model';editModelAgents()");
+  await send('Emulation.setDeviceMetricsOverride', { width:800, height:780, deviceScaleFactor:1, mobile:false });
+  const controls = await inPage(() => {
+    document.documentElement.classList.add('framed');
+    const buttons = [...document.querySelectorAll('.win button')].map(button => {
+      const rect = button.getBoundingClientRect();
+      return { width:rect.width, height:rect.height, right:rect.right };
+    });
+    document.documentElement.classList.remove('framed');
+    return buttons;
+  });
+  assert.equal(controls.length,3);
+  assert.ok(controls.every(button => button.width >= 42 && button.height >= 40 && button.right <= 800), JSON.stringify(controls));
+  await send('Emulation.clearDeviceMetricsOverride');
   await until("byId('modelAgentsBg').classList.contains('open')");
   await evaluate("byId('modelAgentsText').value='test note';saveModelAgents(false)");
   assert.deepEqual(posts.find(x => x.p.endsWith('/agents-md')).data, {model:'local-model',text:'test note'});
