@@ -346,6 +346,35 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await evaluate("document.querySelector('#dbPace [data-n=\"1\"]').click()");
   assert.match(await evaluate("byId('dbCost').textContent+byId('dbPaceNote').textContent"),/^Sends 1 short prompt, about 1,000 tokens.*no percentage/);
   assert.equal(await evaluate("Pace.of('other').prompts"),3);
+  const setAudit = (form, key, value) => evaluate("(()=>{const el=byId('"+form+"');el.open=true;const f=el.querySelector('[data-field="+key+"]');if(f.type==='checkbox')f.checked="+JSON.stringify(value)+";else f.value="+JSON.stringify(value)+";f.dispatchEvent(new Event('change',{bubbles:true}))})()");
+  await evaluate("document.querySelector('#dbPace [data-n=\"3\"]').click()");
+  for (const [key,value] of Object.entries({rounds:2,threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',tools:2,tokenizer:1,thinking:1,extended:1,pelican:2})) {
+    await setAudit('dbPlan',key,value);
+  }
+  await evaluate("byId('dbRun').click()");
+  const manual = await sent('/_api/dubias/run',4);
+  assert.equal(manual.rounds,2);
+  assert.deepEqual(manual.audit,{threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',only:false,tools:2,tokenizer:1,thinking:1,extended:1,pelican:2});
+  assert.match(await evaluate("byId('dbCost').textContent"),/6 fingerprint prompts .*up to 12.*15 extra requests.*27 planned/);
+  assert.equal(await evaluate("byId('auPlan').querySelector('[data-field=extend_to]').value"),'0');
+  await setAudit('auPlan','tools',1);
+  assert.equal(await evaluate("byId('auOn').disabled"),true);
+  await evaluate("byId('auSave').click()");
+  await until("!Audit.saving && !Audit.draft");
+  const schedule = last('/_api/settings').dubias;
+  assert.equal(schedule.enabled,false);
+  assert.equal(schedule.audit.extend_to,0);
+  assert.equal(schedule.audit.threshold,90);
+  assert.equal(schedule.audit.tools,1);
+  await setAudit('dbPlan','only',true);
+  await evaluate("byId('dbRun').click()");
+  assert.equal((await sent('/_api/dubias/run',5)).audit.extend_to,0);
+  assert.equal(await evaluate("byId('dbPace').hidden"),true);
+  await evaluate("Dubias.onEvent('dubias_done',{id:3,kind:'verify',model:'m',provider:'mock',pid:'mock',verdict:'audit',audit:{only:true,agent:'curl'},checks:[{name:'Forced tool call',pass:1,state:'attention',note:'<b>bad</b>',reported:'<i>x</i>',requests:2,ms:5}],note:'No vote'})");
+  assert.deepEqual(await evaluate("[document.querySelector('.rs strong').textContent,document.querySelectorAll('.rs-round span b,.rs-round small i,.rs-thumb').length]"),['Capability audit',0]);
+  assert.match(await evaluate("document.querySelector('.rs-round').textContent"),/attention.*<b>bad<\/b>.*2 request/);
+  await evaluate("byId('dbPlan').querySelector('[data-reset]').click();byId('dbPlan').open=false;byId('auPlan').open=false");
+  assert.equal(await evaluate("byId('dbPace').hidden"),false);
   assert.deepEqual(await evaluate("(()=>{const e=Dubias.data.engine;e.models=[{id:'gpt-6-astra'},{id:'gpt-6.2-sol'}];const names=['gpt-6.1-sol','openai/gpt-6-astra','gpt-6.2-sol','gpt-6.2-sol-mini'].map(Dubias.referenceLabel);e.models=[];return names})()"),['shared','shared','','no fingerprint']);
   await evaluate("Dubias.onEvent('dubias_done',{id:4,kind:'verify',model:'m',provider:'mock',pid:'mock',verdict:'mixed',planned_rounds:3,rounds:['real','real','fake'].map(verdict=>({verdict,top:[{name:'<b>closest</b>',p:0.99}]})),samples:Array(9).fill({reported:'<i>m</i>',protocol:'Responses',count:310,expected:312,usage:{input:32},repeated:true,foreign_fields:['usageMetadata']}),note:'Mixed evidence',data:'2026-12-22'})");
   await until("document.querySelectorAll('.rs-round').length === 3 && document.querySelector('.rs-thumb img')?.naturalWidth");

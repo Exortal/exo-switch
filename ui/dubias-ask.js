@@ -88,7 +88,7 @@ const Contest = {
     }
     const [first, ...against] = Contest.sides;
     if (!first?.model || against.some((s) => !s.model)) { toast('Pick a model for every provider first'); return; }
-    const d = await post('/_api/dubias/ask', { ...first, prompt, effort: byId('dbEffort').value, against });
+    const d = await post('/_api/dubias/ask', { ...first, prompt, effort: byId('dbEffort').value, agent: byId('dbAskAgent').value, against });
     if (!d.ok) { toast(d.message); return; }
     // A very quick failure can arrive before this answer does.
     if (Dubias.data.history.some((r) => r.id === d.record.id)) return;
@@ -138,8 +138,10 @@ const Pace = {
   read() { if (!Pace.all) { try { Pace.all = JSON.parse(localStorage.getItem('exo.pace')) || {}; } catch { Pace.all = {}; } } return Pace.all; },
   of(pid) {
     const p = Pace.read()[pid], prompts = [1, 2, 3].includes(p?.prompts) ? p.prompts : 3;
-    const rounds = prompts === 3 && [3, 5].includes(p?.rounds) ? p.rounds : 1;
-    return { prompts, rounds, one_by_one: p?.one_by_one === true };
+    const rounds = prompts === 3 && Number.isInteger(p?.rounds) && p.rounds >= 1 && p.rounds <= 10 ? p.rounds : 1;
+    const plan = { prompts, rounds, one_by_one: p?.one_by_one === true };
+    if (p?.audit) plan.audit = Audit.normalized({ ...plan, audit: p.audit });
+    return plan;
   },
   set(change) {
     Pace.all = { ...Pace.read(), [Dubias.pid]: { ...Pace.of(Dubias.pid), ...change } };
@@ -149,6 +151,7 @@ const Pace = {
   },
   draw() {
     const { prompts, rounds, one_by_one: turns } = Pace.of(Dubias.pid);
+    Audit.draw(false, Pace.of(Dubias.pid));
     byId('dbPace').querySelectorAll('[data-n]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.n) === prompts)));
     byId('dbPace').querySelectorAll('[data-turns]').forEach((b) => { b.setAttribute('aria-pressed', String((b.dataset.turns === '1') === turns)); b.disabled = prompts === 1; });
     byId('dbPace').querySelectorAll('[data-rounds]').forEach((b) => {
@@ -156,7 +159,7 @@ const Pace = {
       b.disabled = prompts < 3;
     });
     setText(byId('dbPaceNote'), prompts < 3 ? 'Short checks show a ranking with no percentage. Choose 3 prompts to compare rounds.'
-      : rounds > 1 ? 'Each round uses three new prompts. Conflicting results are shown separately. Automatic checks still use one round.'
+      : rounds > 1 ? 'Each round uses three new prompts. Conflicting results stay mixed. Scheduled checks have a separate plan.'
       : 'Extra rounds can reveal inconsistent results. Choose One by one for providers that limit concurrent requests.');
   },
   attach() {
@@ -168,6 +171,8 @@ const Pace = {
     });
   },
   cost(models) {
+    const plan = Pace.of(Dubias.pid);
+    if (plan.audit) return Audit.estimate(plan, models);
     const { prompts, rounds } = Pace.of(Dubias.pid), total = prompts * rounds, n = total * models;
     const one = total === 1 ? '1 short prompt' : `${total} short prompts`;
     return `Sends ${one}${models > 1 ? ' to each model' : ''}, about ${n.toLocaleString('en')},000 tokens. Models that think first use more.`;

@@ -172,6 +172,7 @@ pub(crate) fn relay_headers(
     let bl = entry.base_url.to_ascii_lowercase();
     let ul = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     let is_anth = ul.ends_with("/messages")
+        || ul.ends_with("/messages/count_tokens")
         || (ul.ends_with("/models") && crate::wire::native_path("messages", entry));
 
     hdrs.insert(

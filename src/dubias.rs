@@ -28,17 +28,21 @@ use crate::config::{
 use crate::probe::answer::{event, whole as parse_whole, Api, Reply, Usage};
 use crate::proxy::AppState;
 
+mod audit;
 mod evidence;
 #[cfg(test)]
 mod holdout;
+mod pelican;
+mod plan;
 use evidence::{summarize, Round};
+use plan::{Agent, AuditPlan};
 
 const KEEP: usize = 200;
 /// The method needs this many answers for a percentage.
 const PROMPTS: usize = 3;
 /// How many models one prompt test can compare the first one with.
 const MAX_RIVALS: usize = 5;
-/// Local decision threshold for a calibrated three-sample ranking.
+#[cfg(test)]
 const SURE: f64 = 0.90;
 const FIRST_BYTE: Duration = Duration::from_secs(150);
 const QUIET: Duration = Duration::from_secs(120);
@@ -55,15 +59,15 @@ pub struct Pace {
     prompts: usize,
     one_by_one: bool,
     rounds: usize,
+    audit: AuditPlan,
 }
 
 impl Pace {
     /// Checks in the background need all the answers, but not in a hurry.
     fn unhurried() -> Self {
         Self {
-            prompts: PROMPTS,
             one_by_one: true,
-            rounds: 1,
+            ..Default::default()
         }
     }
 }
@@ -74,11 +78,12 @@ impl Default for Pace {
             prompts: PROMPTS,
             one_by_one: false,
             rounds: 1,
+            audit: AuditPlan::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AutoVerify {
     pub enabled: bool,
@@ -86,6 +91,8 @@ pub struct AutoVerify {
     pub on_switch: bool,
     /// Empty means the model in use.
     pub watch: Vec<Target>,
+    rounds: usize,
+    audit: AuditPlan,
 }
 
 impl Default for AutoVerify {
@@ -95,6 +102,8 @@ impl Default for AutoVerify {
             hours: 24,
             on_switch: true,
             watch: Vec::new(),
+            rounds: 1,
+            audit: AuditPlan::default(),
         }
     }
 }
@@ -102,10 +111,14 @@ impl Default for AutoVerify {
 impl AutoVerify {
     pub fn tidy(mut self, knows: impl Fn(&str) -> bool) -> Self {
         self.hours = self.hours.clamp(1, 24 * 30);
+        let explicit = !self.watch.is_empty();
         let mut had = HashSet::new();
         self.watch
             .retain(|t| !t.model.trim().is_empty() && knows(&t.pid) && had.insert(t.clone()));
         self.watch.truncate(20);
+        if (explicit && self.watch.is_empty()) || !self.audit.valid(PROMPTS, self.rounds) {
+            self.enabled = false;
+        }
         self
     }
 }
@@ -155,7 +168,8 @@ struct Record {
     pid: String,
     provider: String,
     model: String,
-    /// real, fake, shared, mixed, unsure, unlisted, failed. Comparisons use done or failed.
+    /// real, fake, shared, mixed, unsure, unlisted, failed or audit (no vote).
+    /// Comparisons use done or failed.
     verdict: String,
     /// Closed-set probability of the claim for a single calibrated ranking.
     percent: Option<f64>,
@@ -163,6 +177,13 @@ struct Record {
     top: Vec<Candidate>,
     samples: Vec<SampleInfo>,
     planned_rounds: usize,
+    initial_rounds: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: Option<AuditPlan>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    checks: Vec<audit::Observation>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    checking: String,
     rounds: Vec<Round>,
     reference: Option<String>,
     endpoint_hash: String,
@@ -199,7 +220,7 @@ struct Engine {
 
 struct Hub {
     engine: Engine,
-    queue: VecDeque<(Target, bool, Pace)>,
+    queue: VecDeque<Job>,
     run: Option<Record>,
     ask: Option<Record>,
     history: Vec<Record>,
@@ -277,7 +298,7 @@ fn stopper(ask: bool) -> &'static watch::Sender<u64> {
 
 fn tell(state: &AppState) {
     let h = hub();
-    let data = json!({ "engine": engine_json(&h.engine, false), "run": h.run, "queue": h.queue.iter().map(|q| &q.0).collect::<Vec<_>>() });
+    let data = json!({ "engine": engine_json(&h.engine, false), "run": h.run, "queue": h.queue.iter().map(|q| &q.target).collect::<Vec<_>>() });
     drop(h);
     state.emit_event("dubias", data);
 }
@@ -420,11 +441,12 @@ async fn load(state: &Arc<AppState>, fresh: bool) -> Result<Arc<Detector>, Strin
 // Asking a model
 // ---------------------------------------------------------------------------
 
-/// Only a prompt test asks for these; a fingerprint check sends the plain request.
+/// Optional reasoning controls are for prompt comparisons, not fingerprinting.
 #[derive(Default, Clone)]
 struct Extra {
     details: bool,
     effort: String,
+    agent: Agent,
 }
 
 // A provider can be edited in place to point to a different service.
@@ -529,7 +551,10 @@ async fn ask(
                 api,
                 question,
                 key,
-                &Extra::default(),
+                &Extra {
+                    agent: extra.agent,
+                    ..Default::default()
+                },
                 stop.clone(),
                 &mut on_text,
             )
@@ -633,7 +658,8 @@ async fn ask_as(
     } else {
         format!("{base}/{path}")
     };
-    let headers = crate::probe::relay_headers(entry, &url, key, true);
+    let mut headers = crate::probe::relay_headers(entry, &url, key, true);
+    extra.agent.apply(api, &mut headers);
     let began = Instant::now();
     if stop.has_changed().unwrap_or(false) {
         return Err(Fail::Stopped);
@@ -810,7 +836,14 @@ struct Judged {
     note: String,
 }
 
-fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked: usize) -> Judged {
+fn judge(
+    model: &str,
+    decision: Decision,
+    all: &[Candidate],
+    used: usize,
+    asked: usize,
+    cutoff: f64,
+) -> Judged {
     let say = |verdict, percent, note: String| Judged {
         verdict,
         percent,
@@ -850,6 +883,13 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
         }
         return say("unsure", None, format!("Only {used} of {asked} answers could be used. The closest match is {}, but that is not enough to be sure.", top.name));
     };
+    if all
+        .get(1)
+        .and_then(|c| c.p)
+        .is_some_and(|second| second >= sure)
+    {
+        return say("unsure", None, "The leading fingerprints are tied.".into());
+    }
     let named = find_id(all.iter().map(|c| c.id.as_str()), model);
     // The current bank has no independent Sol 6.1 row. Retire this exception
     // automatically once the bank contains both variants.
@@ -857,7 +897,7 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
     if find_id(shared.into_iter(), model).is_some()
         && !all.iter().any(|c| plain(&c.id) == "gpt-6-1-sol")
         && plain(&top.id) == "gpt-6-astra"
-        && sure >= SURE
+        && sure >= cutoff
     {
         return say("shared", None, "GPT-6 Astra and GPT-6.1 Sol overlap in this reference set. The exact variant is unresolved.".into());
     }
@@ -873,10 +913,10 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
     };
     let mine = all.iter().find(|c| c.id == id).unwrap_or(top);
     let p = mine.p.unwrap_or(0.0);
-    if top.id == id && p >= SURE {
+    if top.id == id && p >= cutoff {
         return say("real", Some(p), format!("The answers fit {}.", mine.name));
     }
-    if top.id != id && sure >= SURE {
+    if top.id != id && sure >= cutoff {
         if find_id(std::iter::once(id), &top.id).is_some() {
             return say("unsure", None, format!("The closest entry is {}. These release labels are too similar for an exact verdict.", top.name));
         }
@@ -915,19 +955,42 @@ async fn score(d: Arc<Detector>, outputs: Vec<Output>) -> Result<Analysis, Strin
 // Running checks
 // ---------------------------------------------------------------------------
 
-pub fn enqueue(state: &Arc<AppState>, targets: Vec<Target>, auto: bool, pace: Pace) {
+struct Job {
+    target: Target,
+    auto: bool,
+    pace: Pace,
+    cfg: Arc<crate::config::ProxyConfig>,
+}
+
+fn current(state: &AppState, cfg: &crate::config::ProxyConfig, pid: &str, auto: bool) -> bool {
+    (!auto || state.config_snapshot().dubias == cfg.dubias)
+        && state.current_probes(pid, cfg).is_some()
+}
+
+fn enqueue(
+    state: &Arc<AppState>,
+    cfg: Arc<crate::config::ProxyConfig>,
+    targets: Vec<Target>,
+    auto: bool,
+    pace: Pace,
+) {
     let start = {
         let mut h = hub();
         let idle = h.queue.is_empty() && h.run.is_none();
         for t in targets {
             let same = |r: &Record| r.pid == t.pid && r.model == t.model;
-            if h.queue.iter().any(|q| q.0 == t)
+            if h.queue.iter().any(|q| q.target == t)
                 || h.run.as_ref().is_some_and(same)
                 || h.queue.len() >= 60
             {
                 continue;
             }
-            h.queue.push_back((t, auto, pace));
+            h.queue.push_back(Job {
+                target: t,
+                auto,
+                pace,
+                cfg: cfg.clone(),
+            });
         }
         // Claim the slot now, so two quick clicks cannot start two loops.
         let start = idle && !h.queue.is_empty();
@@ -945,7 +1008,7 @@ pub fn enqueue(state: &Arc<AppState>, targets: Vec<Target>, auto: bool, pace: Pa
 
 // Pop and mark the worker idle under the same lock, then release it
 // before doing any network or detector work.
-fn next_check() -> Option<((Target, bool, Pace), watch::Receiver<u64>)> {
+fn next_check() -> Option<(Job, watch::Receiver<u64>)> {
     let mut h = hub();
     let next = h.queue.pop_front();
     if next.is_none() {
@@ -956,13 +1019,26 @@ fn next_check() -> Option<((Target, bool, Pace), watch::Receiver<u64>)> {
 
 async fn work(state: Arc<AppState>) {
     let mut detector: Option<Arc<Detector>> = None;
-    while let Some(((t, auto, pace), stop)) = next_check() {
-        let cfg = state.config_snapshot();
+    let mut load_error = None;
+    while let Some((
+        Job {
+            target: t,
+            auto,
+            pace,
+            cfg,
+        },
+        stop,
+    )) = next_check()
+    {
+        if !current(&state, &cfg, &t.pid, auto) {
+            continue;
+        }
         let entry = cfg.providers.get(&t.pid);
         let mut r = Record {
             id: hub().new_id(),
             kind: "verify".into(),
             auto,
+            audit: Some(pace.audit),
             provider: resolve_provider_display_name(&t.pid, entry),
             pid: t.pid.clone(),
             model: t.model.clone(),
@@ -970,30 +1046,36 @@ async fn work(state: Arc<AppState>) {
         };
         hub().run = Some(r.clone());
         tell(&state);
-        if detector.is_none() {
+        if !pace.audit.only && detector.is_none() && load_error.is_none() {
             match load(&state, false).await {
                 Ok(d) => detector = Some(d),
-                Err(e) => {
-                    let mut h = hub();
-                    h.queue.clear();
-                    r.verdict = "failed".into();
-                    r.note = e;
-                    h.keep(r.clone());
-                    h.run = None;
-                    drop(h);
-                    done(&state, &r);
-                    return;
-                }
+                Err(e) => load_error = Some(e),
             }
         }
         // Stopped while the data was loading.
-        if stop.has_changed().unwrap_or(false) {
+        if stop.has_changed().unwrap_or(false) || !current(&state, &cfg, &t.pid, auto) {
             continue;
         }
-        let Some(d) = detector.clone() else {
-            continue;
-        };
-        if verify(&state, d, &cfg, &mut r, pace, stop).await {
+        let started = Instant::now();
+        if pace.audit.only {
+            r.verdict = "audit".into();
+            r.note = "Capability checks only. No fingerprint verdict requested.".into();
+            r.endpoint_hash = crate::updater::sha256_hex(
+                normalize_base_url(&cfg.providers[&r.pid].base_url).as_bytes(),
+            );
+        } else if let Some(d) = detector.clone() {
+            if !verify(&state, d, &cfg, &mut r, pace, stop.clone()).await {
+                continue;
+            }
+        } else {
+            r.verdict = "failed".into();
+            r.note = load_error.clone().unwrap_or_default();
+        }
+        if r.verdict != "failed" && !r.rounds.iter().any(|round| round.verdict == "failed") {
+            audit::run(&state, &cfg, &mut r, pace.audit, &stop).await;
+        }
+        if !stop.has_changed().unwrap_or(false) && current(&state, &cfg, &t.pid, auto) {
+            r.ms = started.elapsed().as_millis() as u64;
             hub().keep(r.clone());
             done(&state, &r);
         }
@@ -1014,15 +1096,17 @@ async fn verify(
         return false;
     };
     r.data = d.built_at().to_string();
+    r.audit = Some(pace.audit);
+    r.initial_rounds = pace.rounds;
     r.planned_rounds = pace.rounds;
     r.endpoint_hash = crate::updater::sha256_hex(normalize_base_url(&entry.base_url).as_bytes());
     let began = Instant::now();
     let mut samples = Vec::new();
-    for _ in 0..pace.rounds {
-        if stop.has_changed().unwrap_or(false) || state.current_probes(&r.pid, cfg).is_none() {
+    while r.rounds.len() < r.planned_rounds {
+        if stop.has_changed().unwrap_or(false) || !current(state, cfg, &r.pid, r.auto) {
             return false;
         }
-        let Some(outputs) = gather(state, entry, r, pace, &stop).await else {
+        let Some(outputs) = gather(state, cfg, entry, r, pace, &stop).await else {
             return false;
         };
         let round = if r.samples.iter().all(|s| s.state == "failed") {
@@ -1034,11 +1118,11 @@ async fn verify(
             )
         } else {
             match score(d.clone(), outputs).await {
-                Ok(a) => Round::ranked(&r.model, &mut r.samples, &a),
+                Ok(a) => Round::ranked(&r.model, &mut r.samples, &a, pace.audit.cutoff()),
                 Err(e) => Round::failed(e),
             }
         };
-        if stop.has_changed().unwrap_or(false) || state.current_probes(&r.pid, cfg).is_none() {
+        if stop.has_changed().unwrap_or(false) || !current(state, cfg, &r.pid, r.auto) {
             return false;
         }
         let failed = round.verdict == "failed";
@@ -1046,6 +1130,18 @@ async fn verify(
         samples.append(&mut r.samples);
         if failed {
             break;
+        }
+        if r.rounds.len() == pace.rounds && pace.audit.extend_to > pace.rounds {
+            // Exclude repeated sequences before testing the trigger, then recompute
+            // from all samples once, without carrying forward single-round scores.
+            let mut initial = r.clone();
+            initial.samples.clone_from(&samples);
+            let mut h = hub();
+            h.read();
+            summarize(&mut initial, &h.history);
+            if pace.audit.extend(&initial.rounds) {
+                r.planned_rounds = pace.audit.extend_to;
+            }
         }
     }
     r.samples = samples;
@@ -1060,6 +1156,7 @@ async fn verify(
 /// metadata are persisted. None means the user stopped the run.
 async fn gather(
     state: &Arc<AppState>,
+    cfg: &crate::config::ProxyConfig,
     entry: &ProviderEntry,
     r: &mut Record,
     pace: Pace,
@@ -1084,9 +1181,13 @@ async fn gather(
     hub().run = Some(r.clone());
     tell(state);
     let id = r.id;
+    let auto = r.auto;
     let jobs = asks.iter().enumerate().map(|(i, c)| {
         let (stop, model, pid) = (stop.clone(), r.model.clone(), r.pid.clone());
         async move {
+            if stop.has_changed().unwrap_or(false) || !current(state, cfg, &pid, auto) {
+                return None;
+            }
             let t0 = Instant::now();
             let mut last = Instant::now();
             let got = ask(
@@ -1098,7 +1199,10 @@ async fn gather(
                     prompt: &c.prompt,
                     max: 8192,
                 },
-                Extra::default(),
+                Extra {
+                    agent: pace.audit.agent,
+                    ..Default::default()
+                },
                 stop,
                 |reply| {
                     if last.elapsed() < Duration::from_millis(250) {
@@ -1150,13 +1254,13 @@ async fn gather(
                 }
             };
             note_sample(state, id, i, s.clone());
-            (
+            Some((
                 s,
                 Output {
                     text,
                     expected_count: c.expected_count,
                 },
-            )
+            ))
         }
     });
     let at_once = if pace.one_by_one { 1 } else { pace.prompts };
@@ -1168,7 +1272,11 @@ async fn gather(
     if stop.has_changed().unwrap_or(false) {
         return None;
     }
-    let (samples, outputs) = got.into_iter().unzip();
+    let (samples, outputs) = got
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .unzip();
     r.samples = samples;
     Some(outputs)
 }
@@ -1255,39 +1363,54 @@ fn in_use(state: &AppState) -> Option<Target> {
 pub fn start(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut last = in_use(&state);
+        // Stopping or shredding a report must not requeue it on the next tick.
+        let mut attempted = HashMap::<Target, i64>::new();
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
-            let plan = state.config_snapshot().dubias.clone();
+            let cfg = state.config_snapshot();
+            let plan = &cfg.dubias;
             let now = in_use(&state);
             let switched = now.is_some() && now != last;
             last = now.clone().or(last);
-            if !plan.enabled {
+            let Some(pace) = plan.pace() else {
                 continue;
-            }
-            if switched && plan.on_switch {
-                enqueue(&state, now.into_iter().collect(), true, Pace::unhurried());
-                continue;
-            }
-            let targets = if plan.watch.is_empty() {
+            };
+            let targets = if plan.watch.is_empty() || (switched && plan.on_switch) {
                 now.into_iter().collect()
             } else {
-                plan.watch
+                plan.watch.iter().take(20).cloned().collect::<Vec<_>>()
             };
-            let due = Utc::now().timestamp_millis() - plan.hours as i64 * 3_600_000;
+            let at = Utc::now().timestamp_millis();
+            let due = at - plan.hours.clamp(1, 720) as i64 * 3_600_000;
+            attempted.retain(|_, previous| *previous > due);
             let old: Vec<Target> = {
                 let mut h = hub();
                 h.read();
                 targets
                     .into_iter()
                     .filter(|t| {
+                        if switched && plan.on_switch {
+                            return true;
+                        }
+                        if attempted.contains_key(t) {
+                            return false;
+                        }
                         !h.history.iter().any(|r| {
-                            r.kind == "verify" && r.id > due && r.pid == t.pid && r.model == t.model
+                            r.kind == "verify"
+                                && r.id > due
+                                && r.pid == t.pid
+                                && r.model == t.model
+                                && r.audit.unwrap_or_default() == pace.audit
+                                && (r.auto
+                                    || (r.initial_rounds >= pace.rounds
+                                        && r.samples.len() >= PROMPTS))
                         })
                     })
                     .collect()
             };
             if !old.is_empty() {
-                enqueue(&state, old, true, Pace::unhurried());
+                attempted.extend(old.iter().cloned().map(|t| (t, at)));
+                enqueue(&state, cfg, old, true, pace);
             }
         }
     });
@@ -1329,7 +1452,7 @@ async fn api_snapshot(State(state): App) -> Json<Value> {
     }
     Json(json!({
         "ok": true, "engine": engine_json(&h.engine, true), "in_use": now, "run": h.run, "ask": h.ask,
-        "queue": h.queue.iter().map(|q| &q.0).collect::<Vec<_>>(), "history": h.history,
+        "queue": h.queue.iter().map(|q| &q.target).collect::<Vec<_>>(), "history": h.history,
     }))
 }
 
@@ -1357,6 +1480,8 @@ struct RunReq {
     one_by_one: bool,
     #[serde(default)]
     rounds: Option<usize>,
+    #[serde(default)]
+    audit: Option<AuditPlan>,
 }
 
 async fn api_run(State(state): App, Json(req): Json<RunReq>) -> Json<Value> {
@@ -1373,16 +1498,17 @@ async fn api_run(State(state): App, Json(req): Json<RunReq>) -> Json<Value> {
         prompts: req.prompts.unwrap_or(PROMPTS),
         one_by_one: req.one_by_one,
         rounds: req.rounds.unwrap_or(1),
+        audit: req.audit.unwrap_or_default(),
     };
-    if !(1..=PROMPTS).contains(&pace.prompts)
-        || !matches!(pace.rounds, 1 | 3 | 5)
-        || (pace.rounds > 1 && pace.prompts != PROMPTS)
+    if !pace.audit.valid(pace.prompts, pace.rounds)
+        || (req.audit.is_none() && !matches!(pace.rounds, 1 | 3 | 5))
+        || targets.len() > 60
     {
         return Json(
-            json!({ "ok": false, "message": "Choose one round, or three or five rounds of three prompts each." }),
+            json!({ "ok": false, "message": "Check the audit settings, pass limits and target count (up to 60). Multiple rounds require three prompts." }),
         );
     }
-    enqueue(&state, targets, false, pace);
+    enqueue(&state, cfg, targets, false, pace);
     Json(json!({ "ok": true }))
 }
 
@@ -1413,9 +1539,18 @@ struct ScoreReq {
     model: String,
     source: String,
     replies: Vec<Output>,
+    #[serde(default)]
+    threshold: Option<u8>,
 }
 
 async fn api_score(State(state): App, Json(req): Json<ScoreReq>) -> Json<Value> {
+    let mut plan = AuditPlan::default();
+    if let Some(threshold) = req.threshold {
+        if !(50..=100).contains(&threshold) {
+            return Json(json!({"ok":false, "message":"Use a cutoff of 50 to 100%."}));
+        }
+        plan.threshold = threshold;
+    }
     if req
         .replies
         .iter()
@@ -1461,8 +1596,11 @@ async fn api_score(State(state): App, Json(req): Json<ScoreReq>) -> Json<Value> 
         })
         .collect();
     r.planned_rounds = 1;
+    r.audit = Some(plan);
     match score(d, req.replies).await {
-        Ok(a) => r.rounds.push(Round::ranked(&r.model, &mut r.samples, &a)),
+        Ok(a) => r
+            .rounds
+            .push(Round::ranked(&r.model, &mut r.samples, &a, plan.cutoff())),
         Err(e) => return Json(json!({ "ok": false, "message": e })),
     }
     summarize(&mut r, &[]);
@@ -1480,6 +1618,8 @@ struct AskReq {
     effort: String,
     #[serde(default)]
     against: Vec<Target>,
+    #[serde(default)]
+    agent: Agent,
 }
 
 /// The model makers' own API addresses.
@@ -1519,6 +1659,7 @@ async fn answer(
     let extra = Extra {
         details: true,
         effort: r.effort.clone(),
+        agent: r.audit.unwrap_or_default().agent,
     };
     let question = Question {
         entry: &entry,
@@ -1616,6 +1757,10 @@ async fn api_ask(State(state): App, Json(req): Json<AskReq>) -> Json<Value> {
         let blank = |pid: &str, model: &str, e: &ProviderEntry| Record {
             id,
             kind: "ask".into(),
+            audit: Some(AuditPlan {
+                agent: req.agent,
+                ..Default::default()
+            }),
             provider: resolve_provider_display_name(pid, Some(e)),
             pid: pid.to_string(),
             model: model.trim().to_string(),
@@ -1762,7 +1907,7 @@ mod tests {
     #[test]
     fn verdicts() {
         let s = Decision::Scored;
-        let j = |m, all: &[Candidate]| judge(m, s, all, 3, 3).verdict;
+        let j = |m, all: &[Candidate]| judge(m, s, all, 3, 3, SURE).verdict;
         assert_eq!(
             j("a-1", &[c("a-1", "A", 0.96), c("b-1", "B", 0.02)]),
             "real"
@@ -1777,7 +1922,7 @@ mod tests {
         );
         assert_eq!(j("z-9", &[c("b-1", "B", 0.96)]), "unlisted");
         assert_eq!(
-            judge("a-1", Decision::NotModel, &[], 3, 3).verdict,
+            judge("a-1", Decision::NotModel, &[], 3, 3, SURE).verdict,
             "unsure"
         );
         // Fewer prompts name the closest model, and never call one real or fake.
@@ -1797,6 +1942,7 @@ mod tests {
                 ],
                 used,
                 asked,
+                SURE,
             );
             assert_eq!((j.verdict, j.percent), ("unsure", None));
             j.note

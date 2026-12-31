@@ -13,9 +13,10 @@ or establish which weights generated a particular answer.
 | Live model test | A visible text response to a short request. | A different answer from `OK` can still show that generation works. The details report exact text compliance separately. The test makes no claim about how many tokens the text took. |
 | Name check | The model ID in the response or its headers. | A missing or conflicting ID leaves the check unverified. A matching name is self-reported. A variant such as `-mini` differs from its base. |
 | Dubias | Number sequences compared with the known model fingerprints. | Inspect the closest entries, the bank date, the evidence in each round and the reported IDs. |
+| Capability audit | Protocol support, counts and responses to fresh challenges. | Select **Skip fingerprinting** for a standalone run. These checks never vote on identity. |
 | Prompt test | How different endpoints answer a prompt you choose. | Compare the output, time and available usage. These observations do not change the fingerprint result. |
 
-The three inference checks and prompt comparisons can consume quota. Dubias
+All inference checks and prompt comparisons can consume quota. Dubias
 sends its prompts directly to the chosen provider. Exo's routing rules and
 response cache do not sit between the check and the provider. An upstream
 service may still cache, reroute or transform a request.
@@ -26,11 +27,10 @@ service may still cache, reroute or transform a request.
 2. Keep **3 prompts per round** for a calibrated ranking. One or two prompts
    give a preliminary ranking only. Use **One by one** for a rate-limited
    provider. Otherwise, the prompts in each round can run together.
-3. Choose **1**, **3** or **5** rounds. That sends 3, 9 or 15 challenges per
-   model for a complete check. The dashboard remembers the manual selection
-   for that provider. A permitted protocol retry can add an HTTP request.
-   There is no automatic extension after a mismatch. Scheduled checks still
-   use one round of three sequential prompts.
+3. Choose **1**, **3** or **5** rounds, or open **Audit options** for any
+   integer from 1 to 10. Three rounds means nine challenges per model.
+   The dashboard remembers the manual selection per provider. A permitted
+   protocol retry can add a request. Extra checks and extensions start off.
 4. Expand **Round details**. Each row shows the reported ID, wire format,
    finish status, number count, available token counters and elapsed time
    when supplied. A foreign protocol field can be a harmless translation
@@ -47,7 +47,7 @@ live answer unusable even if some numbers were received.
 
 A full round needs three usable answers and a calibrated ranking. The
 percentage measures fit among the models in that bank. The local decision
-threshold is 90% for the top entry. The single-round dial shows the claimed
+threshold defaults to 90% for the top entry. The single-round dial shows the claimed
 entry's probability when available. The closest entry has its own score.
 A multi-round report shows counts and individual rankings. It never averages
 probabilities or treats individual prompts as separate votes.
@@ -67,7 +67,7 @@ probabilities or treats individual prompts as separate votes.
 - **Not sure** covers insufficient evidence, ambiguous releases, a low score
   or a repeated sequence. **Failed** means the check could not complete.
 
-Across multiple rounds a decision needs a strict majority of the planned
+Across multiple rounds a decision normally needs a strict majority of the planned
 rounds, subject to the conflict rules above. A fully failed round stops
 further requests. A stopped run or a changed provider destination discards
 the unfinished report. The API retains the older `real` and `fake` codes
@@ -83,6 +83,138 @@ comparison and bounded metadata. They omit the original response text. Custom
 prompt tests retain the prompt and output. Removing history reduces replay
 coverage. A new sequence, even from a different model, can still look plausible.
 
+## Plan an audit
+
+Under **Verify a model → Audit options**, leave all extra checks off for the
+normal fingerprint test. To try a provider's tool support with at most two
+requests, select **Skip fingerprinting** and set **Forced tool call** to 1.
+The backend can run a capability-only audit without a detector. The dashboard
+can still fetch the public fingerprint bank on first opening Dubias.
+
+- **Minimum score** (50–100%, default 90%) applies to each calibrated ranking.
+  It is also available separately for pasted answers. A tied ranking abstains.
+  Reducing the cutoff can turn near misses into incorrect decisions.
+- **Required agreement** (51–100%, default 51%) uses all planned rounds,
+  including inconclusive ones. Comparisons use exact counts, not rounded
+  percentages. At 67%, two consistent rounds and one unknown fall short.
+  A conflicting vote or multiple alternatives still gives **Mixed**.
+- **Auto-extend to** is off by default. Set a larger **total** number of rounds
+  and a trigger from 1–100% (default 50%). Exo evaluates it once, after
+  excluding replays. The fraction is differing rounds divided by consistent
+  plus differing rounds. Unknowns, shared labels and IDs alone never trigger
+  an extension. One differing and one consistent vote at 50% extends a
+  two-round plan to the selected cap. A fully failed round halts the run.
+  The final vote rechecks the entire sample, including new duplicates.
+- **User-Agent** selects provider default, headless harness, headless web or
+  curl. This changes the HTTP header only, not the transport, credentials or
+  system prompt. The harness preset uses Exo's Claude or Codex UA selection,
+  or a Gemini CLI preset. Web and curl use fixed sample strings. No browser,
+  CLI, local tools or real profiles are launched. The prompt test has its own
+  selector for all participants. Model discovery and actual routing do not
+  inherit these overrides. Explicitly choose the provider protocol for a
+  controlled comparison: Auto can learn a working API from earlier requests.
+
+### Extra checks
+
+Each section accepts **Off** or 1–5 passes. Requests are sequential. The
+dashboard shows an upper estimate before starting. Each pass makes at most:
+
+| Section | Requests | Evidence |
+| --- | ---: | --- |
+| Forced tool call | 2 | A single native forced function call with a fresh nonce, the expected role, name, arguments, finish state and ID where required. Only a valid call gets a synthetic result. The second turn must return a new receipt exactly. Nothing is executed. |
+| Token counts | 3 | A short sample, an empty wrapper and a native count of the sample. Chat uses only the first two. |
+| Thinking signals | 1 | A modular arithmetic problem with a checked answer, adaptive thinking for Messages, thinking configuration for Gemini or reasoning effort for Chat and Responses. |
+| Extended set | 5 | Model self-identification, reported training cutoff, five short tasks in one JSON array, a one-word animal choice and an exact JSON shape with a new ID. |
+| Pelican SVG | 1 | A fresh static or SMIL drawing challenge checked as data, never rendered. |
+
+One complete pass of every extra check adds up to **12** requests per model,
+or 11 for Chat. With one fingerprint round this is 15 (14 for Chat) before
+protocol retries. The maximum selectable plan is 30 fingerprint prompts plus
+60 diagnostic requests per model. This is a request estimate, not a spending
+limit. A long drawing or reasoning answer can cost much more than a short
+reply. Check the total for all targets, including scheduled checks.
+
+The diagnostics request native JSON, without protocol retries or stripping
+unsupported settings. Streaming-only services may therefore be inconclusive.
+Replies are limited to 1 MiB. Missing finish states, incomplete answers,
+refusals and malformed data do not pass. HTTP 404, 405 and 501 indicate an
+unavailable endpoint. Connection failures, authentication, billing, rate limits
+and common server errors stop further diagnostics for that target. **Observed**
+is descriptive, **Attention** means review a discrepancy, and **Inconclusive**
+is not evidence of substitution. Expand the rows for the protocol, reported
+ID, finish state, request count and elapsed time when available.
+
+**Token counts.** The sample changes by pass: mixed scripts and emoji, code
+and whitespace, composed and decomposed text, digits, then emoji sequences.
+Subtract the empty wrapper's usage to reduce constant prompt overhead. Exo
+compares that difference with the last recorded value for the same provider,
+endpoint, model, protocol, UA preset and pass. A non-positive or changed
+difference deserves inspection. For Messages, add input, cache-read input and
+cache-creation input before comparing with `messages/count_tokens`. Responses
+uses `responses/input_tokens` and Gemini uses `:countTokens`. Do not add cached
+counts twice on these formats. A changed wrapper, rounding or a relay can
+explain a difference. No tokenizer family is inferred.
+
+**Thinking.** Exo counts non-empty signature fields on Messages thinking
+blocks or Gemini parts. It does not validate their authenticity, decode them
+or save them. Chat and Responses expose reasoning counters instead. A model
+can choose not to think, and adapters can remove these signals. Missing
+signatures or absent counters leave this observation inconclusive. The
+arithmetic answer is evaluated separately from signature presence.
+
+**Behavior.** A cutoff date is a self-report, not a measurement of what the
+model learned. The short tasks check letter count, weekday arithmetic,
+decimal conversion, a prime and a reversed string. The choice summary shows
+the five most common accepted words in retained, comparable runs including
+this one. It is not a statistical classifier. JSON shape checks instruction
+following, not support for a provider-enforced structured-output mode.
+
+**Pelican.** A new marker, colored badge, badge shape, front-wheel radius and
+static or animated instruction vary the drawing. The bounded XML reader
+checks text and attributes, skips common hidden containers, and rejects
+scripts, stylesheets, links, external assets, multiple roots and documents
+over 256 KiB. Three hashes cover the trimmed SVG, sorted shape geometry
+without the challenge badge and front wheel, and substantial path data.
+The last two help find relabeled or recolored drawings. All current drawings
+are checked against one another and retained drawings for the same provider,
+endpoint and model. History stores the marker, hashes and test outcomes,
+not the SVG. No public gallery is contacted. This structural check cannot
+tell whether the drawing looks like a pelican, renders correctly, or was
+created from scratch. Legitimate templates can repeat, and small geometry
+changes can avoid a match. The manual **Prompt test** remains separate.
+
+### Automatic audit
+
+Automatic audit is off on new installations. Existing Auto Verify schedules
+keep their interval and one sequential fingerprint round by default. Open
+**Scheduled plan** to set separate thresholds, passes, UA and checks. Click
+**Save plan** to apply them, then enable **Automatic audit**. This does not
+copy your manual choices. **Auto-extend to** is independently off unless
+you explicitly set and save it here. Editing an enabled plan affects future
+requests: the previous job stops at the next request boundary.
+
+While Exo is running, the scheduler checks for due work every 20 seconds.
+It can run soon after activation. An empty list follows the active model;
+otherwise it watches up to 20 provider/model pairs. **Also when I switch**
+can additionally run a check on each switch, even outside the watch list.
+Disable it for interval-only operation. **Stop** clears the verification
+queue and cancels the current run. Disable the schedule to stop future jobs.
+The current session remembers scheduled attempts so deleting a result or
+stopping does not immediately schedule the same interval again. A restart
+uses retained history. Reports include the applied plan, initial and final
+round limits, and capability observations. Shared fingerprint pictures
+summarize only the fingerprint, not the other checks.
+
+### Provenance
+
+The local Omnivisium draft supplied the plan, sample and drawing concepts.
+Exo uses [Dubias's differential counting approach](https://github.com/Ikaleio/dubias/blob/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08/docs/content/docs/principles/tokenizer.en.mdx)
+with its own short controls, not the full tokenizer classification bank.
+The [BazaarLink probe engine](https://github.com/Bazaarlinkorg/LLMprobe-engine/tree/c9af112ff31d55936aebb58401fb6c2e461b82c9)
+informed the choice, self-report and format checks. The prompts and grading
+are local implementations. No third-party classifier scores are combined
+with the Dubias vote.
+
 ## Reproduce the offline comparison
 
 Use a local [Dubias snapshot](https://github.com/Ikaleio/dubias/tree/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08)
@@ -93,13 +225,14 @@ in a temporary PowerShell session and run from the Exo Switch repository.
 ```powershell
 $env:EXO_DUBIAS_DATA = 'D:/fixtures/dubias/data'
 $env:EXO_DUBIAS_HOLDOUT = 'D:/fixtures/dubias/holdout/samples.jsonl'
-cargo test --locked --offline -- --ignored --nocapture replay_dubias_holdout three_rounds_against_a_loopback_replay
+cargo test --locked --offline dubias:: -- --include-ignored --nocapture --test-threads=2
 ```
 
-The first test reads only local files. The second uses a disposable profile
-and a local HTTP fixture that repeats answers and changes one reported ID.
-Neither test needs provider credentials. The normal suite uses synthetic
-fixtures and runs without the reference files.
+The optional tests read local files and use disposable loopback providers.
+One repeats answers and changes a reported ID. Another uses the December 22
+holdout to trigger a single extension from one to three rounds and verifies
+that all nine repeated samples are excluded. No provider credentials are
+needed. The normal suite uses synthetic fixtures without the reference files.
 
 ### Results on the December 22, 2026 bank
 
@@ -137,14 +270,7 @@ bank and independently collected, labeled controls before generalizing.
 | Detector | `3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82` |
 | Holdout | `53106a0141e2722d60ef57b38b3fce067d2c4a93673d319482f82c1888e2762a` |
 
-## Which other checks belong here?
-
-Omnivisium's forced tool calls, token-count comparisons, thinking signatures
-and fresh markers in drawings are useful **capability** tests. Each needs its
-own expected result, explicit request budget and unsupported state. An adapter
-can legitimately change the envelope or omit a signature. Running through an
-installed harness adds another source of transformations. Compare direct and
-harness results separately if investigating that path.
+## Limits of the comparison
 
 Choice distributions, self-reported names in prose and drawing similarity
 lack an independent exact-model baseline here. Keep them outside the identity

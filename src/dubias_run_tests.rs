@@ -84,12 +84,13 @@ fn sends_as_many_prompts_as_chosen() {
                 let stop = stopper(false).subscribe();
                 assert!(gather(
                     &state,
+                    &state.config_snapshot(),
                     &entry,
                     &mut r,
                     Pace {
                         prompts,
                         one_by_one,
-                        rounds: 1,
+                        ..Default::default()
                     },
                     &stop
                 )
@@ -123,6 +124,20 @@ fn invalid_round_plans_never_queue_prompts() {
                 let req = serde_json::from_value(json!({"targets":[{"pid":"a","model":"m"}], "prompts":prompts, "rounds":rounds})).unwrap();
                 let Json(result) = api_run(State(state.clone()), Json(req)).await;
                 assert_eq!(result["ok"], false);
+            }
+            for audit in [
+                json!({"threshold":49}),
+                json!({"agreement":50}),
+                json!({"extend_to":11}),
+                json!({"only":true}),
+                json!({"tools":6}),
+                json!({"trigger":0}),
+            ] {
+                let req = serde_json::from_value(
+                    json!({"targets":[{"pid":"a","model":"m"}],"audit":audit}),
+                )
+                .unwrap();
+                assert_eq!(api_run(State(state.clone()), Json(req)).await["ok"], false);
             }
             assert!(hub().queue.is_empty());
             assert!(hub().run.is_none());
@@ -206,6 +221,88 @@ fn three_rounds_against_a_loopback_replay() {
 }
 
 #[test]
+#[ignore = "requires the December 22 EXO_DUBIAS_DATA and EXO_DUBIAS_HOLDOUT fixtures"]
+fn one_extension_then_replay_exclusion() {
+    run("one_extension_then_replay_exclusion", || {
+        use std::io::{BufRead, BufReader};
+        let dir = std::fs::canonicalize(std::env::var_os("EXO_DUBIAS_DATA").unwrap()).unwrap();
+        let detector = Detector::load(&LoadOptions {
+            sources: vec![dir.to_str().unwrap().to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        let file = std::fs::File::open(std::env::var_os("EXO_DUBIAS_HOLDOUT").unwrap()).unwrap();
+        let mut samples = std::collections::BTreeMap::new();
+        for line in BufReader::new(file).lines() {
+            let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if row["model"] == "claude-fable-5"
+                && row["group_id"] == "group-1"
+                && row["status"] == "accepted"
+            {
+                // Below the shortest generated challenge so the scored input is deterministic.
+                let numbers = capped(row["text"].as_str().unwrap(), 290);
+                samples.insert(
+                    row["challenge_id"].to_string(),
+                    numbers
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+            }
+        }
+        let samples = Arc::new(samples.into_values().collect::<Vec<_>>());
+        assert_eq!(samples.len(), PROMPTS);
+        wait(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let respond = move |headers: axum::http::HeaderMap| {
+                assert!(headers["user-agent"].to_str().unwrap().starts_with("curl/"));
+                let i = seen.fetch_add(1, SeqCst);
+                let text = samples[i % PROMPTS].clone();
+                let choice = json!({"message":{"content":text},"finish_reason":"stop"});
+                async move { Json(json!({"choices":[choice]})) }
+            };
+            let router = Router::new().route("/v1/chat/completions", post(respond));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let state = exo(&format!("http://{}/v1", listener.local_addr().unwrap()));
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            let cfg = state.config_snapshot();
+            let mut record = Record {
+                kind: "verify".into(),
+                pid: "a".into(),
+                model: "gpt-5.4".into(),
+                ..Default::default()
+            };
+            let pace = Pace {
+                audit: AuditPlan {
+                    agent: Agent::Curl,
+                    extend_to: 3,
+                    ..Default::default()
+                },
+                ..Pace::unhurried()
+            };
+            assert!(
+                verify(
+                    &state,
+                    Arc::new(detector),
+                    &cfg,
+                    &mut record,
+                    pace,
+                    stopper(false).subscribe()
+                )
+                .await
+            );
+            assert_eq!(record.initial_rounds, 1);
+            assert_eq!(record.planned_rounds, 3, "{}", record.note);
+            assert_eq!(calls.load(SeqCst), 9);
+            assert_eq!(record.verdict, "unsure");
+            assert!(record.samples.iter().all(|s| s.repeated));
+        });
+    });
+}
+
+#[test]
 fn stopping_sends_no_more_prompts() {
     run("stopping_sends_no_more_prompts", || {
         wait(async {
@@ -218,6 +315,7 @@ fn stopping_sends_no_more_prompts() {
                 ..Default::default()
             };
             let stop = stopper(false).subscribe();
+            let cfg = state.config_snapshot();
             let halt = async {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 stopper(false).send_modify(|n| *n += 1);
@@ -225,12 +323,13 @@ fn stopping_sends_no_more_prompts() {
             let (finished, _) = tokio::join!(
                 gather(
                     &state,
+                    &cfg,
                     &entry,
                     &mut r,
                     Pace {
                         prompts: 3,
                         one_by_one: true,
-                        rounds: 1,
+                        ..Default::default()
                     },
                     &stop
                 ),

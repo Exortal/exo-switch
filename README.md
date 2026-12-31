@@ -79,8 +79,10 @@ estimates are not invoices. Balance and quota reports depend on the provider.
 - Model discovery uses GET only. A missing `/models` endpoint is not proof that
   generation is broken. Use an explicit model test or compare up to six candidates.
   Probes, scheduled verification, comparisons and Dubias can use provider quota.
-- **Dubias** compares model fingerprints over one, three or five rounds. Check
-  reported IDs and repeated answers in the round details. See the
+- **Dubias** compares model fingerprints across up to ten rounds. The default
+  is one round. Optional audits test tool calls, token counts, thinking signals,
+  fresh SVG challenges and short tasks without changing the identity vote.
+  Scheduled audits and automatic extensions are separate opt-ins. See the
   [model check guide and offline benchmark](docs/MODEL_CHECKS.md) for costs,
   interpretation and known limitations.
 - Location lookup can share public IPs with geolocation services. Balance refresh,

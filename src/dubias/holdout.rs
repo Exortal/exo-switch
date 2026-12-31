@@ -88,7 +88,7 @@ fn replay_dubias_holdout() {
             sample.read_numbers(&output.text);
             record.samples.push(sample);
         }
-        let round = Round::ranked(&record.model, &mut record.samples, &analysis);
+        let round = Round::ranked(&record.model, &mut record.samples, &analysis, SURE);
         record.rounds.push(round);
         summarize(&mut record, &[]);
         if !shared(&record.model) {
@@ -114,7 +114,7 @@ fn replay_dubias_holdout() {
                 let vote = if record.samples.iter().any(|s| s.repeated) {
                     "unsure".to_owned()
                 } else {
-                    Round::ranked(claim, &mut record.samples, &analysis).verdict
+                    Round::ranked(claim, &mut record.samples, &analysis, SURE).verdict
                 };
                 *counts.entry(vote).or_insert(0usize) += 1;
             }

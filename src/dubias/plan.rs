@@ -1,0 +1,118 @@
+//! Settings for a single audit. Legacy schedules and requests have no extra cost.
+use super::*;
+use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Agent {
+    #[default]
+    Provider,
+    Harness,
+    Web,
+    Curl,
+}
+
+impl Agent {
+    pub(super) fn apply(self, api: Api, headers: &mut HeaderMap) {
+        let ua = match self {
+            Self::Provider => return,
+            Self::Harness => match api {
+                Api::Messages => crate::proxy::last_claude_ua(),
+                Api::Gemini => "GeminiCLI/1.0 (headless)".into(),
+                _ => crate::proxy::last_codex_ua(),
+            },
+            Self::Web => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36".into(),
+            Self::Curl => "curl/8.12.1".into(),
+        };
+        if let Ok(v) = HeaderValue::from_str(&ua) {
+            headers.insert(USER_AGENT, v);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(super) struct AuditPlan {
+    /// Percentages, compared without rounding. Agreement is over planned rounds.
+    pub(super) threshold: u8,
+    pub(super) agreement: u8,
+    pub(super) extend_to: usize,
+    pub(super) trigger: u8,
+    pub(super) agent: Agent,
+    pub(super) only: bool,
+    pub(super) tools: u8,
+    pub(super) tokenizer: u8,
+    pub(super) thinking: u8,
+    pub(super) pelican: u8,
+    pub(super) extended: u8,
+}
+
+impl Default for AuditPlan {
+    fn default() -> Self {
+        Self {
+            threshold: 90,
+            agreement: 51,
+            extend_to: 0,
+            trigger: 50,
+            agent: Agent::Provider,
+            only: false,
+            tools: 0,
+            tokenizer: 0,
+            thinking: 0,
+            pelican: 0,
+            extended: 0,
+        }
+    }
+}
+
+impl AuditPlan {
+    pub(super) fn valid(self, prompts: usize, rounds: usize) -> bool {
+        let passes = [
+            self.tools,
+            self.tokenizer,
+            self.thinking,
+            self.pelican,
+            self.extended,
+        ];
+        (1..=PROMPTS).contains(&prompts)
+            && (1..=10).contains(&rounds)
+            && (prompts == PROMPTS || rounds == 1)
+            && (50..=100).contains(&self.threshold)
+            && (51..=100).contains(&self.agreement)
+            && (1..=100).contains(&self.trigger)
+            && (self.extend_to == 0
+                || (!self.only
+                    && prompts == PROMPTS
+                    && self.extend_to > rounds
+                    && self.extend_to <= 10))
+            && passes.iter().all(|n| *n <= 5)
+            && (!self.only || passes.iter().any(|n| *n > 0))
+    }
+
+    pub(super) fn cutoff(self) -> f64 {
+        f64::from(self.threshold) / 100.0
+    }
+
+    pub(super) fn extend(self, rounds: &[Round]) -> bool {
+        if self.extend_to <= rounds.len() || rounds.iter().any(|r| r.verdict == "failed") {
+            return false;
+        }
+        let yes = rounds.iter().filter(|r| r.verdict == "real").count();
+        let no = rounds.iter().filter(|r| r.verdict == "fake").count();
+        no > 0 && no * 100 >= (yes + no) * usize::from(self.trigger)
+    }
+}
+
+impl AutoVerify {
+    pub(crate) fn valid(&self) -> bool {
+        self.watch.len() <= 20 && self.audit.valid(PROMPTS, self.rounds)
+    }
+
+    pub(super) fn pace(&self) -> Option<Pace> {
+        (self.enabled && self.valid()).then_some(Pace {
+            rounds: self.rounds,
+            audit: self.audit,
+            ..Pace::unhurried()
+        })
+    }
+}

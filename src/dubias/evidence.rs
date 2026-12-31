@@ -38,7 +38,12 @@ impl Round {
         }
     }
 
-    pub(super) fn ranked(model: &str, samples: &mut [SampleInfo], analysis: &Analysis) -> Self {
+    pub(super) fn ranked(
+        model: &str,
+        samples: &mut [SampleInfo],
+        analysis: &Analysis,
+        cutoff: f64,
+    ) -> Self {
         for (sample, diagnostic) in samples.iter_mut().zip(&analysis.diagnostics) {
             sample.accepted = Some(diagnostic.accepted);
             sample.minimum = diagnostic.minimum_numbers;
@@ -60,6 +65,7 @@ impl Round {
             &all,
             analysis.used_outputs,
             samples.len(),
+            cutoff,
         );
         let reference = find_id(all.iter().map(|c| c.id.as_str()), model).map(String::from);
         // Keep the best five, plus the claim when it ranks further down.
@@ -152,15 +158,18 @@ pub(super) fn summarize(r: &mut Record, history: &[Record]) {
             .filter(|round| round.verdict == "fake")
             .filter_map(|round| round.top.first().map(|c| &c.id))
             .collect();
+        let agreed = |n: usize| {
+            n * 100 >= r.planned_rounds * usize::from(r.audit.unwrap_or_default().agreement)
+        };
         r.verdict = if (matches > 0 && differs > 0) || alternatives.len() > 1 {
             "mixed"
-        } else if matches * 2 > r.planned_rounds {
+        } else if agreed(matches) {
             "real"
-        } else if differs * 2 > r.planned_rounds {
+        } else if agreed(differs) {
             "fake"
-        } else if count("shared") * 2 > r.planned_rounds {
+        } else if agreed(count("shared")) {
             "shared"
-        } else if count("unlisted") * 2 > r.planned_rounds {
+        } else if agreed(count("unlisted")) {
             "unlisted"
         } else if count("failed") == r.rounds.len() {
             "failed"
@@ -218,6 +227,48 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn opt_in_cutoff_and_agreement_do_not_override_conflicts() {
+        let all = [Candidate {
+            id: "m".into(),
+            p: Some(0.84),
+            ..Default::default()
+        }];
+        assert_eq!(
+            judge("m", Decision::Scored, &all, 3, 3, 0.85).verdict,
+            "unsure"
+        );
+        assert_eq!(
+            judge("m", Decision::Scored, &all, 3, 3, 0.84).verdict,
+            "real"
+        );
+        let mut r = run(&["real", "real", "unsure"]);
+        r.audit = Some(AuditPlan {
+            agreement: 67,
+            ..Default::default()
+        });
+        summarize(&mut r, &[]);
+        assert_eq!(r.verdict, "unsure");
+        r.audit.as_mut().unwrap().agreement = 66;
+        summarize(&mut r, &[]);
+        assert_eq!(r.verdict, "real");
+        r.rounds[2].verdict = "fake".into();
+        summarize(&mut r, &[]);
+        assert_eq!(r.verdict, "mixed");
+        let mut plan = AuditPlan {
+            extend_to: 5,
+            trigger: 34,
+            ..Default::default()
+        };
+        assert!(!plan.extend(&r.rounds));
+        plan.trigger = 33;
+        assert!(plan.extend(&r.rounds));
+        assert!(!plan.extend(&run(&["fake", "failed"]).rounds));
+        assert!(!plan.extend(&run(&["unsure", "shared"]).rounds));
+        assert!(plan.extend(&run(&["unsure", "fake", "real"]).rounds));
+        assert!(!plan.extend(&run(&["fake"; 5]).rounds));
     }
 
     #[test]
@@ -304,7 +355,8 @@ mod tests {
             ..Default::default()
         };
         let c = candidate("gpt-6-astra", Some(0.99));
-        let verdict = |claim, all: &[Candidate]| judge(claim, Decision::Scored, all, 3, 3).verdict;
+        let verdict =
+            |claim, all: &[Candidate]| judge(claim, Decision::Scored, all, 3, 3, SURE).verdict;
         for claim in ["openai/gpt-6-astra", "gpt-6.1-sol", "gpt-6-1-sol-high"] {
             assert_eq!(verdict(claim, std::slice::from_ref(&c)), "shared");
         }
