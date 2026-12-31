@@ -2465,7 +2465,7 @@ function renderInspector(inPlaceModels = false) {
 function modelState(mr) {
   if (!mr) return { stCls: '', tag: '' };
   if (mr.state === 'ok') return { stCls: 'st-ok', tag: `${mr.ms}ms` };
-  if (mr.state === 'mismatch') return { stCls: 'st-warn', tag: 'SWAP' };
+  if (mr.state === 'mismatch') return { stCls: 'st-warn', tag: 'ID differs' };
   if (mr.state === 'ratelimit') return { stCls: 'st-warn', tag: '429' };
   return mr.state === 'testing' ? { stCls: 'st-test', tag: '...' } : { stCls: 'st-err', tag: mr.tag || 'FAIL' };
 }

@@ -25,15 +25,21 @@ use crate::config::{
     data_dir, normalize_base_url, resolve_active_provider, resolve_provider_display_name,
     ProviderEntry,
 };
+use crate::probe::answer::{event, whole as parse_whole, Api, Reply, Usage};
 use crate::proxy::AppState;
+
+mod evidence;
+#[cfg(test)]
+mod holdout;
+use evidence::{summarize, Round};
 
 const KEEP: usize = 200;
 /// The method needs this many answers for a percentage.
 const PROMPTS: usize = 3;
 /// How many models one prompt test can compare the first one with.
 const MAX_RIVALS: usize = 5;
-/// Dubias's own limit for a confident answer.
-const SURE: f64 = 0.75;
+/// Local decision threshold for a calibrated three-sample ranking.
+const SURE: f64 = 0.90;
 const FIRST_BYTE: Duration = Duration::from_secs(150);
 const QUIET: Duration = Duration::from_secs(120);
 
@@ -48,6 +54,7 @@ pub struct Target {
 pub struct Pace {
     prompts: usize,
     one_by_one: bool,
+    rounds: usize,
 }
 
 impl Pace {
@@ -56,6 +63,7 @@ impl Pace {
         Self {
             prompts: PROMPTS,
             one_by_one: true,
+            rounds: 1,
         }
     }
 }
@@ -65,6 +73,7 @@ impl Default for Pace {
         Self {
             prompts: PROMPTS,
             one_by_one: false,
+            rounds: 1,
         }
     }
 }
@@ -123,6 +132,17 @@ struct SampleInfo {
     ms: u64,
     error: String,
     numbers: Vec<u32>,
+    reported: String,
+    protocol: String,
+    finish: String,
+    foreign_fields: Vec<String>,
+    usage: Usage,
+    accepted: Option<bool>,
+    minimum: u64,
+    out_of_range: usize,
+    prompt_hash: String,
+    sequence_hash: String,
+    repeated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -135,13 +155,17 @@ struct Record {
     pid: String,
     provider: String,
     model: String,
-    /// real, fake, unsure, unlisted, failed; for ask: done or failed
+    /// real, fake, shared, mixed, unsure, unlisted, failed. Comparisons use done or failed.
     verdict: String,
-    /// How well it fits the named model, or the closest one when that model has no fingerprint.
+    /// Closed-set probability of the claim for a single calibrated ranking.
     percent: Option<f64>,
     note: String,
     top: Vec<Candidate>,
     samples: Vec<SampleInfo>,
+    planned_rounds: usize,
+    rounds: Vec<Round>,
+    reference: Option<String>,
+    endpoint_hash: String,
     /// The model name in the provider's own answer.
     reported: String,
     data: String,
@@ -396,58 +420,11 @@ async fn load(state: &Arc<AppState>, fresh: bool) -> Result<Arc<Detector>, Strin
 // Asking a model
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Api {
-    Responses,
-    Chat,
-    Messages,
-    Gemini,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
-#[serde(default)]
-struct Usage {
-    input: u64,
-    output: u64,
-    thinking: u64,
-}
-
-impl Usage {
-    /// Takes whichever counts this piece holds; the four API styles name them differently.
-    fn read(&mut self, u: &Value) {
-        let n = |v: &Value| v.as_u64().filter(|n| *n > 0);
-        self.input = n(&u["input_tokens"])
-            .or(n(&u["prompt_tokens"]))
-            .unwrap_or(self.input);
-        self.output = n(&u["output_tokens"])
-            .or(n(&u["completion_tokens"]))
-            .unwrap_or(self.output);
-        self.thinking = n(&u["output_tokens_details"]["reasoning_tokens"])
-            .or(n(&u["completion_tokens_details"]["reasoning_tokens"]))
-            .or(n(&u["output_tokens_details"]["thinking_tokens"]))
-            .unwrap_or(self.thinking);
-    }
-}
-
 /// Only a prompt test asks for these; a fingerprint check sends the plain request.
 #[derive(Default, Clone)]
 struct Extra {
     details: bool,
     effort: String,
-}
-
-#[derive(Default, Debug)]
-struct Reply {
-    text: String,
-    thinking: String,
-    usage: Usage,
-    /// The provider refused the effort setting, so the model ran on its default.
-    plain: bool,
-    reported: String,
-    first_ms: u64,
-    // Chat usage may follow finish_reason but precede [DONE].
-    finished_choice: bool,
-    done: bool,
 }
 
 // A provider can be edited in place to point to a different service.
@@ -561,6 +538,13 @@ async fn ask(
         }
         match got {
             Ok(r) => {
+                if let Some(problem) = r.problem {
+                    // The verifier keeps finish metadata for unusable samples.
+                    if extra.details {
+                        return Err(problem.into());
+                    }
+                    return Ok(r);
+                }
                 if let Ok(mut k) = known().lock() {
                     if k.len() >= 512 {
                         k.clear();
@@ -651,6 +635,9 @@ async fn ask_as(
     };
     let headers = crate::probe::relay_headers(entry, &url, key, true);
     let began = Instant::now();
+    if stop.has_changed().unwrap_or(false) {
+        return Err(Fail::Stopped);
+    }
     let send = state.client.post(url).headers(headers).json(&body).send();
     let res = tokio::select! {
         _ = stop.changed() => return Err(Fail::Stopped),
@@ -681,7 +668,11 @@ async fn ask_as(
             },
         );
     }
-    let mut out = Reply::default();
+    let mut out = Reply {
+        api: Some(api),
+        ..Default::default()
+    };
+    out.observe_headers(res.headers());
     let mut stream = res.bytes_stream();
     let mut received = 0usize;
     let (mut line, mut whole, mut sse) = (Vec::<u8>::new(), Vec::<u8>::new(), false);
@@ -728,33 +719,15 @@ async fn ask_as(
         }
     }
     sse |= comparison_line(api, &String::from_utf8_lossy(&line), &mut out)?;
-    if sse && !out.done && !out.finished_choice {
-        return Err(Fail::Final(
-            "The comparison stream ended before completion.".into(),
-        ));
-    }
     if !sse {
         // Some relays ignore `stream` and send the whole answer.
         let v: Value = serde_json::from_slice(&whole)
             .map_err(|_| Fail::Final("The answer was not in a known format.".into()))?;
-        if crate::proxy::streams::failed(&v) {
-            return Err(Fail::Final("The provider reported a failure.".into()));
-        }
-        if api == Api::Gemini {
-            gemini_piece(&v, &mut out);
-        } else {
-            out.reported = v["model"].as_str().unwrap_or_default().to_string();
-            out.text = whole_text(&v);
-            out.thinking = v["choices"][0]["message"]["reasoning_content"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            out.usage.read(&v["usage"]);
-        }
+        parse_whole(api, &v, &mut out).map_err(Fail::Final)?;
         on_text(&out);
     }
-    if out.text.trim().is_empty() {
-        return Err(Fail::Final("The model sent an empty answer.".into()));
+    if let Err(reason) = out.validate(sse) {
+        out.problem = Some(reason);
     }
     Ok(out)
 }
@@ -770,137 +743,12 @@ fn comparison_line(api: Api, line: &str, out: &mut Reply) -> Result<bool, Fail> 
     Ok(true)
 }
 
-fn whole_text(v: &Value) -> String {
-    let join = |a: &Value| {
-        a.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p["text"].as_str())
-            .collect::<String>()
-    };
-    if let Some(s) = v["choices"][0]["message"]["content"].as_str() {
-        return s.to_string();
-    }
-    if v["output"].is_array() {
-        return v["output"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|o| o["type"] == "message")
-            .map(|o| join(&o["content"]))
-            .collect();
-    }
-    join(&v["content"])
-}
-
-fn gemini_piece(v: &Value, out: &mut Reply) {
-    if let Some(model) = v["modelVersion"].as_str() {
-        out.reported = model.to_owned();
-    }
-    let first = &v["candidates"][0];
-    for part in first["content"]["parts"].as_array().into_iter().flatten() {
-        if let Some(text) = part["text"].as_str() {
-            if part["thought"] == true {
-                out.thinking.push_str(text);
-            } else {
-                out.text.push_str(text);
-            }
-        }
-    }
-    let usage = &v["usageMetadata"];
-    let tokens = |k: &str| usage[k].as_u64().unwrap_or(0);
-    out.usage.input = out.usage.input.max(tokens("promptTokenCount"));
-    out.usage.output = out.usage.output.max(tokens("candidatesTokenCount"));
-    out.usage.thinking = out.usage.thinking.max(tokens("thoughtsTokenCount"));
-    out.done |= first["finishReason"].is_string();
-}
-
-/// Reads one stream event into the reply.
-fn event(api: Api, data: &str, out: &mut Reply) -> Result<(), String> {
-    if data == "[DONE]" {
-        out.done = true;
-        return Ok(());
-    }
-    let Ok(v) = serde_json::from_str::<Value>(data) else {
-        return Ok(());
-    };
-    if crate::proxy::streams::failed(&v) {
-        return Err("The provider reported a failure.".into());
-    }
-    out.usage.read(&v["usage"]);
-    out.usage.read(&v["response"]["usage"]);
-    out.usage.read(&v["message"]["usage"]);
-    let name = |v: &Value| {
-        v["model"]
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(String::from)
-    };
-    match api {
-        Api::Gemini => gemini_piece(&v, out),
-        Api::Responses => {
-            if let Some(m) = name(&v["response"]) {
-                out.reported = m;
-            }
-            match v["type"].as_str().unwrap_or_default() {
-                "response.output_text.delta" => {
-                    out.text.push_str(v["delta"].as_str().unwrap_or_default())
-                }
-                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => out
-                    .thinking
-                    .push_str(v["delta"].as_str().unwrap_or_default()),
-                "response.reasoning_summary_part.added" if !out.thinking.is_empty() => {
-                    out.thinking.push_str("\n\n")
-                }
-                "response.completed" | "response.done" | "response.incomplete" => {
-                    if out.text.is_empty() {
-                        out.text = whole_text(&v["response"]);
-                    }
-                    out.done = true;
-                }
-                _ => {}
-            }
-        }
-        Api::Chat => {
-            if let Some(m) = name(&v) {
-                out.reported = m;
-            }
-            out.finished_choice |= v["choices"][0]["finish_reason"].is_string();
-            let delta = &v["choices"][0]["delta"];
-            out.text
-                .push_str(delta["content"].as_str().unwrap_or_default());
-            out.thinking.push_str(
-                delta["reasoning_content"]
-                    .as_str()
-                    .or(delta["reasoning"].as_str())
-                    .unwrap_or_default(),
-            );
-        }
-        Api::Messages => {
-            if let Some(m) = name(&v["message"]) {
-                out.reported = m;
-            }
-            if v["type"] == "content_block_delta" {
-                out.text
-                    .push_str(v["delta"]["text"].as_str().unwrap_or_default());
-                out.thinking
-                    .push_str(v["delta"]["thinking"].as_str().unwrap_or_default());
-            }
-            out.done |= v["type"] == "message_stop";
-        }
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // The verdict
 // ---------------------------------------------------------------------------
 
 fn plain(name: &str) -> String {
-    let n = name.trim().to_lowercase();
-    let n = n.rsplit('/').next().unwrap_or(&n);
-    let n = n.split([':', '[', '(']).next().unwrap_or(n);
-    n.trim().replace(['.', '_', ' '], "-")
+    crate::probe::answer::model_key(name)
 }
 
 /// Words that name a setting or a release date, not another model.
@@ -929,13 +777,8 @@ fn is_extra(rest: &str) -> bool {
 /// The fingerprint that belongs to the name a provider uses.
 fn find_id<'a>(ids: impl Iterator<Item = &'a str>, model: &str) -> Option<&'a str> {
     let want = plain(model);
-    // Dubias keeps these two under one fingerprint, because they cannot be told apart.
-    let want = if want == "gpt-6-1-sol" {
-        "gpt-6-astra".to_string()
-    } else {
-        want
-    };
     let mut best: Option<(&str, usize)> = None;
+    let mut ambiguous = false;
     for id in ids {
         let have = plain(id);
         if have == want {
@@ -949,12 +792,16 @@ fn find_id<'a>(ids: impl Iterator<Item = &'a str>, model: &str) -> Option<&'a st
         if long
             .strip_prefix(short.as_str())
             .is_some_and(|r| r.starts_with('-') && is_extra(r))
-            && best.is_none_or(|b| short.len() > b.1)
         {
-            best = Some((id, short.len()));
+            if best.is_none_or(|b| short.len() > b.1) {
+                best = Some((id, short.len()));
+                ambiguous = false;
+            } else if best.is_some_and(|b| short.len() == b.1) {
+                ambiguous = true;
+            }
         }
     }
-    best.map(|b| b.0)
+    best.filter(|_| !ambiguous).map(|b| b.0)
 }
 
 struct Judged {
@@ -974,30 +821,50 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
             "unsure",
             None,
             match decision {
-                Decision::NotModel => {
-                    "These numbers follow a pattern, as if a script wrote them and not a model."
-                        .into()
-                }
-                _ => "The answers did not hold enough numbers to judge.".into(),
+                Decision::NotModel => "The number pattern falls outside the reference distribution. No ranking is available.".into(),
+                _ => format!("Only {used} of {asked} answers were usable. Check the round details."),
             },
         );
     };
-    let Some(sure) = top.p else {
+    if decision == Decision::Scored && (asked != PROMPTS || used != PROMPTS || top.p.is_none()) {
+        return say(
+            "unsure",
+            None,
+            "A calibrated ranking needs three usable answers and matching reference data.".into(),
+        );
+    }
+    let Some(sure) = top.p.filter(|_| decision == Decision::Scored) else {
         if used == asked && asked < PROMPTS {
-            let named = find_id(all.iter().map(|c| c.id.as_str()), model);
-            let fits = match named {
-                Some(id) if id == top.id => format!("{}, as it should be", top.name),
-                Some(_) => format!("{}, not {model}", top.name),
-                None => format!("{}. Dubias has no fingerprint for {model}", top.name),
+            let fits = if find_id(all.iter().map(|c| c.id.as_str()), model).is_some() {
+                top.name.clone()
+            } else {
+                format!("{}. Dubias has no fingerprint for {model}", top.name)
             };
-            return say("unsure", None, format!("The closest match is {fits}. Send {PROMPTS} prompts to get a percentage and be sure."));
+            return say(
+                "unsure",
+                None,
+                format!(
+                    "The closest match is {fits}. Send {PROMPTS} prompts for a calibrated ranking."
+                ),
+            );
         }
         return say("unsure", None, format!("Only {used} of {asked} answers could be used. The closest match is {}, but that is not enough to be sure.", top.name));
     };
-    let Some(id) = find_id(all.iter().map(|c| c.id.as_str()), model) else {
+    let named = find_id(all.iter().map(|c| c.id.as_str()), model);
+    // The current bank has no independent Sol 6.1 row. Retire this exception
+    // automatically once the bank contains both variants.
+    let shared = ["gpt-6-astra", "gpt-6.1-sol"];
+    if find_id(shared.into_iter(), model).is_some()
+        && !all.iter().any(|c| plain(&c.id) == "gpt-6-1-sol")
+        && plain(&top.id) == "gpt-6-astra"
+        && sure >= SURE
+    {
+        return say("shared", None, "GPT-6 Astra and GPT-6.1 Sol overlap in this reference set. The exact variant is unresolved.".into());
+    }
+    let Some(id) = named else {
         return say(
             "unlisted",
-            Some(sure),
+            None,
             format!(
                 "Dubias has no fingerprint for {model} yet. The closest one it knows is {}.",
                 top.name
@@ -1010,15 +877,13 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
         return say("real", Some(p), format!("The answers fit {}.", mine.name));
     }
     if top.id != id && sure >= SURE {
-        let more = if top.family == mine.family {
-            "Same maker, different model."
-        } else {
-            "Different maker."
-        };
+        if find_id(std::iter::once(id), &top.id).is_some() {
+            return say("unsure", None, format!("The closest entry is {}. These release labels are too similar for an exact verdict.", top.name));
+        }
         return say(
             "fake",
             Some(p),
-            format!("The answers fit {} instead. {more}", top.name),
+            format!("The answers more closely fit {}. Recheck with fresh prompts before drawing conclusions.", top.name),
         );
     }
     say(
@@ -1031,31 +896,6 @@ fn judge(model: &str, decision: Decision, all: &[Candidate], used: usize, asked:
     )
 }
 
-fn fill(r: &mut Record, a: &Analysis) {
-    let all: Vec<Candidate> = a
-        .results
-        .iter()
-        .map(|c| Candidate {
-            id: c.model.clone(),
-            name: c.display_name.clone(),
-            family: c.family_name.clone(),
-            p: c.probability,
-        })
-        .collect();
-    let j = judge(&r.model, a.decision, &all, a.used_outputs, r.samples.len());
-    r.verdict = j.verdict.into();
-    r.percent = j.percent;
-    r.note = j.note;
-    // Keep the best five, and the named model when it is further down.
-    let named = find_id(all.iter().map(|c| c.id.as_str()), &r.model).map(String::from);
-    r.top = all
-        .iter()
-        .enumerate()
-        .filter(|(i, c)| *i < 5 || Some(&c.id) == named.as_ref())
-        .map(|(_, c)| c.clone())
-        .collect();
-}
-
 fn capped(text: &str, expected: u64) -> Vec<u32> {
     let mut n = lmfpd::parse_numbers(text);
     n.truncate(expected as usize);
@@ -1063,9 +903,12 @@ fn capped(text: &str, expected: u64) -> Vec<u32> {
 }
 
 async fn score(d: Arc<Detector>, outputs: Vec<Output>) -> Result<Analysis, String> {
-    tokio::task::spawn_blocking(move || d.analyze(&outputs, false).map_err(|e| e.to_string()))
-        .await
-        .unwrap_or_else(|_| Err("The answers could not be scored.".into()))
+    tokio::task::spawn_blocking(move || {
+        d.analyze(&outputs, outputs.len() == PROMPTS)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|_| Err("The answers could not be scored.".into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,32 +945,31 @@ pub fn enqueue(state: &Arc<AppState>, targets: Vec<Target>, auto: bool, pace: Pa
 
 // Pop and mark the worker idle under the same lock, then release it
 // before doing any network or detector work.
-fn next_check() -> Option<(Target, bool, Pace)> {
+fn next_check() -> Option<((Target, bool, Pace), watch::Receiver<u64>)> {
     let mut h = hub();
     let next = h.queue.pop_front();
     if next.is_none() {
         h.run = None;
     }
-    next
+    next.map(|job| (job, stopper(false).subscribe()))
 }
 
 async fn work(state: Arc<AppState>) {
     let mut detector: Option<Arc<Detector>> = None;
-    while let Some((t, auto, pace)) = next_check() {
+    while let Some(((t, auto, pace), stop)) = next_check() {
         let cfg = state.config_snapshot();
-        let entry = cfg.providers.get(&t.pid).cloned();
+        let entry = cfg.providers.get(&t.pid);
         let mut r = Record {
             id: hub().new_id(),
             kind: "verify".into(),
             auto,
-            provider: resolve_provider_display_name(&t.pid, entry.as_ref()),
+            provider: resolve_provider_display_name(&t.pid, entry),
             pid: t.pid.clone(),
             model: t.model.clone(),
             ..Default::default()
         };
         hub().run = Some(r.clone());
         tell(&state);
-        let stop = stopper(false).subscribe();
         if detector.is_none() {
             match load(&state, false).await {
                 Ok(d) => detector = Some(d),
@@ -1148,10 +990,10 @@ async fn work(state: Arc<AppState>) {
         if stop.has_changed().unwrap_or(false) {
             continue;
         }
-        let (Some(d), Some(entry)) = (detector.clone(), entry) else {
+        let Some(d) = detector.clone() else {
             continue;
         };
-        if verify(&state, d, &entry, &mut r, pace, stop).await {
+        if verify(&state, d, &cfg, &mut r, pace, stop).await {
             hub().keep(r.clone());
             done(&state, &r);
         }
@@ -1159,60 +1001,76 @@ async fn work(state: Arc<AppState>) {
     tell(&state);
 }
 
-/// False when the user stopped it.
+/// Discard the report if stopped or if the destination changed during the run.
 async fn verify(
     state: &Arc<AppState>,
     d: Arc<Detector>,
-    entry: &ProviderEntry,
+    cfg: &crate::config::ProxyConfig,
     r: &mut Record,
     pace: Pace,
     stop: watch::Receiver<u64>,
 ) -> bool {
-    r.data = d.built_at().to_string();
-    if !gather(state, entry, r, pace, &stop).await {
+    let Some(entry) = cfg.providers.get(&r.pid) else {
         return false;
-    }
-    if r.verdict == "failed" {
-        return true;
-    }
-    let outputs = r
-        .samples
-        .iter()
-        .map(|s| Output {
-            text: s
-                .numbers
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            expected_count: s.expected,
-        })
-        .collect();
-    match score(d, outputs).await {
-        Ok(a) => fill(r, &a),
-        Err(e) => {
-            r.verdict = "failed".into();
-            r.note = e;
+    };
+    r.data = d.built_at().to_string();
+    r.planned_rounds = pace.rounds;
+    r.endpoint_hash = crate::updater::sha256_hex(normalize_base_url(&entry.base_url).as_bytes());
+    let began = Instant::now();
+    let mut samples = Vec::new();
+    for _ in 0..pace.rounds {
+        if stop.has_changed().unwrap_or(false) || state.current_probes(&r.pid, cfg).is_none() {
+            return false;
+        }
+        let Some(outputs) = gather(state, entry, r, pace, &stop).await else {
+            return false;
+        };
+        let round = if r.samples.iter().all(|s| s.state == "failed") {
+            Round::failed(
+                r.samples
+                    .first()
+                    .map(|s| s.error.clone())
+                    .unwrap_or_else(|| r.note.clone()),
+            )
+        } else {
+            match score(d.clone(), outputs).await {
+                Ok(a) => Round::ranked(&r.model, &mut r.samples, &a),
+                Err(e) => Round::failed(e),
+            }
+        };
+        if stop.has_changed().unwrap_or(false) || state.current_probes(&r.pid, cfg).is_none() {
+            return false;
+        }
+        let failed = round.verdict == "failed";
+        r.rounds.push(round);
+        samples.append(&mut r.samples);
+        if failed {
+            break;
         }
     }
+    r.samples = samples;
+    r.ms = began.elapsed().as_millis() as u64;
+    let mut h = hub();
+    h.read();
+    summarize(r, &h.history);
     true
 }
 
-/// Sends the prompts and collects the answers. False when the user stopped it.
+/// Return the original answers to the detector. Only numbers and bounded
+/// metadata are persisted. None means the user stopped the run.
 async fn gather(
     state: &Arc<AppState>,
     entry: &ProviderEntry,
     r: &mut Record,
     pace: Pace,
     stop: &watch::Receiver<u64>,
-) -> bool {
-    let began = Instant::now();
+) -> Option<Vec<Output>> {
     let asks: Vec<Challenge> = match lmfpd::generate_challenges(pace.prompts) {
         Ok(c) => c,
         Err(e) => {
             r.verdict = "failed".into();
             r.note = e.to_string();
-            return true;
+            return Some(vec![]);
         }
     };
     r.samples = asks
@@ -1267,21 +1125,38 @@ async fn gather(
                 ms: t0.elapsed().as_millis() as u64,
                 ..Default::default()
             };
-            let mut reported = String::new();
-            match got {
+            s.prompt_hash = crate::updater::sha256_hex(c.prompt.as_bytes());
+            let text = match got {
                 Ok(reply) => {
-                    s.numbers = capped(&reply.text, c.expected_count);
-                    s.count = s.numbers.len();
-                    s.state = "done".into();
-                    reported = reply.reported;
+                    s.reported = reply.reported;
+                    s.protocol = reply.api.map(Api::label).unwrap_or_default().into();
+                    s.finish = reply.finish;
+                    s.foreign_fields = reply.foreign_fields;
+                    s.usage = reply.usage;
+                    if let Some(problem) = reply.problem {
+                        s.state = "failed".into();
+                        s.error = problem.into();
+                        String::new()
+                    } else {
+                        s.read_numbers(&reply.text);
+                        s.state = "done".into();
+                        reply.text
+                    }
                 }
                 Err(e) => {
                     s.state = "failed".into();
                     s.error = e;
+                    String::new()
                 }
-            }
+            };
             note_sample(state, id, i, s.clone());
-            (s, reported)
+            (
+                s,
+                Output {
+                    text,
+                    expected_count: c.expected_count,
+                },
+            )
         }
     });
     let at_once = if pace.one_by_one { 1 } else { pace.prompts };
@@ -1291,21 +1166,11 @@ async fn gather(
         .collect()
         .await;
     if stop.has_changed().unwrap_or(false) {
-        return false;
+        return None;
     }
-    r.reported = got
-        .iter()
-        .map(|g| g.1.clone())
-        .find(|m| !m.is_empty())
-        .unwrap_or_default();
-    r.samples = got.into_iter().map(|g| g.0).collect();
-    r.ms = began.elapsed().as_millis() as u64;
-    if r.samples.iter().all(|s| s.state == "failed") {
-        r.verdict = "failed".into();
-        r.note = r.samples[0].error.clone();
-        return true;
-    }
-    true
+    let (samples, outputs) = got.into_iter().unzip();
+    r.samples = samples;
+    Some(outputs)
 }
 
 fn note_sample(state: &AppState, id: i64, i: usize, s: SampleInfo) {
@@ -1331,8 +1196,9 @@ fn done(state: &AppState, r: &Record) {
     state.emit_event("dubias_done", serde_json::to_value(r).unwrap_or_default());
     if r.auto {
         let title = match r.verdict.as_str() {
-            "real" => format!("{} is the real one", r.model),
-            "fake" => format!("{} looks fake", r.model),
+            "real" => format!("Fingerprint consistent with {}", r.model),
+            "fake" => format!("Fingerprint differs from {}", r.model),
+            "mixed" => format!("Mixed evidence for {}", r.model),
             "failed" => format!("Could not verify {}", r.model),
             _ => return,
         };
@@ -1489,6 +1355,8 @@ struct RunReq {
     prompts: Option<usize>,
     #[serde(default)]
     one_by_one: bool,
+    #[serde(default)]
+    rounds: Option<usize>,
 }
 
 async fn api_run(State(state): App, Json(req): Json<RunReq>) -> Json<Value> {
@@ -1502,9 +1370,18 @@ async fn api_run(State(state): App, Json(req): Json<RunReq>) -> Json<Value> {
         return Json(json!({ "ok": false, "message": "Pick a provider and a model first." }));
     }
     let pace = Pace {
-        prompts: req.prompts.unwrap_or(PROMPTS).clamp(1, PROMPTS),
+        prompts: req.prompts.unwrap_or(PROMPTS),
         one_by_one: req.one_by_one,
+        rounds: req.rounds.unwrap_or(1),
     };
+    if !(1..=PROMPTS).contains(&pace.prompts)
+        || !matches!(pace.rounds, 1 | 3 | 5)
+        || (pace.rounds > 1 && pace.prompts != PROMPTS)
+    {
+        return Json(
+            json!({ "ok": false, "message": "Choose one round, or three or five rounds of three prompts each." }),
+        );
+    }
     enqueue(&state, targets, false, pace);
     Json(json!({ "ok": true }))
 }
@@ -1539,7 +1416,16 @@ struct ScoreReq {
 }
 
 async fn api_score(State(state): App, Json(req): Json<ScoreReq>) -> Json<Value> {
-    if req.replies.is_empty() || req.replies.len() > 3 || req.model.trim().is_empty() {
+    if req
+        .replies
+        .iter()
+        .any(|o| !(292..=332).contains(&o.expected_count))
+    {
+        return Json(
+            json!({ "ok": false, "message": "Paste answers for the generated challenges (292 to 332 numbers)." }),
+        );
+    }
+    if req.replies.is_empty() || req.replies.len() > PROMPTS || req.model.trim().is_empty() {
         return Json(
             json!({ "ok": false, "message": "Name the model and paste at least one answer." }),
         );
@@ -1565,20 +1451,21 @@ async fn api_score(State(state): App, Json(req): Json<ScoreReq>) -> Json<Value> 
         .replies
         .iter()
         .map(|o| {
-            let numbers = capped(&o.text, o.expected_count);
-            SampleInfo {
+            let mut s = SampleInfo {
                 state: "done".into(),
-                count: numbers.len(),
                 expected: o.expected_count,
-                numbers,
                 ..Default::default()
-            }
+            };
+            s.read_numbers(&o.text);
+            s
         })
         .collect();
+    r.planned_rounds = 1;
     match score(d, req.replies).await {
-        Ok(a) => fill(&mut r, &a),
+        Ok(a) => r.rounds.push(Round::ranked(&r.model, &mut r.samples, &a)),
         Err(e) => return Json(json!({ "ok": false, "message": e })),
     }
+    summarize(&mut r, &[]);
     hub().keep(r.clone());
     done(&state, &r);
     Json(json!({ "ok": true, "record": r }))
@@ -1867,7 +1754,7 @@ mod tests {
         assert_eq!(find("claude-opus-5-5-thinking"), Some("claude-opus-5.5"));
         assert_eq!(find("gemini-3.1-pro"), Some("gemini-3.1-pro-preview"));
         assert_eq!(find("deepseek-v4-flash"), Some("deepseek-v4-flash"));
-        assert_eq!(find("GPT-6.1-Sol"), Some("gpt-6-astra"));
+        assert_eq!(find("GPT-6.1-Sol"), None);
         assert_eq!(find("gpt-5.4-mini"), None);
         assert_eq!(find("gpt-6"), None);
     }
@@ -1914,8 +1801,8 @@ mod tests {
             assert_eq!((j.verdict, j.percent), ("unsure", None));
             j.note
         };
-        assert!(near("a-1", 1, 1).starts_with("The closest match is a-1, as it should be. Send 3"));
-        assert!(near("b-1", 2, 2).starts_with("The closest match is a-1, not b-1."));
+        assert!(near("a-1", 1, 1).starts_with("The closest match is a-1. Send 3"));
+        assert!(near("b-1", 2, 2).starts_with("The closest match is a-1. Send 3"));
         assert!(near("z-9", 2, 2).contains("no fingerprint for z-9"));
         assert!(near("a-1", 1, 3).starts_with("Only 1 of 3 answers"));
     }

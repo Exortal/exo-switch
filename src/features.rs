@@ -5,7 +5,7 @@
 //! - On-demand provider balance lookup, multi-mirror speedtest, model identity spoof check
 //! - Windows environment variable conflict scanner
 
-use crate::anti_luna::{extract_model_from_value, is_luna_model};
+use crate::anti_luna::is_luna_model;
 use crate::config::{
     delete_user_env_var, get_user_env_var, normalize_base_url, trace_line, usage_stats_path,
     ProviderEntry, ProxyConfig,
@@ -2088,6 +2088,7 @@ pub async fn verify_model_identity(
             json!({"model":model,"messages":messages,"max_tokens":16}),
         )
     };
+    let mut api = crate::probe::answer::Api::endpoint(&url);
     let hdrs = crate::probe::relay_headers(entry, &url, key, false);
     let mut t0 = Instant::now();
     let mut resp = match client
@@ -2131,49 +2132,39 @@ pub async fn verify_model_identity(
         {
             ttft_ms = t0.elapsed().as_millis() as u64;
             status = r2.status();
+            api = crate::probe::answer::Api::Responses;
             resp = r2;
         }
     }
-    let hdr_model = resp
-        .headers()
-        .get("openai-model")
-        .or_else(|| resp.headers().get("x-model"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
     if !status.is_success() {
         return IdentityCheckResult {
             verdict: "error".into(),
             requested_model: model.into(),
-            reported_model: hdr_model,
+            reported_model: String::new(),
             fingerprint: String::new(),
             ttft_ms,
             detail: format!("HTTP {} from upstream", status.as_u16()),
         };
     }
 
+    let mut identity = crate::probe::answer::Reply::default();
+    identity.observe_headers(resp.headers());
     let body = crate::reply::text(resp, 1 << 20).await.unwrap_or_default();
-    let val: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let reported = extract_model_from_value(&val)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(hdr_model);
-    let fp = val
-        .get("system_fingerprint")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    if !val.is_object() || crate::proxy::streams::failed(&val) || reported.trim().is_empty() {
+    let Some(r) = crate::probe::probe_answer(api, &body, identity)
+        .ok()
+        .filter(|r| !r.reported.is_empty())
+    else {
         return IdentityCheckResult {
             verdict: "unverified".into(),
             requested_model: model.into(),
             reported_model: String::new(),
             fingerprint: String::new(),
             ttft_ms,
-            detail: "No usable model identity was reported.".into(),
+            detail: "No consistent model ID on a completed text reply.".into(),
         };
-    }
+    };
+    let reported = r.reported;
+    let fp = r.fingerprint;
 
     if is_luna_model(&reported) {
         return IdentityCheckResult {
@@ -2182,16 +2173,11 @@ pub async fn verify_model_identity(
             reported_model: reported.clone(),
             fingerprint: fp,
             ttft_ms,
-            detail: format!(
-                "Blocked: relay silently routed to Luna model '{}'.",
-                reported
-            ),
+            detail: format!("Provider reported Luna model '{}'.", reported),
         };
     }
 
-    let req_norm = norm_model_id(model);
-    let rep_norm = norm_model_id(&reported);
-    if rep_norm != req_norm && !rep_norm.starts_with(&format!("{req_norm}-")) {
+    if !crate::probe::answer::matches_id(model, &reported) {
         return IdentityCheckResult {
             verdict: "mismatch".into(),
             requested_model: model.into(),
@@ -2199,7 +2185,7 @@ pub async fn verify_model_identity(
             fingerprint: fp,
             ttft_ms,
             detail: format!(
-                "Model swap detected: requested '{}' but upstream reported '{}'.",
+                "Model ID differs. Requested '{}' but upstream reported '{}'.",
                 model, reported
             ),
         };

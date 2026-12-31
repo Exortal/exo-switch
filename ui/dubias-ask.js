@@ -136,7 +136,11 @@ const Contest = {
 const Pace = {
   all: null,
   read() { if (!Pace.all) { try { Pace.all = JSON.parse(localStorage.getItem('exo.pace')) || {}; } catch { Pace.all = {}; } } return Pace.all; },
-  of(pid) { const p = Pace.read()[pid]; return { prompts: [1, 2, 3].includes(p?.prompts) ? p.prompts : 3, one_by_one: p?.one_by_one === true }; },
+  of(pid) {
+    const p = Pace.read()[pid], prompts = [1, 2, 3].includes(p?.prompts) ? p.prompts : 3;
+    const rounds = prompts === 3 && [3, 5].includes(p?.rounds) ? p.rounds : 1;
+    return { prompts, rounds, one_by_one: p?.one_by_one === true };
+  },
   set(change) {
     Pace.all = { ...Pace.read(), [Dubias.pid]: { ...Pace.of(Dubias.pid), ...change } };
     try { localStorage.setItem('exo.pace', JSON.stringify(Pace.all)); } catch { /* until closed */ }
@@ -144,21 +148,28 @@ const Pace = {
     Dubias.button();
   },
   draw() {
-    const { prompts, one_by_one: turns } = Pace.of(Dubias.pid);
+    const { prompts, rounds, one_by_one: turns } = Pace.of(Dubias.pid);
     byId('dbPace').querySelectorAll('[data-n]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.n) === prompts)));
     byId('dbPace').querySelectorAll('[data-turns]').forEach((b) => { b.setAttribute('aria-pressed', String((b.dataset.turns === '1') === turns)); b.disabled = prompts === 1; });
-    setText(byId('dbPaceNote'), prompts < 3 ? 'With fewer than 3 answers you see the closest match, but no percentage and no clear verdict.'
-      : turns ? 'Waits for each answer before asking again. Slower, for providers that allow one request at a time.' : 'If the provider refuses several requests at once, choose One by one.');
+    byId('dbPace').querySelectorAll('[data-rounds]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(Number(b.dataset.rounds) === rounds));
+      b.disabled = prompts < 3;
+    });
+    setText(byId('dbPaceNote'), prompts < 3 ? 'Short checks show a ranking with no percentage. Choose 3 prompts to compare rounds.'
+      : rounds > 1 ? 'Each round uses three new prompts. Conflicting results are shown separately. Automatic checks still use one round.'
+      : 'Extra rounds can reveal inconsistent results. Choose One by one for providers that limit concurrent requests.');
   },
   attach() {
     byId('dbPace').addEventListener('click', (e) => {
-      const { n, turns } = e.target.closest('button')?.dataset || {};
-      if (n) Pace.set({ prompts: Number(n) });
+      const { n, turns, rounds } = e.target.closest('button')?.dataset || {};
+      if (n) Pace.set({ prompts: Number(n), ...(n === '3' ? {} : { rounds: 1 }) });
+      else if (rounds) Pace.set({ rounds: Number(rounds) });
       else if (turns) Pace.set({ one_by_one: turns === '1' });
     });
   },
   cost(models) {
-    const { prompts } = Pace.of(Dubias.pid), n = prompts * models, one = prompts === 1 ? '1 short prompt' : `${prompts} short prompts`;
+    const { prompts, rounds } = Pace.of(Dubias.pid), total = prompts * rounds, n = total * models;
+    const one = total === 1 ? '1 short prompt' : `${total} short prompts`;
     return `Sends ${one}${models > 1 ? ' to each model' : ''}, about ${n.toLocaleString('en')},000 tokens. Models that think first use more.`;
   },
 };

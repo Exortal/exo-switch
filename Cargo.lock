@@ -1068,9 +1068,9 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lmfpd"
-version = "0.2.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "264c73d9febad8fa7829501d30906d2ef8939631fb79e391b1d4a8457fff2282"
+checksum = "2d8133cecbb845a55f336c1eefc7dd1e61598232036fc70e8d54583b082a7a0d"
 dependencies = [
  "getrandom 0.4.4",
  "regex",

@@ -82,19 +82,19 @@ fn sends_as_many_prompts_as_chosen() {
                     ..Default::default()
                 };
                 let stop = stopper(false).subscribe();
-                assert!(
-                    gather(
-                        &state,
-                        &entry,
-                        &mut r,
-                        Pace {
-                            prompts,
-                            one_by_one
-                        },
-                        &stop
-                    )
-                    .await
-                );
+                assert!(gather(
+                    &state,
+                    &entry,
+                    &mut r,
+                    Pace {
+                        prompts,
+                        one_by_one,
+                        rounds: 1,
+                    },
+                    &stop
+                )
+                .await
+                .is_some());
                 assert_eq!(seen.models.lock().unwrap().len(), prompts);
                 assert_eq!(
                     seen.most.load(SeqCst),
@@ -109,6 +109,98 @@ fn sends_as_many_prompts_as_chosen() {
                     prompts
                 );
             }
+        });
+    });
+}
+
+#[test]
+fn invalid_round_plans_never_queue_prompts() {
+    run("invalid_round_plans_never_queue_prompts", || {
+        wait(async {
+            let seen = Arc::new(Seen::default());
+            let state = exo(&provider(seen.clone()).await);
+            for (prompts, rounds) in [(1, 3), (2, 5), (3, 0), (3, 4), (3, 6), (4, 5)] {
+                let req = serde_json::from_value(json!({"targets":[{"pid":"a","model":"m"}], "prompts":prompts, "rounds":rounds})).unwrap();
+                let Json(result) = api_run(State(state.clone()), Json(req)).await;
+                assert_eq!(result["ok"], false);
+            }
+            assert!(hub().queue.is_empty());
+            assert!(hub().run.is_none());
+            assert!(seen.models.lock().unwrap().is_empty());
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires a local EXO_DUBIAS_DATA directory"]
+fn three_rounds_against_a_loopback_replay() {
+    run("three_rounds_against_a_loopback_replay", || {
+        let dir = std::fs::canonicalize(std::env::var_os("EXO_DUBIAS_DATA").unwrap()).unwrap();
+        let detector = Detector::load(&LoadOptions {
+            sources: vec![dir.to_str().unwrap().to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        wait(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let log = calls.clone();
+            let provider = Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let n = log.fetch_add(1, SeqCst);
+                    async move {
+                        let numbers = (1..=340)
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        Json(json!({"model": if n == 5 { "m-mini" } else { "m" },
+                        "usage":{"prompt_tokens":30,"completion_tokens":500},
+                        "choices":[{"message":{"content":numbers},"finish_reason":"stop"}]}))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let state = exo(&format!("http://{}/v1", listener.local_addr().unwrap()));
+            tokio::spawn(async move { axum::serve(listener, provider).await });
+            let cfg = state.config_snapshot();
+            let mut report = Record {
+                kind: "verify".into(),
+                pid: "a".into(),
+                model: "m".into(),
+                ..Default::default()
+            };
+            assert!(
+                verify(
+                    &state,
+                    Arc::new(detector),
+                    &cfg,
+                    &mut report,
+                    Pace {
+                        rounds: 3,
+                        ..Default::default()
+                    },
+                    stopper(false).subscribe()
+                )
+                .await
+            );
+            assert_eq!(calls.load(SeqCst), 9);
+            assert_eq!(report.verdict, "mixed");
+            assert!(report.percent.is_none());
+            assert_eq!(report.rounds.len(), 3);
+            assert_eq!(report.samples.len(), 9);
+            assert!(report
+                .samples
+                .iter()
+                .all(|s| s.repeated && s.usage.output == 500 && s.protocol == "Chat Completions"));
+            assert!(report.rounds.iter().all(|r| r.verdict == "unsure"));
+            assert_eq!(
+                report
+                    .samples
+                    .iter()
+                    .filter(|s| s.reported == "m-mini")
+                    .count(),
+                1
+            );
         });
     });
 }
@@ -137,14 +229,15 @@ fn stopping_sends_no_more_prompts() {
                     &mut r,
                     Pace {
                         prompts: 3,
-                        one_by_one: true
+                        one_by_one: true,
+                        rounds: 1,
                     },
                     &stop
                 ),
                 halt
             );
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(!finished);
+            assert!(finished.is_none());
             assert!(
                 seen.models.lock().unwrap().len() <= 1,
                 "prompts went out after Stop"
