@@ -427,10 +427,9 @@ impl Session<'_> {
                 if let Some(reason) = reply.problem {
                     return Err(Problem::Invalid(reason));
                 }
-                if looks_sensitive(&reply.reported, entry) || looks_sensitive(&reply.finish, entry)
-                {
-                    return Err(Problem::Invalid("Unexpected sensitive metadata omitted."));
-                }
+            }
+            if looks_sensitive(&reply.reported, entry) || looks_sensitive(&reply.finish, entry) {
+                return Err(Problem::Invalid("Unexpected sensitive metadata omitted."));
             }
             Ok((v, reply))
         };

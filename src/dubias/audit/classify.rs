@@ -115,6 +115,8 @@ impl Session<'_> {
 mod tests {
     use super::*;
     use crate::app_settings::tests::{fresh_profile, isolated_at};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn synthetic_bank_keeps_native_envelopes_and_controls_stable() {
@@ -131,45 +133,59 @@ mod tests {
             (Api::Responses, "responses"),
             (Api::Gemini, "gemini"),
         ] {
-            let handler = move |Json(body): Json<Value>| async move {
-                let text = match api {
-                    Api::Chat | Api::Messages => body["messages"][0]["content"].as_str().unwrap(),
-                    Api::Responses => body["input"][0]["content"].as_str().unwrap(),
-                    Api::Gemini => body["contents"][0]["parts"][0]["text"].as_str().unwrap(),
-                };
-                let sample = text
-                    .strip_prefix("Reply OK.\n<")
-                    .unwrap()
-                    .strip_suffix('>')
-                    .unwrap();
-                let tokens = 37
-                    + if sample.is_empty() {
-                        0
-                    } else {
-                        (sample
-                            .strip_prefix("probe ")
-                            .unwrap()
-                            .parse::<u64>()
-                            .unwrap()
-                            + 1)
-                            * 10
+            let tainted = Arc::new(AtomicBool::new(false));
+            let injected = tainted.clone();
+            let handler = move |Json(body): Json<Value>| {
+                let tainted = injected.load(Ordering::SeqCst);
+                async move {
+                    let text = match api {
+                        Api::Chat | Api::Messages => {
+                            body["messages"][0]["content"].as_str().unwrap()
+                        }
+                        Api::Responses => body["input"][0]["content"].as_str().unwrap(),
+                        Api::Gemini => body["contents"][0]["parts"][0]["text"].as_str().unwrap(),
                     };
-                if api == Api::Chat {
-                    assert_eq!(body["max_completion_tokens"], 256);
-                    Json(
-                        json!({"model":"alpha","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":tokens}}),
-                    )
-                } else {
-                    assert!(
-                        body.get("max_tokens").is_none()
-                            && body.get("stream").is_none()
-                            && body.get("store").is_none()
-                    );
-                    Json(if api == Api::Gemini {
-                        json!({"totalTokens":tokens})
+                    let sample = text
+                        .strip_prefix("Reply OK.\n<")
+                        .unwrap()
+                        .strip_suffix('>')
+                        .unwrap();
+                    let tokens = 37
+                        + if sample.is_empty() {
+                            0
+                        } else {
+                            (sample
+                                .strip_prefix("probe ")
+                                .unwrap()
+                                .parse::<u64>()
+                                .unwrap()
+                                + 1)
+                                * 10
+                        };
+                    let value = if api == Api::Chat {
+                        assert_eq!(body["max_completion_tokens"], 256);
+                        Json(
+                            json!({"model":"alpha","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":tokens}}),
+                        )
                     } else {
-                        json!({"input_tokens":tokens})
-                    })
+                        assert!(
+                            body.get("max_tokens").is_none()
+                                && body.get("stream").is_none()
+                                && body.get("store").is_none()
+                        );
+                        Json(if api == Api::Gemini {
+                            json!({"totalTokens":tokens})
+                        } else {
+                            json!({"input_tokens":tokens})
+                        })
+                    };
+                    let mut response = value.into_response();
+                    if tainted {
+                        response
+                            .headers_mut()
+                            .insert("x-model", "fixture-only".parse().unwrap());
+                    }
+                    response
                 }
             };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -212,6 +228,15 @@ mod tests {
             assert_eq!(r["baseline_drift"], false);
             assert_eq!(session.requests, r["samples"].as_array().unwrap().len() + 2);
             assert!(!r.to_string().contains("fixture-only"));
+            tainted.store(true, Ordering::SeqCst);
+            let mut private = Observation::default();
+            let result = session
+                .classify_with_bank(&mut private, tokenizer::tests::bank())
+                .await;
+            assert!(matches!(result, Err(Problem::Invalid(_))));
+            assert!(!serde_json::to_string(&private)
+                .unwrap()
+                .contains("fixture-only"));
             server.abort();
         }
     }
