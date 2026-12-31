@@ -22,6 +22,42 @@ pub(super) struct Installed {
     version: String,
 }
 
+#[cfg(any(unix, test))]
+fn native_header(header: [u8; 4]) -> bool {
+    matches!(
+        header,
+        [0x7f, b'E', b'L', b'F']
+            | [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+            | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+            | [0xca, 0xfe, 0xba, 0xbe | 0xbf]
+            | [0xbe | 0xbf, 0xba, 0xfe, 0xca]
+    )
+}
+
+fn native_program(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        path.extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut header = [0; 4];
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+            && native_header(header)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
 fn candidates(execution: Execution) -> Vec<PathBuf> {
     let name = match execution {
         Execution::Codex => "codex",
@@ -120,14 +156,27 @@ fn candidates(execution: Execution) -> Vec<PathBuf> {
     if execution == Execution::Codex {
         paths.push("/Applications/Codex.app/Contents/Resources/codex".into());
     }
+    #[cfg(target_os = "macos")]
+    if execution == Execution::Chromium {
+        paths.extend([
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ]);
+    }
+    #[cfg(target_os = "linux")]
+    if execution == Execution::Chromium {
+        // Distribution launchers are commonly shell scripts. Launch only their
+        // native payloads, or a native executable explicitly selected by CHROME_BIN.
+        paths.extend([
+            PathBuf::from("/usr/lib/chromium/chromium"),
+            PathBuf::from("/usr/lib/chromium-browser/chromium-browser"),
+            PathBuf::from("/opt/google/chrome/chrome"),
+            PathBuf::from("/opt/microsoft/msedge/msedge"),
+        ]);
+    }
     let mut seen = HashSet::new();
-    paths.retain(|p| {
-        #[cfg(windows)]
-        if !p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")) {
-            return false;
-        }
-        p.is_absolute() && p.is_file() && seen.insert(p.clone())
-    });
+    paths.retain(|p| native_program(p) && seen.insert(p.clone()));
     paths
 }
 

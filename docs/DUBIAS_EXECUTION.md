@@ -128,6 +128,9 @@ back to direct HTTP. **Detect local clients** checks availability without
 signing in. Results are cached one minute; each client's detection is bounded
 to twenty seconds. **CHROME_BIN** and **CODEX_CLI_PATH** can select absolute
 native executable paths. Shell/npm shims are not executed.
+Unix candidates must have ELF or Mach-O headers; use the native payload path
+when a distribution only exposes a wrapper script. Common native Chromium
+locations on Linux and macOS are also checked.
 
 Every invocation has a disposable home/config, working directory, temporary
 directory and browser profile. The environment is rebuilt from a small OS

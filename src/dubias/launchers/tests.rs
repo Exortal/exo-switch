@@ -1,6 +1,22 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
+#[test]
+fn launcher_headers_exclude_shell_and_node_shims() {
+    for header in [*b"#! /", *b"#!/b", *b"#!/u", *b"// n", *b"@ech"] {
+        assert!(!native_header(header));
+    }
+    for header in [
+        [0x7f, b'E', b'L', b'F'],
+        [0xcf, 0xfa, 0xed, 0xfe],
+        [0xfe, 0xed, 0xfa, 0xcf],
+        [0xca, 0xfe, 0xba, 0xbe],
+        [0xca, 0xfe, 0xba, 0xbf],
+    ] {
+        assert!(native_header(header));
+    }
+}
+
 async fn fixture_bridge(
     status: StatusCode,
     count: bool,
