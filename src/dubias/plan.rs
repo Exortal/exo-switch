@@ -1,6 +1,33 @@
 //! Settings for a single audit. Legacy schedules and requests have no extra cost.
+use super::pelican::Profile;
 use super::*;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Execution {
+    #[default]
+    Direct,
+    Chromium,
+    Codex,
+    Claude,
+    Curl,
+}
+
+impl Execution {
+    pub(super) fn harness(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct HTTP",
+            Self::Chromium => "Chromium headless",
+            Self::Codex => "Codex headless",
+            Self::Claude => "Claude Code headless",
+            Self::Curl => "curl executable",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +66,12 @@ pub(super) struct AuditPlan {
     pub(super) extend_to: usize,
     pub(super) trigger: u8,
     pub(super) agent: Agent,
+    pub(super) execution: Execution,
+    pub(super) pelican_profile: Profile,
+    /// Public gallery access and full tokenizer data downloads are independent opt-ins.
+    pub(super) references: u8,
+    pub(super) classify: u8,
+    pub(super) knowledge: u8,
     pub(super) only: bool,
     pub(super) tools: u8,
     pub(super) tokenizer: u8,
@@ -55,6 +88,11 @@ impl Default for AuditPlan {
             extend_to: 0,
             trigger: 50,
             agent: Agent::Provider,
+            execution: Execution::Direct,
+            pelican_profile: Profile::Legacy,
+            references: 0,
+            classify: 0,
+            knowledge: 0,
             only: false,
             tools: 0,
             tokenizer: 0,
@@ -73,6 +111,7 @@ impl AuditPlan {
             self.thinking,
             self.pelican,
             self.extended,
+            self.knowledge,
         ];
         (1..=PROMPTS).contains(&prompts)
             && (1..=10).contains(&rounds)
@@ -86,7 +125,10 @@ impl AuditPlan {
                     && self.extend_to > rounds
                     && self.extend_to <= 10))
             && passes.iter().all(|n| *n <= 5)
-            && (!self.only || passes.iter().any(|n| *n > 0))
+            && self.references <= 5
+            && (self.references == 0 || self.pelican > 0)
+            && (self.classify == 0 || (4..=20).contains(&self.classify))
+            && (!self.only || self.classify > 0 || passes.iter().any(|n| *n > 0))
     }
 
     pub(super) fn cutoff(self) -> f64 {

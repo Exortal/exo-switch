@@ -116,6 +116,11 @@ can still fetch the public fingerprint bank on first opening Dubias.
 
 ### Extra checks
 
+For expanded SVG/HTML profiles, opt-in public references, complete tokenizer
+classification, factual knowledge tests and real local clients, see
+[Optional evidence and local execution](DUBIAS_EXECUTION.md). The original five
+sections below retain their defaults; the linked guide documents new costs.
+
 Each section accepts **Off** or 1–5 passes. Requests are sequential. The
 dashboard shows an upper estimate before starting. Each pass makes at most:
 
@@ -129,10 +134,11 @@ dashboard shows an upper estimate before starting. Each pass makes at most:
 
 One complete pass of every extra check adds up to **12** requests per model,
 or 11 for Chat. With one fingerprint round this is 15 (14 for Chat) before
-protocol retries. The maximum selectable plan is 30 fingerprint prompts plus
-60 diagnostic requests per model. This is a request estimate, not a spending
-limit. A long drawing or reasoning answer can cost much more than a short
-reply. Check the total for all targets, including scheduled checks.
+protocol retries. The original five sections can add up to 60 diagnostic
+requests per model; the maximum including new opt-ins is in the linked guide.
+This is a request estimate, not a spending limit. A long drawing or reasoning
+answer can cost much more than a short reply. Check the total for all targets,
+including scheduled checks.
 
 The diagnostics request native JSON, without protocol retries or stripping
 unsupported settings. Streaming-only services may therefore be inconclusive.
@@ -153,7 +159,8 @@ difference deserves inspection. For Messages, add input, cache-read input and
 cache-creation input before comparing with `messages/count_tokens`. Responses
 uses `responses/input_tokens` and Gemini uses `:countTokens`. Do not add cached
 counts twice on these formats. A changed wrapper, rounding or a relay can
-explain a difference. No tokenizer family is inferred.
+explain a difference. This short control does not infer tokenizer family;
+the separate opt-in tokenizer-bank classifier does.
 
 **Thinking.** Exo counts non-empty signature fields on Messages thinking
 blocks or Gemini parts. It does not validate their authenticity, decode them
@@ -169,19 +176,14 @@ the five most common accepted words in retained, comparable runs including
 this one. It is not a statistical classifier. JSON shape checks instruction
 following, not support for a provider-enforced structured-output mode.
 
-**Pelican.** A new marker, colored badge, badge shape, front-wheel radius and
-static or animated instruction vary the drawing. The bounded XML reader
-checks text and attributes, skips common hidden containers, and rejects
-scripts, stylesheets, links, external assets, multiple roots and documents
-over 256 KiB. Three hashes cover the trimmed SVG, sorted shape geometry
-without the challenge badge and front wheel, and substantial path data.
-The last two help find relabeled or recolored drawings. All current drawings
-are checked against one another and retained drawings for the same provider,
-endpoint and model. History stores the marker, hashes and test outcomes,
-not the SVG. No public gallery is contacted. This structural check cannot
-tell whether the drawing looks like a pelican, renders correctly, or was
-created from scratch. Legitimate templates can repeat, and small geometry
-changes can avoid a match. The manual **Prompt test** remains separate.
+**Pelican.** A fresh marker, colored badge, badge shape, front-wheel radius
+and static/animated instruction vary the drawing. Inert structural analysis
+covers SVG and HTML-with-inline-SVG profiles. Source/scene/path, structure and
+component hashes help find relabeled or recolored templates. Results include
+primitive counts, animation bindings and distinct-frame counts; source artwork
+is not saved. High component overlap or exact geometry reuse flags review,
+not substitution. Gallery access remains independently off by default. See
+[the complete profile, limits and reference guide](DUBIAS_EXECUTION.md).
 
 ### Automatic audit
 
@@ -209,7 +211,8 @@ summarize only the fingerprint, not the other checks.
 
 The local Omnivisium draft supplied the plan, sample and drawing concepts.
 Exo uses [Dubias's differential counting approach](https://github.com/Ikaleio/dubias/blob/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08/docs/content/docs/principles/tokenizer.en.mdx)
-with its own short controls, not the full tokenizer classification bank.
+with short controls and a separately enabled complete bank; see
+[DUBIAS_TOKENIZER.md](DUBIAS_TOKENIZER.md) for algorithm and MIT attribution.
 The [BazaarLink probe engine](https://github.com/Bazaarlinkorg/LLMprobe-engine/tree/c9af112ff31d55936aebb58401fb6c2e461b82c9)
 informed the choice, self-report and format checks. The prompts and grading
 are local implementations. No third-party classifier scores are combined
@@ -225,7 +228,8 @@ in a temporary PowerShell session and run from the Exo Switch repository.
 ```powershell
 $env:EXO_DUBIAS_DATA = 'D:/fixtures/dubias/data'
 $env:EXO_DUBIAS_HOLDOUT = 'D:/fixtures/dubias/holdout/samples.jsonl'
-cargo test --locked --offline dubias:: -- --include-ignored --nocapture --test-threads=2
+cargo test --locked --offline dubias::holdout:: -- --ignored --nocapture --test-threads=2
+cargo test --locked --offline dubias::run_tests:: -- --ignored --nocapture --test-threads=2
 ```
 
 The optional tests read local files and use disposable loopback providers.

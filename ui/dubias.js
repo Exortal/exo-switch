@@ -329,6 +329,7 @@ const Dubias = {
                 <button type="button" class="pb-send" id="dbSend" aria-label="Send"></button></div></div>
             <div class="db-sides" id="dbSides"></div>
             <div class="db-pick"><label for="dbAskAgent">User-Agent</label><select class="limit-select" id="dbAskAgent">${Audit.agentOptions()}</select><span class="db-help">Header only</span></div>
+            <div class="db-pick"><label for="dbAskExecution">Execution</label><select class="limit-select" id="dbAskExecution">${Audit.entries(Audit.executions)}</select><span class="db-help">Temporary local clients; Codex requires Responses, Claude Code requires Messages.</span></div>
           </div>
           <div class="thl" id="dbLine" hidden></div>
         </div>

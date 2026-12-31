@@ -23,6 +23,31 @@ fn schedules_never_inherit_manual_costs() {
         model: "m".into(),
     });
     assert!(!plan.tidy(|_| false).enabled);
+    assert_eq!(legacy.audit.execution, plan::Execution::Direct);
+    assert_eq!(
+        (
+            legacy.audit.classify,
+            legacy.audit.knowledge,
+            legacy.audit.references
+        ),
+        (0, 0, 0)
+    );
+    for bad in [
+        json!({"classify":3}),
+        json!({"classify":21}),
+        json!({"references":1}),
+        json!({"knowledge":6}),
+    ] {
+        assert!(!serde_json::from_value::<AuditPlan>(bad)
+            .unwrap()
+            .valid(3, 1));
+    }
+    assert!(
+        serde_json::from_value::<AuditPlan>(json!({"only":true,"classify":4}))
+            .unwrap()
+            .valid(3, 1)
+    );
+    assert!(serde_json::from_value::<AuditPlan>(json!({"execution":"not-an-executable"})).is_err());
 }
 
 #[test]

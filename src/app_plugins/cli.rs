@@ -119,7 +119,7 @@ pub async fn run(app: &App, args: &[&str], limit: Duration) -> Result<Output, St
 /// A CLI shim may start other processes that keep its output pipes open.
 /// Clean up only this invocation on timeout, excess output or cancellation.
 /// A normal exit leaves any deliberately launched helpers alone.
-struct CommandScope {
+pub(crate) struct CommandScope {
     complete: bool,
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
@@ -128,7 +128,7 @@ struct CommandScope {
 }
 
 impl CommandScope {
-    fn attach(child: &mut tokio::process::Child) -> std::io::Result<Self> {
+    pub(crate) fn attach(child: &mut tokio::process::Child) -> std::io::Result<Self> {
         #[cfg(windows)]
         let job = {
             use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

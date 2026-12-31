@@ -3,15 +3,20 @@
 'use strict';
 const Audit = {
   defaults: { threshold: 90, agreement: 51, extend_to: 0, trigger: 50, agent: 'provider', only: false,
+    execution: 'direct', pelican_profile: 'legacy', references: 0, classify: 0, knowledge: 0,
     tools: 0, tokenizer: 0, thinking: 0, pelican: 0, extended: 0 },
   sections: [
     ['tools', 'Forced tool call', 'Check arguments and read a fresh receipt from the tool result.', 2],
     ['tokenizer', 'Token counts', 'Compare a sample, an empty baseline and native counts where available.', 3],
     ['thinking', 'Thinking signals', 'Adaptive thinking, signature presence or reasoning counters.', 1],
     ['extended', 'Extended set', 'Self-report, cutoff, five tasks, word choice and JSON format.', 5],
-    ['pelican', 'Pelican SVG', 'Random marker, badge, wheel and motion. Checks for reused shapes.', 1],
+    ['knowledge', 'Dated knowledge', 'Six scored facts with older controls. Measures demonstrated knowledge, not a training date.', 1],
+    ['pelican', 'Pelican artwork', 'Random marker, badge, wheel and motion. Checks geometry, animation targets and frames.', 1],
   ],
-  agents: { provider: 'Provider default', harness: 'Headless harness', web: 'Headless web', curl: 'Direct curl' },
+  agents: { provider: 'Provider default', harness: 'Harness header preset', web: 'Browser header preset', curl: 'curl header preset' },
+  executions: { direct: 'Direct HTTP', chromium: 'Chromium headless', codex: 'Codex headless', claude: 'Claude Code headless', curl: 'curl executable' },
+  profiles: { legacy: 'Original: random static / SMIL SVG', static_svg: 'Static SVG', smil: 'SMIL SVG', css_svg: 'CSS-keyframe SVG', static_html: 'Static HTML', animated_html: 'Animated HTML', multi_frame: 'Multi-frame HTML/SVG loop', mixed: 'Random from all profiles' },
+  entries: (items) => Object.entries(items).map(([key, label]) => '<option value="' + key + '">' + esc(label) + '</option>').join(''),
   agentOptions: () => Object.entries(Audit.agents).map(([k, name]) => `<option value="${k}">${name}</option>`).join(''),
   options: (n, off = false) => (off ? '<option value="0">Off</option>' : '') + Array.from({ length: n }, (_, i) => `<option>${i + 1}</option>`).join(''),
   form(auto) {
@@ -20,7 +25,10 @@ const Audit = {
       <summary>${auto ? 'Scheduled plan' : 'Audit options'}<span></span></summary>
       <div class="db-options">
         <label>User-Agent<select class="limit-select" data-field="agent">${Audit.agentOptions()}</select></label>
-        <p>Only the header changes. Exo sends the requests directly.</p>
+        <p>The preset changes the header for direct HTTP. Local clients supply their own User-Agent.</p>
+        <label>Execution<select class="limit-select" data-field="execution">${Audit.entries(Audit.executions)}</select></label>
+        <div><button type="button" class="btn btn-sm" data-launchers>Detect local clients</button><small role="status" data-launcher-status></small></div>
+        <p>Headless clients run with temporary profiles through Exo's local bridge. Codex needs Responses; Claude Code needs Messages. Native counters, tools and thinking checks are unavailable through these two harnesses. Their added instructions differ from the fingerprint bank: confirm apparent identity differences with Direct HTTP.</p>
         <label>Skip fingerprinting<input type="checkbox" data-field="only"></label>
         <div class="db-policy">
           <label>Fingerprint rounds<select class="limit-select" data-field="rounds">${Audit.options(10)}</select></label>
@@ -34,13 +42,18 @@ const Audit = {
         <h4>Extra checks · passes per model</h4>
         <p>These use quota. They never vote on identity.</p>
         ${Audit.sections.map(([key, label, hint]) => `<label><span>${label}<small>${hint}</small></span><select class="limit-select" data-field="${key}">${Audit.options(5, true)}</select></label>`).join('')}
+        <label>Tokenizer bank<select class="limit-select" data-field="classify"><option value="0">Off</option>${[4,8,12,16,20].map((n) => '<option value="' + n + '">Up to ' + n + ' probes + 2 controls</option>').join('')}</select></label>
+        <p>Opt-in download of Dubias's pinned classification bank. Matching tokenization does not establish exact model identity.</p>
+        <label>Pelican profile<select class="limit-select" data-field="pelican_profile">${Audit.entries(Audit.profiles)}</select></label>
+        <label>Public Pelican references per gallery<select class="limit-select" data-field="references">${Audit.options(5, true)}</select></label>
+        <p>Opt-in access to PelicanBenchmark queries the model label, without prompts or API keys. Stores fingerprints and source links; drawings stay local and are never uploaded.</p>
         <p role="status" class="db-estimate"></p>
         ${auto ? '<p id="auPending" hidden>Unsaved changes. Automatic audits still use the saved plan.</p>' : ''}
         <div class="db-actions"><button type="button" class="btn btn-sm" data-reset>Reset plan</button>${auto ? '<button type="button" class="btn btn-sm btn-accent" id="auSave">Save plan</button>' : ''}</div>
       </div></details>`;
   },
   count(p) {
-    return Audit.sections.reduce((n, [k, , , cost]) => n + (p?.[k] || 0) * cost, 0);
+    return Audit.sections.reduce((n, [k, , , cost]) => n + (p?.[k] || 0) * cost, 0) + (p?.classify ? p.classify + 2 : 0);
   },
   estimate({ audit, rounds = 1, prompts = 3 }, models = 1) {
     const extra = Audit.count(audit), first = audit?.only ? 0 : rounds * prompts;
@@ -52,6 +65,8 @@ const Audit = {
   },
   normalized(plan) {
     const p = { ...Audit.defaults, ...plan.audit };
+    if (!p.pelican) p.references = 0;
+    if (['codex', 'claude'].includes(p.execution)) for (const key of ['tools', 'tokenizer', 'thinking', 'classify']) p[key] = 0;
     if (p.only || plan.prompts < 3 || p.extend_to <= plan.rounds) p.extend_to = 0;
     return p;
   },
@@ -64,6 +79,7 @@ const Audit = {
       const k = field.dataset.field;
       if (field.type === 'checkbox') field.checked = p[k];
       else if (document.activeElement !== field || field.tagName === 'SELECT') field.value = String(k === 'rounds' ? rounds : p[k]);
+      field.disabled = (k === 'agent' && p.execution !== 'direct') || (k === 'references' && !p.pelican) || (['codex', 'claude'].includes(p.execution) && ['tools', 'tokenizer', 'thinking', 'classify'].includes(k));
       if (k === 'extend_to') [...field.options].forEach((opt) => { opt.disabled = +opt.value > 0 && +opt.value <= rounds; });
       if (field.closest('.db-policy')) field.disabled = short || p.only || (k === 'trigger' && !p.extend_to) || (k === 'extend_to' && rounds === 10);
     });
@@ -71,6 +87,8 @@ const Audit = {
       !short && !p.only && `${p.threshold}%`, p.extend_to && `extend to ${p.extend_to}`, extra && `+${extra}`];
     setText(el.querySelector('summary span'), options.filter(Boolean).join(' · '));
     setText(el.querySelector('.db-estimate'), Audit.estimate({ ...plan, audit: p }));
+    if (p.references) el.querySelector('.db-estimate').textContent += ' Plus up to ' + (p.pelican_profile === 'mixed' ? 24 : 12) + ' public gallery GETs per model (no provider quota).';
+    if (p.classify) el.querySelector('.db-estimate').textContent += ' First use may download one public tokenizer bank.';
     if (!auto) byId('dbPace').hidden = p.only;
     else {
       byId('auPending').hidden = !Audit.draft;
@@ -91,7 +109,7 @@ const Audit = {
       if (!field.checkValidity()) { field.reportValidity(); return; }
       const plan = auto ? Audit.draft || Dubias.plan() : Pace.of(Dubias.pid);
       const p = Audit.normalized(plan);
-      if (k !== 'rounds') p[k] = k === 'only' ? field.checked : k === 'agent' ? field.value : Number(field.value);
+      if (k !== 'rounds') p[k] = field.type === 'checkbox' ? field.checked : ['agent', 'execution', 'pelican_profile'].includes(k) ? field.value : Number(field.value);
       apply(k === 'rounds' ? Number(field.value) : plan.rounds || 1, p);
     });
     el.querySelector('[data-reset]').onclick = () => {
@@ -99,15 +117,45 @@ const Audit = {
       if (auto) apply(1, Audit.defaults);
       else Pace.set({ rounds: 1, prompts: 3, audit: undefined, one_by_one: false });
     };
+    el.querySelector('[data-launchers]').onclick = async (event) => {
+      const button = event.currentTarget, status = el.querySelector('[data-launcher-status]');
+      button.disabled = true; status.textContent = 'Checking installed clients…';
+      try {
+        const response = await getJson('/_api/dubias/launchers');
+        status.textContent = (response.items || []).map((item) => (Audit.executions[item.execution] || item.execution) + ': ' + (item.available ? item.version || 'available' : 'unavailable')).join(' · ') || 'No clients detected.';
+      } catch { status.textContent = 'Client detection could not complete.'; }
+      finally { button.disabled = false; }
+    };
     if (auto) byId('auSave').onclick = () => { if (Audit.draft && Audit.valid(el)) save(Audit.draft); };
   },
   valid(el) {
     return [...el.querySelectorAll('input')].every((f) => f.reportValidity());
   },
+  link(url, label) {
+    try {
+      const u = new URL(url);
+      if (u.protocol === 'https:' && !u.username && !u.password && !u.port && ['pelicanbenchmark.com', 'works.pelicanbenchmark.com', 'www.nobelprize.org'].includes(u.hostname)) return '<a href="' + esc(u.href) + '" target="_blank" rel="noopener noreferrer">' + esc(label) + '</a>';
+    } catch { /* Old or malformed provenance is plain text. */ }
+    return esc(label);
+  },
+  details(c) {
+    const out = [], t = c.tokenizer_classification;
+    if (t) {
+      out.push('<small>Bank ' + esc(t.generated_at) + ' · ' + Number(t.archived_tokenizers) + ' tokenizers / ' + Number(t.available_classes) + ' classes / ' + Number(t.available_probes) + ' probes · revision ' + esc((t.revision || '').slice(0, 12)) + ' · SHA-256 ' + esc((t.bank_sha256 || '').slice(0, 12)) + '</small>');
+      out.push('<small>Baseline ' + Number(t.baseline) + ' → ' + (t.baseline_last == null ? 'not repeated' : Number(t.baseline_last)) + (t.baseline_drift ? ' (drift)' : '') + ' · Claim: ' + esc(t.claim?.status || 'unmapped') + '. Tokenizer lineage is not model identity.</small>');
+      out.push('<small>' + (t.classes || []).slice(0, 5).map((x) => esc(x.id) + ': exact ' + (100 * x.exact).toFixed(1) + '%, related ' + (100 * x.related).toFixed(1) + '%').join(' · ') + '</small>');
+      out.push('<small>Probe deltas: ' + (t.samples || []).map((x) => esc(x.probe) + ' ' + Number(x.delta)).join(', ') + '</small>');
+    }
+    if (c.knowledge) out.push('<small>' + (c.knowledge.answers || []).map((x) => Audit.link(x.source, x.year + ' ' + x.category) + ': ' + esc(x.state)).join(' · ') + '</small>');
+    for (const r of c.references || []) {
+      out.push('<small>Public reference: ' + Audit.link(r.result, r.model) + ' · ' + Audit.link(r.source, 'source') + ' · fetched ' + esc(r.fetched) + ' · ' + (r.exact ? esc(r.exact) + ' repeated' : r.similarity == null ? 'insufficient shared geometry' : (100 * r.similarity).toFixed(1) + '% component overlap') + '. Contributor attribution; review only.</small>');
+    }
+    return out.join('');
+  },
   report(r) {
     if (!r.audit) return '';
     const p = r.audit, rows = r.checks || [];
-    const policy = [r.kind !== 'paste' && `User-Agent: ${Audit.agents[p.agent] || 'Provider default'}`,
+    const policy = [r.kind !== 'paste' && ('Execution: ' + (Audit.executions[p.execution] || 'Direct HTTP')), r.kind !== 'paste' && ('User-Agent: ' + (p.execution && p.execution !== 'direct' ? 'local client' : Audit.agents[p.agent] || 'Provider default')),
       !p.only && `Score ≥ ${p.threshold}%`, r.planned_rounds > 1 && `Agreement ≥ ${p.agreement}%`,
       p.extend_to && (r.planned_rounds > r.initial_rounds ? `Extended from ${r.initial_rounds} to ${r.planned_rounds} rounds` : 'Not extended')];
     const banner = `<p class="db-help">${esc(policy.filter(Boolean).join(' · '))}</p>`;
@@ -121,13 +169,14 @@ const Audit = {
       const summary = [...new Set(checks.map((c) => c.state))].map((state) => `${checks.filter((c) => c.state === state).length} ${state}`).join(', ');
       const attention = checks.some((c) => !['pass', 'observed'].includes(c.state));
       return `<details class="rs-round"${attention || groups.size === 1 ? ' open' : ''}><summary>${esc(name)} · ${esc(summary)}</summary><ol>${checks.map((c) => {
-        const evidence = [c.protocol, c.reported, c.finish, `${c.requests} request(s)`, `${c.ms} ms`];
+        const evidence = [c.execution, c.protocol, c.reported, c.finish, `${c.requests} request(s)`, `${c.ms} ms`];
         if (c.choice_history?.length) evidence.push('Top choices in retained history: ' + c.choice_history.join(', '));
         if (c.artwork) {
-          evidence.push(c.artwork.marker);
-          for (const key of ['raw', 'geometry', 'paths']) if (c.artwork[key]) evidence.push(`${key}: ${c.artwork[key].slice(0, 12)}`);
+          const retained = c.artwork.components?.length || 0, total = c.artwork.components_total || retained;
+          evidence.push(c.artwork.marker, 'Profile: ' + (Audit.profiles[c.artwork.profile] || 'SVG'), 'Primitives: ' + Object.entries(c.artwork.primitives || {}).map(([k,v]) => k + ' ' + v).join(', '), 'Distinct components: ' + total + (total > retained ? ' (' + retained + ' retained)' : ''));
+          for (const key of ['raw', 'geometry', 'paths', 'structure']) if (c.artwork[key]) evidence.push(`${key}: ${c.artwork[key].slice(0, 12)}`);
         }
-        return `<li><b>${Number(c.pass)}</b><span>${esc(c.state)} · ${esc(c.note)}<small>${esc(evidence.filter(Boolean).join(' · '))}</small></span></li>`;
+        return `<li><b>${Number(c.pass)}</b><span>${esc(c.state)} · ${esc(c.note)}<small>${esc(evidence.filter(Boolean).join(' · '))}</small>${Audit.details(c)}</span></li>`;
       }).join('')}</ol></details>`;
     };
     return `${banner}<section class="rs-evidence"><h4>Capability checks · separate from fingerprinting</h4>${[...groups].map(group).join('')}</section>`;

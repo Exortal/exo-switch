@@ -55,6 +55,7 @@ const Contest = {
       : '<p class="db-help">Choose a local provider or add a provider with a key on the Providers page first.</p>');
   },
   attach() {
+    byId('dbAskExecution').onchange = () => { byId('dbAskAgent').disabled = byId('dbAskExecution').value !== 'direct'; };
     const box = byId('dbSides');
     box.addEventListener('change', (e) => {
       const { side, set } = e.target.dataset, { value } = e.target;
@@ -88,7 +89,7 @@ const Contest = {
     }
     const [first, ...against] = Contest.sides;
     if (!first?.model || against.some((s) => !s.model)) { toast('Pick a model for every provider first'); return; }
-    const d = await post('/_api/dubias/ask', { ...first, prompt, effort: byId('dbEffort').value, agent: byId('dbAskAgent').value, against });
+    const d = await post('/_api/dubias/ask', { ...first, prompt, effort: byId('dbEffort').value, agent: byId('dbAskAgent').value, execution: byId('dbAskExecution').value, against });
     if (!d.ok) { toast(d.message); return; }
     // A very quick failure can arrive before this answer does.
     if (Dubias.data.history.some((r) => r.id === d.record.id)) return;

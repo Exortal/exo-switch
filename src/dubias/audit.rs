@@ -6,6 +6,7 @@ use crate::config::ProxyConfig;
 use crate::wire::gemini;
 use serde_json::Value;
 
+mod classify;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -29,6 +30,13 @@ pub(super) struct Observation {
     choice_history: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     artwork: Option<pelican::Print>,
+    execution: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokenizer_classification: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    knowledge: Option<knowledge::Report>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    references: Vec<pelican::references::Reference>,
 }
 
 impl Observation {
@@ -54,6 +62,8 @@ enum Check {
     Battery,
     Choice,
     Shape,
+    Classify,
+    Knowledge,
 }
 
 impl Check {
@@ -62,12 +72,14 @@ impl Check {
             Self::Tools => "Forced tool + result",
             Self::Tokenizer => "Input token counts",
             Self::Thinking => "Thinking signals",
-            Self::Pelican => "Pelican SVG",
+            Self::Pelican => "Pelican artwork",
             Self::Name => "Self-identification",
             Self::Cutoff => "Training cutoff",
             Self::Battery => "Five short tasks",
             Self::Choice => "Word choice",
             Self::Shape => "JSON response shape",
+            Self::Classify => "Tokenizer classification",
+            Self::Knowledge => "Dated knowledge",
         }
     }
 }
@@ -80,6 +92,9 @@ struct Session<'a> {
     stop: &'a watch::Receiver<u64>,
     api: Api,
     agent: Agent,
+    plan: AuditPlan,
+    references:
+        HashMap<bool, std::result::Result<Vec<pelican::references::Reference>, &'static str>>,
     requests: usize,
 }
 
@@ -89,11 +104,13 @@ enum Problem {
     Http(u16),
     Invalid(&'static str),
     Transport,
+    Unsupported(&'static str),
 }
 
 impl Problem {
     fn describe(&self) -> (&'static str, String) {
         match self {
+            Self::Unsupported(message) => ("unsupported", (*message).into()),
             Self::Http(n @ (404 | 405 | 501)) => {
                 ("unsupported", format!("HTTP {n}: endpoint unavailable."))
             }
@@ -116,6 +133,17 @@ impl Problem {
 
 type Result<T> = std::result::Result<T, Problem>;
 
+impl From<launchers::Error> for Problem {
+    fn from(error: launchers::Error) -> Self {
+        match error {
+            launchers::Error::Http(n) => Self::Http(n),
+            launchers::Error::Invalid(message) => Self::Invalid(message),
+            launchers::Error::Transport => Self::Transport,
+            launchers::Error::Unavailable(message) => Self::Unsupported(message),
+        }
+    }
+}
+
 pub(super) async fn run(
     state: &AppState,
     cfg: &ProxyConfig,
@@ -131,22 +159,30 @@ pub(super) async fn run(
         stop,
         auto: r.auto,
         agent: plan.agent,
+        plan,
+        references: HashMap::new(),
         requests: 0,
         target: Target {
             pid: r.pid.clone(),
             model: r.model.clone(),
         },
-        api: styles(&r.pid, entry, &r.model)[0],
+        api: match plan.execution {
+            plan::Execution::Codex => Api::Responses,
+            plan::Execution::Claude => Api::Messages,
+            _ => styles(&r.pid, entry, &r.model)[0],
+        },
     };
     let checks = [
         (Tools, plan.tools),
         (Tokenizer, plan.tokenizer),
+        (Classify, u8::from(plan.classify > 0)),
         (Thinking, plan.thinking),
         (Name, plan.extended),
         (Cutoff, plan.extended),
         (Battery, plan.extended),
         (Choice, plan.extended),
         (Shape, plan.extended),
+        (Knowledge, plan.knowledge),
         (Pelican, plan.pelican),
     ];
     'suite: for (kind, count) in checks {
@@ -161,16 +197,30 @@ pub(super) async fn run(
                 name: kind.label().into(),
                 pass,
                 protocol: session.api.label().into(),
+                execution: plan.execution.label().into(),
                 ..Default::default()
             };
             let began = Instant::now();
             let before = session.requests;
-            let outcome = match kind {
-                Tools => session.tools(&mut row).await,
-                Tokenizer => session.tokenizer(&mut row).await,
-                Thinking => session.thinking(&mut row).await,
-                Pelican => session.drawing(&mut row).await,
-                _ => session.extended(kind, &mut row).await,
+            let native = !plan.execution.harness()
+                || !matches!(kind, Tools | Tokenizer | Thinking | Classify);
+            let compatible = styles(&r.pid, entry, &r.model).contains(&session.api);
+            let outcome = if !compatible {
+                Err(Problem::Unsupported(
+                    "Selected harness requires a compatible native provider API.",
+                ))
+            } else if !native {
+                Err(Problem::Unsupported("This check requires native protocol controls and counters unavailable through the selected harness."))
+            } else {
+                match kind {
+                    Tools => session.tools(&mut row).await,
+                    Tokenizer => session.tokenizer(&mut row).await,
+                    Thinking => session.thinking(&mut row).await,
+                    Pelican => session.drawing(&mut row).await,
+                    Classify => session.classify(&mut row).await,
+                    Knowledge => session.knowledge(&mut row).await,
+                    _ => session.extended(kind, &mut row).await,
+                }
             };
             let halt = outcome.as_ref().is_err_and(Problem::halt);
             if let Err(e) = outcome {
@@ -204,10 +254,13 @@ fn compare_history(r: &mut Record, history: &[Record]) {
             old.pid == r.pid && old.model == r.model && old.endpoint_hash == r.endpoint_hash
         })
         .collect::<Vec<_>>();
-    let agent = r.audit.unwrap_or_default().agent;
+    let plan = r.audit.unwrap_or_default();
     let comparable = earlier
         .iter()
-        .filter(|old| old.audit.unwrap_or_default().agent == agent)
+        .filter(|old| {
+            let other = old.audit.unwrap_or_default();
+            other.agent == plan.agent && other.execution == plan.execution
+        })
         .flat_map(|old| &old.checks);
     let freq = choice_counts(r, comparable.clone());
     let mut freq = freq.into_iter().collect::<Vec<_>>();
@@ -234,11 +287,14 @@ fn compare_history(r: &mut Record, history: &[Record]) {
             }
         }
     }
-    let earlier = earlier.into_iter().flat_map(|old| &old.checks);
-    for art in earlier
+    let artworks = earlier
+        .into_iter()
+        .flat_map(|old| &old.checks)
         .chain(&r.checks)
         .filter_map(|row| row.artwork.as_ref())
-    {
+        .cloned()
+        .collect::<Vec<_>>();
+    for art in artworks.iter() {
         for key in art.keys() {
             *counts.entry(key.into()).or_default() += 1;
         }
@@ -251,6 +307,15 @@ fn compare_history(r: &mut Record, history: &[Record]) {
             row.state = "attention".into();
             row.note
                 .push_str(&format!(" {reason} repeated. Check for template reuse."));
+        } else if let Some(score) = artworks
+            .iter()
+            .filter(|old| old.raw != art.raw)
+            .filter_map(|old| art.overlap(old))
+            .filter(|n| *n >= 0.8)
+            .max_by(f64::total_cmp)
+        {
+            row.state = "attention".into();
+            row.note.push_str(&format!(" {:.0}% shared scene components in retained history. Review for template reuse; similarity is not proof.", score * 100.));
         }
     }
 }
@@ -314,6 +379,22 @@ impl Session<'_> {
         };
         let mut headers = crate::probe::relay_headers(entry, &url, key, false);
         self.agent.apply(self.api, &mut headers);
+        if self.plan.execution != plan::Execution::Direct {
+            let prompt = body["messages"][0]["content"]
+                .as_str()
+                .or_else(|| body["input"][0]["content"].as_str())
+                .or_else(|| body["contents"][0]["parts"][0]["text"].as_str())
+                .unwrap_or("");
+            let mut stop = self.stop.clone();
+            self.requests += 1;
+            let result = tokio::select! { biased; _ = stop.changed() => return Err(Problem::Stop), result = launchers::send(launchers::Request { execution: self.plan.execution, client: &self.state.client, url, headers, api: self.api, body: body.clone(), prompt, count }) => result.map_err(Problem::from) }?;
+            if looks_sensitive(&result.1.reported, entry)
+                || looks_sensitive(&result.1.finish, entry)
+            {
+                return Err(Problem::Invalid("Unexpected sensitive metadata omitted."));
+            }
+            return Ok(result);
+        }
         self.requests += 1;
         let mut stop = self.stop.clone();
         let work = async {
@@ -467,17 +548,53 @@ impl Session<'_> {
     }
 
     async fn drawing(&mut self, row: &mut Observation) -> Result<()> {
-        let challenge = pelican::Challenge::new();
-        let body = self.body(&challenge.prompt(), 4096);
+        let challenge = pelican::Challenge::with_profile(self.plan.pelican_profile);
+        let body = self.body(&challenge.prompt(), 8192);
         let (_, text) = self.visible(&body, row).await?;
         let art = challenge.read(&text).ok_or(Problem::Invalid(
-            "Expected one bounded, self-contained SVG.",
+            "Expected a bounded, self-contained document matching the selected Pelican profile.",
         ))?;
         row.set(
             if art.passed() { "pass" } else { "attention" },
             art.description(),
         );
+        if self.plan.references > 0 {
+            let html = art.profile().html();
+            if !self.references.contains_key(&html) {
+                let mut stop = self.stop.clone();
+                let fetched = tokio::select! { biased; _ = stop.changed() => return Err(Problem::Stop), result = tokio::time::timeout(Duration::from_secs(60), pelican::references::fetch(&self.target.model, art.profile(), self.plan.references)) => result.unwrap_or(Err("Gallery retrieval timed out")) };
+                self.references.insert(html, fetched);
+            }
+            match &self.references[&html] {
+                Ok(refs) => {
+                    row.references = refs.iter().map(|r| r.compare(&art)).collect();
+                    let similar = row
+                        .references
+                        .iter()
+                        .any(|r| r.exact.is_some() || r.similarity.is_some_and(|n| n >= 0.8));
+                    if similar {
+                        row.state = "attention".into();
+                    }
+                    row.note.push_str(&format!(" Compared {} public reference(s). Contributor labels and similarity require review.", refs.len()));
+                }
+                Err(error) => row
+                    .note
+                    .push_str(&format!(" Reference comparison unavailable: {error}.")),
+            }
+        }
         row.artwork = Some(art);
+        Ok(())
+    }
+
+    async fn knowledge(&mut self, row: &mut Observation) -> Result<()> {
+        let challenge = knowledge::Challenge::new(row.pass);
+        let body = self.body(&challenge.prompt(), 512);
+        let (_, text) = self.visible(&body, row).await?;
+        let report = challenge.score(&text).ok_or(Problem::Invalid(
+            "Expected one JSON object with the dated question IDs and short answers.",
+        ))?;
+        row.set("observed", report.description());
+        row.knowledge = Some(report);
         Ok(())
     }
 
@@ -564,7 +681,7 @@ impl Session<'_> {
     }
 }
 
-fn looks_sensitive(text: &str, entry: &ProviderEntry) -> bool {
+pub(super) fn looks_sensitive(text: &str, entry: &ProviderEntry) -> bool {
     text.starts_with("sk-")
         || entry
             .keys

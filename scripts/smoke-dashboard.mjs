@@ -28,6 +28,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/_api/balances') { balanceReads++; return json({ok:true, checking:false, items:balances}); }
       if (p === '/_api/balance/mock') return json({ok:true, status:'ok', display:'4% left', detail:'', low:true, checked_at:1800000000, plan:'<i>Pro</i>', amounts:[], windows:[{name:'5 hours', left:4, resets_at:Math.floor(Date.now()/1000)+5400}, {name:'<b>Week</b>', left:60, resets_at:null}]});
       if (p === '/_api/app-settings') return json({apps:[{id:'opencode', name:'OpenCode', connected:true, steps:2, last:null, problem:null, models:['exo/mock@low/local-model']}]});
+      if (p === '/_api/dubias/launchers') return json({ok:true,items:[{execution:'curl',available:true,version:'fixture curl'},{execution:'claude',available:false,version:''}]});
       if (p === '/_api/dubias') return json({engine:{state:'ready',count:2,models:[],built_at:'2026-12-01'}, run:null, ask:null, queue:[], history:[], in_use:null});
       if (p === '/_api/notices') return json({notices:[]});
       if (p === '/_api/cc-switch/status') return json({ok:true, found:true, readable:true, provider_count:2});
@@ -354,7 +355,7 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await evaluate("byId('dbRun').click()");
   const manual = await sent('/_api/dubias/run',4);
   assert.equal(manual.rounds,2);
-  assert.deepEqual(manual.audit,{threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',only:false,tools:2,tokenizer:1,thinking:1,extended:1,pelican:2});
+  assert.deepEqual(manual.audit,{threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',execution:'direct',pelican_profile:'legacy',references:0,classify:0,knowledge:0,only:false,tools:2,tokenizer:1,thinking:1,extended:1,pelican:2});
   assert.match(await evaluate("byId('dbCost').textContent"),/6 fingerprint prompts .*up to 12.*15 extra requests.*27 planned/);
   assert.equal(await evaluate("byId('auPlan').querySelector('[data-field=extend_to]').value"),'0');
   await setAudit('auPlan','tools',1);
@@ -366,6 +367,18 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   assert.equal(schedule.audit.extend_to,0);
   assert.equal(schedule.audit.threshold,90);
   assert.equal(schedule.audit.tools,1);
+  await setAudit('dbPlan','execution','claude');
+  assert.deepEqual(await evaluate("['tools','tokenizer','thinking','classify'].map(k=>byId('dbPlan').querySelector('[data-field='+k+']').disabled)"),[true,true,true,true]);
+  assert.equal(await evaluate("Pace.of(Dubias.pid).audit.tools"),0);
+  await setAudit('dbPlan','execution','direct');
+  await setAudit('dbPlan','knowledge',1);
+  await setAudit('dbPlan','classify',8);
+  await setAudit('dbPlan','pelican_profile','mixed');
+  await setAudit('dbPlan','references',2);
+  assert.match(await evaluate("byId('dbPlan').querySelector('.db-estimate').textContent"),/24 public gallery GETs/);
+  await evaluate("byId('dbPlan').querySelector('[data-launchers]').click()");
+  await until("byId('dbPlan').querySelector('[data-launcher-status]').textContent.includes('fixture curl')");
+  assert.equal(await evaluate("Audit.normalized({audit:{references:3,pelican:0}}).references"),0);
   await setAudit('dbPlan','only',true);
   await evaluate("byId('dbRun').click()");
   assert.equal((await sent('/_api/dubias/run',5)).audit.extend_to,0);
@@ -373,6 +386,7 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await evaluate("Dubias.onEvent('dubias_done',{id:3,kind:'verify',model:'m',provider:'mock',pid:'mock',verdict:'audit',audit:{only:true,agent:'curl'},checks:[{name:'Forced tool call',pass:1,state:'attention',note:'<b>bad</b>',reported:'<i>x</i>',requests:2,ms:5}],note:'No vote'})");
   assert.deepEqual(await evaluate("[document.querySelector('.rs strong').textContent,document.querySelectorAll('.rs-round span b,.rs-round small i,.rs-thumb').length]"),['Capability audit',0]);
   assert.match(await evaluate("document.querySelector('.rs-round').textContent"),/attention.*<b>bad<\/b>.*2 request/);
+  assert.deepEqual(await evaluate("(()=>{const e=document.createElement('div');e.innerHTML=Audit.details({tokenizer_classification:{generated_at:'<b>x</b>',revision:'abc',bank_sha256:'def',classes:[{id:'<i>x</i>',exact:0.9,related:0.1}],samples:[{probe:'<b>p</b>',delta:7}]},knowledge:{answers:[{year:2025,category:'<b>x</b>',state:'correct',source:'javascript:alert(1)'}]},references:[{model:'<i>x</i>',source:'https://evil.test',result:'https://pelicanbenchmark.com/results/fixture',fetched:'now',similarity:0.9}]});return [e.querySelectorAll('b,i,script').length,e.querySelectorAll('a').length,e.textContent.includes('90.0% component overlap')]})()"),[0,1,true]);
   await evaluate("byId('dbPlan').querySelector('[data-reset]').click();byId('dbPlan').open=false;byId('auPlan').open=false");
   assert.equal(await evaluate("byId('dbPace').hidden"),false);
   assert.deepEqual(await evaluate("(()=>{const e=Dubias.data.engine;e.models=[{id:'gpt-6-astra'},{id:'gpt-6.2-sol'}];const names=['gpt-6.1-sol','openai/gpt-6-astra','gpt-6.2-sol','gpt-6.2-sol-mini'].map(Dubias.referenceLabel);e.models=[];return names})()"),['shared','shared','','no fingerprint']);
@@ -387,8 +401,11 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   assert.deepEqual(await evaluate("[document.querySelectorAll('#dbSides b b, #dbSides i').length, document.activeElement.getAttribute('aria-label'), document.querySelector('[data-side=\"1\"] option:checked').textContent]"),[0,'Model 2','<b>Second</b> (official)']);
   await evaluate("for(let i=0;i<9;i++)document.querySelector('[data-add]').click()");
   assert.deepEqual(await evaluate("[Contest.sides.length, document.querySelector('[data-add]').disabled]"),[6,true]);
+  await evaluate("byId('dbAskExecution').value='curl';byId('dbAskExecution').dispatchEvent(new Event('change'))");
+  assert.equal(await evaluate("byId('dbAskAgent').disabled"),true);
   await evaluate("for(let i=0;i<3;i++)document.querySelector('[data-drop=\"3\"]').click();byId('dbPrompt').value='Draw';byId('dbSend').click()");
   await until("document.querySelectorAll('.rs-duo > div').length === 3");
+  assert.equal(last('/_api/dubias/ask').execution,'curl');
   assert.deepEqual(last('/_api/dubias/ask').against,[{pid:'other',model:'x"<i>'},{pid:'mock',model:'local-model'}]);
   await evaluate("[0,1,2].forEach((side)=>Dubias.onEvent('dubias_text',{id:5,side,text:'<svg viewBox=\"0 0 9 9\"><circle r=\"'+(side+1)+'\"/></svg>',thinking:''}));Dubias.onEvent('dubias_text',{id:5,side:9,text:'late',thinking:''})");
   await until("[0,1,2].every((n)=>document.querySelector('#rsStage'+n+' iframe')?.contentDocument?.querySelector('circle')?.getAttribute('r')===String(n+1))");

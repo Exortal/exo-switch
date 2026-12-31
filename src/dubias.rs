@@ -32,8 +32,11 @@ mod audit;
 mod evidence;
 #[cfg(test)]
 mod holdout;
+mod knowledge;
+mod launchers;
 mod pelican;
 mod plan;
+mod tokenizer;
 use evidence::{summarize, Round};
 use plan::{Agent, AuditPlan};
 
@@ -447,6 +450,7 @@ struct Extra {
     details: bool,
     effort: String,
     agent: Agent,
+    execution: plan::Execution,
 }
 
 // A provider can be edited in place to point to a different service.
@@ -529,11 +533,27 @@ async fn ask(
     mut on_text: impl FnMut(&Reply) + Send,
 ) -> Result<Reply, String> {
     let Question { entry, model, .. } = question;
+    if extra.execution.harness() {
+        let api = if extra.execution == plan::Execution::Codex {
+            Api::Responses
+        } else {
+            Api::Messages
+        };
+        let configured = styles(pid, entry, model);
+        if !configured.contains(&api) {
+            return Err("Selected headless harness requires its native API. Choose a compatible provider protocol.".into());
+        }
+    }
     let Some(key) = entry.relay_key() else {
         return Err("This provider needs a valid address and API key.".into());
     };
     let mut why = String::new();
     for api in styles(pid, entry, model) {
+        if extra.execution == plan::Execution::Codex && api != Api::Responses
+            || extra.execution == plan::Execution::Claude && api != Api::Messages
+        {
+            continue;
+        }
         let mut got = ask_as(
             state,
             api,
@@ -553,6 +573,7 @@ async fn ask(
                 key,
                 &Extra {
                     agent: extra.agent,
+                    execution: extra.execution,
                     ..Default::default()
                 },
                 stop.clone(),
@@ -654,12 +675,45 @@ async fn ask_as(
         }
     }
     let url = if api == Api::Gemini {
-        crate::wire::gemini::generate_url(&base, model, true)
+        crate::wire::gemini::generate_url(&base, model, extra.execution == plan::Execution::Direct)
     } else {
         format!("{base}/{path}")
     };
     let mut headers = crate::probe::relay_headers(entry, &url, key, true);
     extra.agent.apply(api, &mut headers);
+    if extra.execution != plan::Execution::Direct {
+        if api == Api::Responses {
+            body["max_output_tokens"] = json!(max);
+        }
+        if api == Api::Chat {
+            body["max_completion_tokens"] = json!(max);
+        }
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        let work = launchers::send(launchers::Request {
+            execution: extra.execution,
+            client: &state.client,
+            url,
+            headers,
+            api,
+            body,
+            prompt,
+            count: false,
+        });
+        let (_, mut reply) = tokio::select! { biased; _ = stop.changed() => return Err(Fail::Stopped), result = work => result.map_err(|e| Fail::Final(e.to_string()))? };
+        if audit::looks_sensitive(&reply.reported, entry)
+            || audit::looks_sensitive(&reply.finish, entry)
+        {
+            return Err(Fail::Final("Unexpected sensitive metadata omitted.".into()));
+        }
+        if let Err(reason) = reply.validate(false) {
+            reply.problem = Some(reason);
+        }
+        on_text(&reply);
+        return Ok(reply);
+    }
     let began = Instant::now();
     if stop.has_changed().unwrap_or(false) {
         return Err(Fail::Stopped);
@@ -1201,6 +1255,7 @@ async fn gather(
                 },
                 Extra {
                     agent: pace.audit.agent,
+                    execution: pace.audit.execution,
                     ..Default::default()
                 },
                 stop,
@@ -1425,6 +1480,7 @@ type App = State<Arc<AppState>>;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/_api/dubias", get(api_snapshot))
+        .route("/_api/dubias/launchers", get(launchers::available))
         .route("/_api/dubias/load", post(api_load))
         .route("/_api/dubias/run", post(api_run))
         .route("/_api/dubias/stop", post(api_stop))
@@ -1620,6 +1676,8 @@ struct AskReq {
     against: Vec<Target>,
     #[serde(default)]
     agent: Agent,
+    #[serde(default)]
+    execution: plan::Execution,
 }
 
 /// The model makers' own API addresses.
@@ -1660,6 +1718,7 @@ async fn answer(
         details: true,
         effort: r.effort.clone(),
         agent: r.audit.unwrap_or_default().agent,
+        execution: r.audit.unwrap_or_default().execution,
     };
     let question = Question {
         entry: &entry,
@@ -1759,6 +1818,7 @@ async fn api_ask(State(state): App, Json(req): Json<AskReq>) -> Json<Value> {
             kind: "ask".into(),
             audit: Some(AuditPlan {
                 agent: req.agent,
+                execution: req.execution,
                 ..Default::default()
             }),
             provider: resolve_provider_display_name(pid, Some(e)),

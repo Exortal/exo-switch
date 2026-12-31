@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased | Model-check evidence
+
+### New
+- Configure Dubias score/agreement thresholds, independent rounds, capability
+  passes and opt-in automatic extension without changing old schedule costs.
+- Select static SVG, SMIL, CSS-keyframe SVG, static or animated HTML with inline
+  SVG, three-frame loops, or mixed Pelican challenges. Reports include animation
+  bindings, primitive/frame diversity and exact/partial template-reuse evidence.
+- Optionally compare artwork fingerprints with bounded, fixed-origin public
+  PelicanBenchmark references. Save provenance, not source artwork; contributor
+  labels and similarity never establish model identity.
+- Run actual isolated Chromium, curl, Codex or Claude Code clients through a
+  one-request loopback bridge. Provider credentials stay in Exo. Missing clients
+  never silently fall back to HTTP, and original User-Agent presets remain
+  clearly labeled as header-only options.
+- Optionally classify differential input counts against Dubias's complete,
+  pinned tokenizer bank with adaptive probes, repeated controls and conservative
+  unknown-family handling. Tokenizer lineage does not identify model weights.
+- Add independently scored dated knowledge questions with older controls and
+  authoritative source links, separate from the reported training-cutoff probe.
+
+### Reliability
+- Exclude repeated fingerprint samples and keep protocol metadata separate from
+  identity votes. Preserve provider authentication/rate-limit errors through
+  headless clients and cancel owned processes and bridge work on Stop.
+- Keep the Windows test rig noninteractive, use disposable harness/browser
+  profiles, and close owned Chromium before smoke-profile cleanup.
+
+See [Model checks](docs/MODEL_CHECKS.md),
+[optional evidence and local execution](docs/DUBIAS_EXECUTION.md), and
+[tokenizer provenance and scoring](docs/DUBIAS_TOKENIZER.md) for limits and costs.
+
 ## v2.1.0 | 2026-12-29 | Many Providers, Balances & Safer Tool Calls
 
 This proposed release combines BrokenDecoder’s Alpha (A1), PR #15 and the changes on main since v2.0.4. Choose models from several providers for one app; apps with a single model slot keep a separate list in Exo. Cross-provider tool calls use the selected wire format.
