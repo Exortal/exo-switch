@@ -308,7 +308,7 @@ const Dubias = {
             <div class="db-models scroll" id="dbModels" role="group" aria-label="Models to test"></div>
             <div class="db-pace" id="dbPace"><div><span id="dbPaceN">Prompts per round</span><div class="ch-seg" role="group" aria-labelledby="dbPaceN">${[1, 2, 3].map((n) => `<button type="button" data-n="${n}">${n}</button>`).join('')}</div></div>
               <div><span id="dbRounds">Rounds</span><div class="ch-seg" role="group" aria-labelledby="dbRounds">${[1, 3, 5].map((n) => `<button type="button" data-rounds="${n}">${n}</button>`).join('')}</div></div>
-              <div><span id="dbPaceT">Send them</span><div class="ch-seg" role="group" aria-labelledby="dbPaceT"><button type="button" data-turns="0">Together</button><button type="button" data-turns="1">One by one</button></div></div><p id="dbPaceNote"></p></div>
+              <p id="dbPaceNote"></p></div>
             ${Audit.form(false)}
             <div class="db-go"><p id="dbCost" aria-live="polite"></p><button type="button" class="btn btn-accent" id="dbRun"></button></div>
           </div>

@@ -332,30 +332,32 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   state.providers.push(extra);
   await evaluate("fetchState()");
   await evaluate("switchView('dubias')");
-  await until("document.querySelectorAll('#dbPace [aria-pressed=true]').length === 3 && document.querySelector('#dbSides li')");
+  await until("document.querySelectorAll('#dbPace [aria-pressed=true]').length === 2 && document.querySelector('#dbSides li')");
   const last = (p) => posts.filter(x => x.p === p).at(-1).data;
   // A click returns before its request gets here.
   const sent = async (p, n) => { for (let i = 0; i < 100 && posts.filter(x => x.p === p).length < n; i++) await new Promise(r => setTimeout(r, 50)); return last(p); };
+  const AuditDefaults = {wrapper:0,behavior:0,wrapper_expected:0,wrapper_tolerance:16,weighted:false,weights:{tools:3,tokenizer:2,classify:3,thinking:1,extended:1,knowledge:2,pelican:1,wrapper:2,behavior:1},concurrency:0,rpm:0,threshold:90,agreement:51,extend_to:0,trigger:50,agent:'provider',execution:'direct',pelican_profile:'legacy',references:0,classify:0,knowledge:0,only:false,tools:0,tokenizer:0,thinking:0,extended:0,pelican:0};
+  const setAudit = (form, key, value) => evaluate("(()=>{const el=byId('"+form+"');el.open=true;const f=el.querySelector('[data-field="+key+"]');if(f.type==='checkbox')f.checked="+JSON.stringify(value)+";else f.value="+JSON.stringify(value)+";f.dispatchEvent(new Event('change',{bubbles:true}))})()");
   await evaluate("document.querySelector('#dbModels button').click();byId('dbRun').click()");
   assert.deepEqual(await sent('/_api/dubias/run', 1), {targets:[{pid:'mock',model:'local-model'}],prompts:3,rounds:1,one_by_one:false});
   await evaluate("document.querySelector('#dbPace [data-rounds=\"3\"]').click();byId('dbRun').click()");
   assert.equal((await sent('/_api/dubias/run', 2)).rounds, 3);
   assert.match(await evaluate("byId('dbCost').textContent"), /^Sends 9 short prompts, about 9,000 tokens/);
-  await evaluate("document.querySelector('#dbPace [data-turns=\"1\"]').click();document.querySelector('#dbPace [data-n=\"2\"]').click();byId('dbRun').click()");
-  assert.deepEqual(await sent('/_api/dubias/run', 3), {targets:[{pid:'mock',model:'local-model'}],prompts:2,rounds:1,one_by_one:true});
+  await setAudit('dbPlan','concurrency',1);
+  await evaluate("document.querySelector('#dbPace [data-n=\"2\"]').click();byId('dbRun').click()");
+  assert.deepEqual(await sent('/_api/dubias/run', 3), {targets:[{pid:'mock',model:'local-model'}],prompts:2,rounds:1,one_by_one:false,audit:{...AuditDefaults,concurrency:1}});
   assert.equal(await evaluate("document.querySelectorAll('#dbPace [data-rounds]:disabled').length"), 3);
   await evaluate("document.querySelector('#dbPace [data-n=\"1\"]').click()");
-  assert.match(await evaluate("byId('dbCost').textContent+byId('dbPaceNote').textContent"),/^Sends 1 short prompt, about 1,000 tokens.*no percentage/);
+  assert.match(await evaluate("byId('dbCost').textContent+byId('dbPaceNote').textContent"),/1 fingerprint prompts.*no percentage/);
   assert.equal(await evaluate("Pace.of('other').prompts"),3);
-  const setAudit = (form, key, value) => evaluate("(()=>{const el=byId('"+form+"');el.open=true;const f=el.querySelector('[data-field="+key+"]');if(f.type==='checkbox')f.checked="+JSON.stringify(value)+";else f.value="+JSON.stringify(value)+";f.dispatchEvent(new Event('change',{bubbles:true}))})()");
   await evaluate("document.querySelector('#dbPace [data-n=\"3\"]').click()");
-  for (const [key,value] of Object.entries({rounds:2,threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',tools:2,tokenizer:1,thinking:1,extended:1,pelican:2})) {
+  for (const [key,value] of Object.entries({concurrency:4,rpm:120,rounds:2,threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',tools:2,tokenizer:1,thinking:1,extended:1,pelican:2})) {
     await setAudit('dbPlan',key,value);
   }
   await evaluate("byId('dbRun').click()");
   const manual = await sent('/_api/dubias/run',4);
   assert.equal(manual.rounds,2);
-  assert.deepEqual(manual.audit,{threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',execution:'direct',pelican_profile:'legacy',references:0,classify:0,knowledge:0,only:false,tools:2,tokenizer:1,thinking:1,extended:1,pelican:2});
+  assert.deepEqual(manual.audit,{...AuditDefaults,concurrency:4,rpm:120,threshold:95,agreement:75,extend_to:4,trigger:60,agent:'curl',execution:'direct',pelican_profile:'legacy',references:0,classify:0,knowledge:0,only:false,tools:2,tokenizer:1,thinking:1,extended:1,pelican:2});
   assert.match(await evaluate("byId('dbCost').textContent"),/6 fingerprint prompts .*up to 12.*15 extra requests.*27 planned/);
   assert.equal(await evaluate("byId('auPlan').querySelector('[data-field=extend_to]').value"),'0');
   await setAudit('auPlan','tools',1);
@@ -367,6 +369,13 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   assert.equal(schedule.audit.extend_to,0);
   assert.equal(schedule.audit.threshold,90);
   assert.equal(schedule.audit.tools,1);
+  assert.equal(schedule.audit.concurrency,0);
+  assert.equal(schedule.audit.rpm,0);
+  assert.deepEqual(await evaluate("(()=>{Pace.all.legacy={one_by_one:true};const p=Pace.of('legacy');delete Pace.all.legacy;return [p.one_by_one,p.audit.concurrency]})()"),[false,1]);
+  assert.deepEqual(await evaluate("[byId('dbPlan').querySelector('[data-field=concurrency]').value,byId('dbPlan').querySelector('[data-field=rpm]').value]"),['4','120']);
+  await setAudit('dbPlan','rpm',6001);
+  assert.equal(await evaluate("Pace.of(Dubias.pid).audit.rpm"),120);
+  await setAudit('dbPlan','rpm',120);
   await setAudit('dbPlan','execution','claude');
   assert.deepEqual(await evaluate("['tools','tokenizer','thinking','classify'].map(k=>byId('dbPlan').querySelector('[data-field='+k+']').disabled)"),[true,true,true,true]);
   assert.equal(await evaluate("Pace.of(Dubias.pid).audit.tools"),0);
@@ -379,12 +388,20 @@ await withBrowser(async ({ send, evaluate, inPage, until, problems }) => {
   await evaluate("byId('dbPlan').querySelector('[data-launchers]').click()");
   await until("byId('dbPlan').querySelector('[data-launcher-status]').textContent.includes('fixture curl')");
   assert.equal(await evaluate("Audit.normalized({audit:{references:3,pelican:0}}).references"),0);
+  await setAudit('dbPlan','wrapper',1);
+  await setAudit('dbPlan','wrapper_expected',40);
+  await setAudit('dbPlan','behavior',1);
+  await setAudit('dbPlan','weighted',true);
+  await setAudit('dbPlan','weight_tools',5);
   await setAudit('dbPlan','only',true);
   await evaluate("byId('dbRun').click()");
-  assert.equal((await sent('/_api/dubias/run',5)).audit.extend_to,0);
+  const extraPlan = (await sent('/_api/dubias/run',5)).audit;
+  assert.equal(extraPlan.extend_to,0);
+  assert.deepEqual([extraPlan.wrapper,extraPlan.behavior,extraPlan.wrapper_expected,extraPlan.weighted,extraPlan.weights.tools],[1,1,40,true,5]);
   assert.equal(await evaluate("byId('dbPace').hidden"),true);
   await evaluate("Dubias.onEvent('dubias_done',{id:3,kind:'verify',model:'m',provider:'mock',pid:'mock',verdict:'audit',audit:{only:true,agent:'curl'},checks:[{name:'Forced tool call',pass:1,state:'attention',note:'<b>bad</b>',reported:'<i>x</i>',requests:2,ms:5}],note:'No vote'})");
   assert.deepEqual(await evaluate("[document.querySelector('.rs strong').textContent,document.querySelectorAll('.rs-round span b,.rs-round small i,.rs-thumb').length]"),['Capability audit',0]);
+  assert.deepEqual(await evaluate("(()=>{const el=document.createElement('div');el.innerHTML=Audit.report({audit:{},weighted:{observed:0.25,flagged:0,unobserved:0.75,categories:[{group:'<img src=x>',weight:3,observed:0,planned:1,flagged:0}]}});return [el.querySelectorAll('[data-weight-summary] li').length,el.querySelectorAll('img').length,el.textContent.includes('0/1 observed'),el.textContent.includes('75.0% unobserved')]})()"),[1,0,true,true]);
   assert.match(await evaluate("document.querySelector('.rs-round').textContent"),/attention.*<b>bad<\/b>.*2 request/);
   assert.deepEqual(await evaluate("(()=>{const e=document.createElement('div');e.innerHTML=Audit.details({tokenizer_classification:{generated_at:'<b>x</b>',revision:'abc',bank_sha256:'def',classes:[{id:'<i>x</i>',exact:0.9,related:0.1}],samples:[{probe:'<b>p</b>',delta:7}]},knowledge:{answers:[{year:2025,category:'<b>x</b>',state:'correct',source:'javascript:alert(1)'}]},references:[{model:'<i>x</i>',source:'https://evil.test',result:'https://pelicanbenchmark.com/results/fixture',fetched:'now',similarity:0.9}]});return [e.querySelectorAll('b,i,script').length,e.querySelectorAll('a').length,e.textContent.includes('90.0% component overlap')]})()"),[0,1,true]);
   await evaluate("byId('dbPlan').querySelector('[data-reset]').click();byId('dbPlan').open=false;byId('auPlan').open=false");

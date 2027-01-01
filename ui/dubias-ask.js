@@ -51,7 +51,7 @@ const Contest = {
         <select class="limit-select" data-side="${i}" data-set="pid" aria-label="Provider ${i + 1}">${Contest.usable().map((p) => option(p.id, p.name + (Dubias.official(p) ? ' (official)' : ''), p.id === s.pid)).join('')}</select>
         <select class="limit-select" data-side="${i}" data-set="model" aria-label="Model ${i + 1}">${models.map((m) => option(m, m, m === s.model)).join('') || '<option value="">No models listed yet</option>'}</select>
         <button type="button" class="btn btn-sm" data-drop="${i}" aria-label="Remove provider ${i + 1}"${n > 1 ? '' : ' disabled'}>Remove</button></li>`; }).join('')}</ol>
-      <div class="ds-foot"><button type="button" class="btn btn-sm" data-add="1"${n < Contest.MOST ? '' : ' disabled'}>Add a provider</button><p>${n > 1 ? `All ${n} get the same prompt at the same moment.` : 'Add more providers to compare them side by side.'}</p></div>`
+      <div class="ds-foot"><button type="button" class="btn btn-sm" data-add="1"${n < Contest.MOST ? '' : ' disabled'}>Add a provider</button><p>${n > 1 ? `All ${n} get the same prompt, within each provider request budget.` : 'Add more providers to compare them side by side.'}</p></div>`
       : '<p class="db-help">Choose a local provider or add a provider with a key on the Providers page first.</p>');
   },
   attach() {
@@ -140,8 +140,10 @@ const Pace = {
   of(pid) {
     const p = Pace.read()[pid], prompts = [1, 2, 3].includes(p?.prompts) ? p.prompts : 3;
     const rounds = prompts === 3 && Number.isInteger(p?.rounds) && p.rounds >= 1 && p.rounds <= 10 ? p.rounds : 1;
-    const plan = { prompts, rounds, one_by_one: p?.one_by_one === true };
-    if (p?.audit) plan.audit = Audit.normalized({ ...plan, audit: p.audit });
+    const plan = { prompts, rounds, one_by_one: false };
+    // Migrate the old per-provider 'one by one' preference without changing schedules.
+    const audit = p?.one_by_one && p?.audit?.concurrency == null ? { ...p.audit, concurrency: 1 } : p?.audit;
+    if (audit) plan.audit = Audit.normalized({ ...plan, audit });
     return plan;
   },
   set(change) {
@@ -151,24 +153,22 @@ const Pace = {
     Dubias.button();
   },
   draw() {
-    const { prompts, rounds, one_by_one: turns } = Pace.of(Dubias.pid);
+    const { prompts, rounds } = Pace.of(Dubias.pid);
     Audit.draw(false, Pace.of(Dubias.pid));
     byId('dbPace').querySelectorAll('[data-n]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.n) === prompts)));
-    byId('dbPace').querySelectorAll('[data-turns]').forEach((b) => { b.setAttribute('aria-pressed', String((b.dataset.turns === '1') === turns)); b.disabled = prompts === 1; });
     byId('dbPace').querySelectorAll('[data-rounds]').forEach((b) => {
       b.setAttribute('aria-pressed', String(Number(b.dataset.rounds) === rounds));
       b.disabled = prompts < 3;
     });
     setText(byId('dbPaceNote'), prompts < 3 ? 'Short checks show a ranking with no percentage. Choose 3 prompts to compare rounds.'
       : rounds > 1 ? 'Each round uses three new prompts. Conflicting results stay mixed. Scheduled checks have a separate plan.'
-      : 'Extra rounds can reveal inconsistent results. Choose One by one for providers that limit concurrent requests.');
+      : 'Concurrency and RPM are set in Audit options. Use a fixed cap of 1 for a strictly sequential provider.');
   },
   attach() {
     byId('dbPace').addEventListener('click', (e) => {
-      const { n, turns, rounds } = e.target.closest('button')?.dataset || {};
+      const { n, rounds } = e.target.closest('button')?.dataset || {};
       if (n) Pace.set({ prompts: Number(n), ...(n === '3' ? {} : { rounds: 1 }) });
       else if (rounds) Pace.set({ rounds: Number(rounds) });
-      else if (turns) Pace.set({ one_by_one: turns === '1' });
     });
   },
   cost(models) {

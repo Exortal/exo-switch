@@ -69,6 +69,7 @@ async fn fixture_bridge(
         used: AtomicBool::new(false),
         captured: Mutex::new(None),
         cancel: cancelled,
+        control: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
@@ -118,7 +119,11 @@ async fn bridge_requires_key_preserves_status_and_never_exposes_provider_error()
         if status == StatusCode::OK {
             assert_eq!(captured.unwrap().1.text, "fixture answer");
         } else {
-            assert_eq!(captured.unwrap_err(), Error::Http(status.as_u16()));
+            let error = captured.unwrap_err();
+            assert!(
+                matches!(error, Error::Http(n) if n == status.as_u16())
+                    || matches!(error, Error::Limited(r) if r.code == status.as_u16())
+            );
         }
         let retry = client
             .post(&url)
@@ -229,6 +234,7 @@ async fn installed_clients_complete_against_loopback_only() {
             None,
         );
         let (_, reply) = send(Request {
+            control: None,
             execution,
             client: &reqwest::Client::new(),
             url,

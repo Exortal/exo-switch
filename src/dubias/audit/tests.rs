@@ -1,17 +1,28 @@
 use super::*;
+
+#[test]
+fn reported_model_changes_cannot_hide_between_missing_ids() {
+    let mut known = String::new();
+    assert!(stable_model(&mut known, ""));
+    assert!(stable_model(&mut known, "first"));
+    assert!(stable_model(&mut known, ""));
+    assert!(stable_model(&mut known, "first"));
+    assert!(!stable_model(&mut known, "second"));
+    assert_eq!(known, "first");
+}
 use crate::app_settings::tests::{fresh_profile, isolated_at};
 use axum::http::{HeaderMap, Uri};
 
 #[test]
 fn schedules_never_inherit_manual_costs() {
     let legacy: AutoVerify = serde_json::from_value(json!({"enabled":true})).unwrap();
-    assert_eq!(legacy.pace(), Some(Pace::unhurried()));
+    assert_eq!(legacy.pace(), Some(Pace::default()));
     assert!(AutoVerify::default().pace().is_none());
     let mut plan: AutoVerify =
         serde_json::from_value(json!({"enabled":true,"rounds":2,"audit":{"tools":1}})).unwrap();
     let pace = plan.pace().unwrap();
     assert_eq!(pace.rounds, 2);
-    assert!(pace.one_by_one);
+    assert!(!pace.one_by_one);
     assert_eq!(pace.audit.extend_to, 0);
     plan.audit.extend_to = 5;
     assert_eq!(plan.pace().unwrap().audit.extend_to, 5);
@@ -37,6 +48,12 @@ fn schedules_never_inherit_manual_costs() {
         json!({"classify":21}),
         json!({"references":1}),
         json!({"knowledge":6}),
+        json!({"concurrency":33}),
+        json!({"rpm":6001}),
+        json!({"wrapper":6}),
+        json!({"behavior":6}),
+        json!({"wrapper_tolerance":1001}),
+        json!({"weights":{"tools":11}}),
     ] {
         assert!(!serde_json::from_value::<AuditPlan>(bad)
             .unwrap()
@@ -384,14 +401,38 @@ async fn check_halt() {
         ..Default::default()
     };
     let stop = stopper(false).subscribe();
-    run(&state, &cfg, &mut record, cfg.dubias.audit, &stop).await;
+    run(
+        &state,
+        &cfg,
+        &mut record,
+        cfg.dubias.audit,
+        &stop,
+        &throttle::Control::new("p", &cfg.providers["p"], cfg.dubias.audit),
+    )
+    .await;
     assert_eq!(record.checks.len(), 1);
     assert!(record.checks[0].note.contains("429"));
     assert!(!record.checks[0].note.contains("fixture-only"));
     state.update_config(|c| c.dubias.enabled = false);
-    run(&state, &cfg, &mut record, cfg.dubias.audit, &stop).await;
+    run(
+        &state,
+        &cfg,
+        &mut record,
+        cfg.dubias.audit,
+        &stop,
+        &throttle::Control::new("p", &cfg.providers["p"], cfg.dubias.audit),
+    )
+    .await;
     record.auto = false;
     stopper(false).send_modify(|n| *n += 1);
-    run(&state, &cfg, &mut record, cfg.dubias.audit, &stop).await;
-    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    run(
+        &state,
+        &cfg,
+        &mut record,
+        cfg.dubias.audit,
+        &stop,
+        &throttle::Control::new("p", &cfg.providers["p"], cfg.dubias.audit),
+    )
+    .await;
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 4);
 }

@@ -36,7 +36,9 @@ mod knowledge;
 mod launchers;
 mod pelican;
 mod plan;
+mod throttle;
 mod tokenizer;
+mod weighted;
 use evidence::{summarize, Round};
 use plan::{Agent, AuditPlan};
 
@@ -66,11 +68,14 @@ pub struct Pace {
 }
 
 impl Pace {
-    /// Checks in the background need all the answers, but not in a hurry.
-    fn unhurried() -> Self {
-        Self {
-            one_by_one: true,
-            ..Default::default()
+    fn plan(self) -> AuditPlan {
+        AuditPlan {
+            concurrency: if self.one_by_one {
+                1
+            } else {
+                self.audit.concurrency
+            },
+            ..self.audit
         }
     }
 }
@@ -183,6 +188,10 @@ struct Record {
     initial_rounds: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     audit: Option<AuditPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pacing: Option<throttle::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weighted: Option<weighted::Summary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     checks: Vec<audit::Observation>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -451,6 +460,9 @@ struct Extra {
     effort: String,
     agent: Agent,
     execution: plan::Execution,
+    control: Option<throttle::Control>,
+    pid: String,
+    schedule: Option<AutoVerify>,
 }
 
 // A provider can be edited in place to point to a different service.
@@ -514,6 +526,7 @@ enum Fail {
     Parameters(String),
     Final(String),
     Stopped,
+    Limited(throttle::Rejection),
 }
 
 #[derive(Clone, Copy)]
@@ -528,11 +541,16 @@ async fn ask(
     state: &AppState,
     pid: &str,
     question: Question<'_>,
-    extra: Extra,
+    mut extra: Extra,
     stop: watch::Receiver<u64>,
     mut on_text: impl FnMut(&Reply) + Send,
 ) -> Result<Reply, String> {
     let Question { entry, model, .. } = question;
+    extra.pid = pid.into();
+    let control = extra
+        .control
+        .get_or_insert_with(|| throttle::Control::new(pid, entry, AuditPlan::default()))
+        .clone();
     if extra.execution.harness() {
         let api = if extra.execution == plan::Execution::Codex {
             Api::Responses
@@ -554,34 +572,39 @@ async fn ask(
         {
             continue;
         }
-        let mut got = ask_as(
-            state,
-            api,
-            question,
-            key,
-            &extra,
-            stop.clone(),
-            &mut on_text,
-        )
-        .await;
-        // Some relays refuse the extra fields: ask once more without them.
-        if extra.details && matches!(&got, Err(Fail::Parameters(_))) {
-            got = ask_as(
+        let mut attempt = 0;
+        let mut request_extra = extra.clone();
+        let mut plain = false;
+        let got = loop {
+            let result = ask_as(
                 state,
                 api,
                 question,
                 key,
-                &Extra {
-                    agent: extra.agent,
-                    execution: extra.execution,
-                    ..Default::default()
-                },
+                &request_extra,
                 stop.clone(),
                 &mut on_text,
             )
-            .await
-            .map(|r| Reply { plain: true, ..r });
-        }
+            .await;
+            match result {
+                Err(Fail::Limited(rejection)) => {
+                    if control.retry(rejection, attempt) {
+                        attempt += 1;
+                        continue;
+                    }
+                    break Err(Fail::Final(format!("HTTP {}: provider throttled this check; retry budget or wait limit reached.", rejection.code)));
+                }
+                // Relays can refuse reasoning controls. This is still subject to
+                // the same provider cap, cooldown and bounded rejection retries.
+                Err(Fail::Parameters(_)) if request_extra.details => {
+                    request_extra.details = false;
+                    request_extra.effort.clear();
+                    plain = true;
+                }
+                Ok(reply) => break Ok(Reply { plain, ..reply }),
+                other => break other,
+            }
+        };
         match got {
             Ok(r) => {
                 if let Some(problem) = r.problem {
@@ -601,6 +624,12 @@ async fn ask(
             }
             Err(Fail::Stopped) => return Err("Stopped.".into()),
             Err(Fail::Final(e) | Fail::Parameters(e)) => return Err(e),
+            Err(Fail::Limited(rejection)) => {
+                return Err(format!(
+                    "HTTP {}: provider throttled this check.",
+                    rejection.code
+                ))
+            }
             Err(Fail::Style(e)) => {
                 if why.is_empty() {
                     why = e;
@@ -681,6 +710,35 @@ async fn ask_as(
     };
     let mut headers = crate::probe::relay_headers(entry, &url, key, true);
     extra.agent.apply(api, &mut headers);
+    let control = extra
+        .control
+        .as_ref()
+        .expect("ask installs a request budget");
+    let _permit = control.acquire(&stop).await.map_err(|e| match e {
+        throttle::Waiting::Stopped => Fail::Stopped,
+        throttle::Waiting::Deferred => Fail::Final(
+            "Provider budget paused after throttling or a wait over 120 seconds; run this audit again later.".into(),
+        ),
+    })?;
+    // Recheck after waiting, not just when this request joined the queue.
+    if stop.has_changed().unwrap_or(true)
+        || extra
+            .schedule
+            .as_ref()
+            .is_some_and(|saved| state.config_snapshot().dubias != *saved)
+        || !state
+            .config_snapshot()
+            .providers
+            .get(&extra.pid)
+            .is_some_and(|p| {
+                p.base_url == entry.base_url
+                    && p.relay_key() == Some(key)
+                    && p.protocol == entry.protocol
+                    && p.extra_headers == entry.extra_headers
+            })
+    {
+        return Err(Fail::Stopped);
+    }
     if extra.execution != plan::Execution::Direct {
         if api == Api::Responses {
             body["max_output_tokens"] = json!(max);
@@ -701,8 +759,9 @@ async fn ask_as(
             body,
             prompt,
             count: false,
+            control: Some(control.clone()),
         });
-        let (_, mut reply) = tokio::select! { biased; _ = stop.changed() => return Err(Fail::Stopped), result = work => result.map_err(|e| Fail::Final(e.to_string()))? };
+        let (_, mut reply) = tokio::select! { biased; _ = stop.changed() => return Err(Fail::Stopped), result = work => result.map_err(|e| match e { launchers::Error::Limited(r) => Fail::Limited(r), _ => Fail::Final(e.to_string()) })? };
         if audit::looks_sensitive(&reply.reported, entry)
             || audit::looks_sensitive(&reply.finish, entry)
         {
@@ -712,6 +771,7 @@ async fn ask_as(
             reply.problem = Some(reason);
         }
         on_text(&reply);
+        _permit.success();
         return Ok(reply);
     }
     let began = Instant::now();
@@ -729,12 +789,16 @@ async fn ask_as(
     };
     let code = res.status().as_u16();
     if !res.status().is_success() {
+        let headers = res.headers().clone();
         let text =
             tokio::time::timeout(Duration::from_secs(20), crate::reply::text(res, 64 * 1024))
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
+        if let Some(rejection) = throttle::rejection(code, &headers, &text) {
+            return Err(Fail::Limited(rejection));
+        }
         // An upstream error can include the key or prompt. Never persist
         // that text in the comparison history, or replay a generic denial.
         let why = format!("HTTP {code} from the provider.");
@@ -748,6 +812,7 @@ async fn ask_as(
             },
         );
     }
+    control.headers(res.headers());
     let mut out = Reply {
         api: Some(api),
         ..Default::default()
@@ -808,6 +873,9 @@ async fn ask_as(
     }
     if let Err(reason) = out.validate(sse) {
         out.problem = Some(reason);
+    }
+    if out.problem.is_none() {
+        _permit.success();
     }
     Ok(out)
 }
@@ -1014,6 +1082,7 @@ struct Job {
     auto: bool,
     pace: Pace,
     cfg: Arc<crate::config::ProxyConfig>,
+    control: throttle::Control,
 }
 
 fn current(state: &AppState, cfg: &crate::config::ProxyConfig, pid: &str, auto: bool) -> bool {
@@ -1039,11 +1108,16 @@ fn enqueue(
             {
                 continue;
             }
+            let Some(entry) = cfg.providers.get(&t.pid) else {
+                continue;
+            };
+            let control = throttle::Control::new(&t.pid, entry, pace.plan());
             h.queue.push_back(Job {
                 target: t,
                 auto,
                 pace,
                 cfg: cfg.clone(),
+                control,
             });
         }
         // Claim the slot now, so two quick clicks cannot start two loops.
@@ -1080,6 +1154,7 @@ async fn work(state: Arc<AppState>) {
             auto,
             pace,
             cfg,
+            control,
         },
         stop,
     )) = next_check()
@@ -1092,7 +1167,8 @@ async fn work(state: Arc<AppState>) {
             id: hub().new_id(),
             kind: "verify".into(),
             auto,
-            audit: Some(pace.audit),
+            audit: Some(pace.plan()),
+            pacing: Some(control.report()),
             provider: resolve_provider_display_name(&t.pid, entry),
             pid: t.pid.clone(),
             model: t.model.clone(),
@@ -1118,7 +1194,7 @@ async fn work(state: Arc<AppState>) {
                 normalize_base_url(&cfg.providers[&r.pid].base_url).as_bytes(),
             );
         } else if let Some(d) = detector.clone() {
-            if !verify(&state, d, &cfg, &mut r, pace, stop.clone()).await {
+            if !verify(&state, d, &cfg, &mut r, pace, (&stop, &control)).await {
                 continue;
             }
         } else {
@@ -1126,10 +1202,11 @@ async fn work(state: Arc<AppState>) {
             r.note = load_error.clone().unwrap_or_default();
         }
         if r.verdict != "failed" && !r.rounds.iter().any(|round| round.verdict == "failed") {
-            audit::run(&state, &cfg, &mut r, pace.audit, &stop).await;
+            audit::run(&state, &cfg, &mut r, pace.plan(), &stop, &control).await;
         }
         if !stop.has_changed().unwrap_or(false) && current(&state, &cfg, &t.pid, auto) {
             r.ms = started.elapsed().as_millis() as u64;
+            r.pacing = Some(control.report());
             hub().keep(r.clone());
             done(&state, &r);
         }
@@ -1144,13 +1221,14 @@ async fn verify(
     cfg: &crate::config::ProxyConfig,
     r: &mut Record,
     pace: Pace,
-    stop: watch::Receiver<u64>,
+    budget: (&watch::Receiver<u64>, &throttle::Control),
 ) -> bool {
+    let (stop, control) = budget;
     let Some(entry) = cfg.providers.get(&r.pid) else {
         return false;
     };
     r.data = d.built_at().to_string();
-    r.audit = Some(pace.audit);
+    r.audit = Some(pace.plan());
     r.initial_rounds = pace.rounds;
     r.planned_rounds = pace.rounds;
     r.endpoint_hash = crate::updater::sha256_hex(normalize_base_url(&entry.base_url).as_bytes());
@@ -1160,27 +1238,42 @@ async fn verify(
         if stop.has_changed().unwrap_or(false) || !current(state, cfg, &r.pid, r.auto) {
             return false;
         }
-        let Some(outputs) = gather(state, cfg, entry, r, pace, &stop).await else {
+        // Generate three fresh challenges per round, then run the independent
+        // requests as one wave. Extension is decided only after the initial wave.
+        let wave = Pace {
+            prompts: pace.prompts * (r.planned_rounds - r.rounds.len()),
+            ..pace
+        };
+        let Some(outputs) = gather(state, cfg, entry, r, wave, stop, control).await else {
             return false;
         };
-        let round = if r.samples.iter().all(|s| s.state == "failed") {
-            Round::failed(
-                r.samples
-                    .first()
-                    .map(|s| s.error.clone())
-                    .unwrap_or_else(|| r.note.clone()),
-            )
-        } else {
-            match score(d.clone(), outputs).await {
-                Ok(a) => Round::ranked(&r.model, &mut r.samples, &a, pace.audit.cutoff()),
-                Err(e) => Round::failed(e),
-            }
-        };
-        if stop.has_changed().unwrap_or(false) || !current(state, cfg, &r.pid, r.auto) {
-            return false;
+        if outputs.len() != wave.prompts {
+            r.rounds.push(Round::failed(r.note.clone()));
+            break;
         }
-        let failed = round.verdict == "failed";
-        r.rounds.push(round);
+        let mut outputs = outputs.into_iter();
+        let mut failed = false;
+        for round_samples in r.samples.chunks_mut(pace.prompts) {
+            let answers = outputs.by_ref().take(pace.prompts).collect();
+            let round = if round_samples.iter().all(|s| s.state == "failed") {
+                Round::failed(
+                    round_samples
+                        .first()
+                        .map(|s| s.error.clone())
+                        .unwrap_or_default(),
+                )
+            } else {
+                match score(d.clone(), answers).await {
+                    Ok(a) => Round::ranked(&r.model, round_samples, &a, pace.audit.cutoff()),
+                    Err(e) => Round::failed(e),
+                }
+            };
+            if stop.has_changed().unwrap_or(false) || !current(state, cfg, &r.pid, r.auto) {
+                return false;
+            }
+            failed |= round.verdict == "failed";
+            r.rounds.push(round);
+        }
         samples.append(&mut r.samples);
         if failed {
             break;
@@ -1215,15 +1308,19 @@ async fn gather(
     r: &mut Record,
     pace: Pace,
     stop: &watch::Receiver<u64>,
+    control: &throttle::Control,
 ) -> Option<Vec<Output>> {
-    let asks: Vec<Challenge> = match lmfpd::generate_challenges(pace.prompts) {
-        Ok(c) => c,
-        Err(e) => {
-            r.verdict = "failed".into();
-            r.note = e.to_string();
-            return Some(vec![]);
+    let mut asks = Vec::<Challenge>::with_capacity(pace.prompts);
+    for first in (0..pace.prompts).step_by(PROMPTS) {
+        match lmfpd::generate_challenges((pace.prompts - first).min(PROMPTS)) {
+            Ok(challenges) => asks.extend(challenges),
+            Err(e) => {
+                r.verdict = "failed".into();
+                r.note = e.to_string();
+                return Some(vec![]);
+            }
         }
-    };
+    }
     r.samples = asks
         .iter()
         .map(|c| SampleInfo {
@@ -1256,6 +1353,8 @@ async fn gather(
                 Extra {
                     agent: pace.audit.agent,
                     execution: pace.audit.execution,
+                    control: Some(control.clone()),
+                    schedule: auto.then(|| cfg.dubias.clone()),
                     ..Default::default()
                 },
                 stop,
@@ -1266,6 +1365,7 @@ async fn gather(
                     last = Instant::now();
                     note_sample(
                         state,
+                        control,
                         id,
                         i,
                         SampleInfo {
@@ -1308,7 +1408,7 @@ async fn gather(
                     String::new()
                 }
             };
-            note_sample(state, id, i, s.clone());
+            note_sample(state, control, id, i, s.clone());
             Some((
                 s,
                 Output {
@@ -1318,7 +1418,7 @@ async fn gather(
             ))
         }
     });
-    let at_once = if pace.one_by_one { 1 } else { pace.prompts };
+    let at_once = pace.prompts.min(throttle::MAX);
     let jobs: Vec<_> = jobs.collect();
     let got: Vec<_> = futures_util::stream::iter(jobs)
         .buffered(at_once)
@@ -1336,15 +1436,14 @@ async fn gather(
     Some(outputs)
 }
 
-fn note_sample(state: &AppState, id: i64, i: usize, s: SampleInfo) {
+fn note_sample(state: &AppState, control: &throttle::Control, id: i64, i: usize, s: SampleInfo) {
     {
         let mut h = hub();
-        let Some(slot) = h
-            .run
-            .as_mut()
-            .filter(|r| r.id == id)
-            .and_then(|r| r.samples.get_mut(i))
-        else {
+        let Some(run) = h.run.as_mut().filter(|r| r.id == id) else {
+            return;
+        };
+        run.pacing = Some(control.report());
+        let Some(slot) = run.samples.get_mut(i) else {
             return;
         };
         *slot = SampleInfo {
@@ -1714,11 +1813,14 @@ async fn answer(
     let mut first = 0;
     let (mut text, mut thinking) = (String::new(), String::new());
     let id = r.id;
+    let control = throttle::Control::new(&r.pid, &entry, r.audit.unwrap_or_default());
     let extra = Extra {
         details: true,
         effort: r.effort.clone(),
         agent: r.audit.unwrap_or_default().agent,
         execution: r.audit.unwrap_or_default().execution,
+        control: Some(control.clone()),
+        ..Default::default()
     };
     let question = Question {
         entry: &entry,
@@ -1753,6 +1855,7 @@ async fn answer(
     .await;
     r.ms = t0.elapsed().as_millis() as u64;
     r.first_ms = first;
+    r.pacing = Some(control.report());
     match got {
         Ok(reply) => {
             r.verdict = "done".into();

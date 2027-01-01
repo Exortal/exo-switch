@@ -7,6 +7,7 @@ use crate::wire::gemini;
 use serde_json::Value;
 
 mod classify;
+mod profile;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -14,9 +15,10 @@ mod tools;
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Observation {
+    pub(super) group: String,
     name: String,
     pass: u8,
-    state: String,
+    pub(super) state: String,
     note: String,
     protocol: String,
     reported: String,
@@ -37,6 +39,12 @@ pub(super) struct Observation {
     knowledge: Option<knowledge::Report>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     references: Vec<pelican::references::Reference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wrapper: Option<profile::Wrapper>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behavior: Option<profile::Behavior>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    transport_hints: Vec<String>,
 }
 
 impl Observation {
@@ -64,11 +72,15 @@ enum Check {
     Shape,
     Classify,
     Knowledge,
+    Wrapper,
+    Behavior,
 }
 
 impl Check {
     fn label(self) -> &'static str {
         match self {
+            Self::Wrapper => "Wrapper counts",
+            Self::Behavior => "Behavioral response profile",
             Self::Tools => "Forced tool + result",
             Self::Tokenizer => "Input token counts",
             Self::Thinking => "Thinking signals",
@@ -82,6 +94,19 @@ impl Check {
             Self::Knowledge => "Dated knowledge",
         }
     }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Tools => "tools",
+            Self::Tokenizer => "tokenizer",
+            Self::Classify => "classify",
+            Self::Thinking => "thinking",
+            Self::Pelican => "pelican",
+            Self::Knowledge => "knowledge",
+            Self::Wrapper => "wrapper",
+            Self::Behavior => "behavior",
+            _ => "extended",
+        }
+    }
 }
 
 struct Session<'a> {
@@ -93,10 +118,16 @@ struct Session<'a> {
     api: Api,
     agent: Agent,
     plan: AuditPlan,
-    references:
-        HashMap<bool, std::result::Result<Vec<pelican::references::Reference>, &'static str>>,
+    references: References,
     requests: usize,
+    control: &'a throttle::Control,
+    hints: std::collections::BTreeSet<String>,
 }
+type References = Arc<
+    tokio::sync::Mutex<
+        HashMap<bool, std::result::Result<Vec<pelican::references::Reference>, &'static str>>,
+    >,
+>;
 
 #[derive(Debug, PartialEq)]
 enum Problem {
@@ -105,11 +136,15 @@ enum Problem {
     Invalid(&'static str),
     Transport,
     Unsupported(&'static str),
+    Limited(throttle::Rejection),
+    Deferred,
 }
 
 impl Problem {
     fn describe(&self) -> (&'static str, String) {
         match self {
+            Self::Limited(r) => ("inconclusive", format!("HTTP {}: provider throttled this check; retry budget or wait limit reached.", r.code)),
+            Self::Deferred => ("inconclusive", "Provider budget is cooling down or requested a wait over 120 seconds. Run this audit again later.".into()),
             Self::Unsupported(message) => ("unsupported", (*message).into()),
             Self::Http(n @ (404 | 405 | 501)) => {
                 ("unsupported", format!("HTTP {n}: endpoint unavailable."))
@@ -126,7 +161,11 @@ impl Problem {
     fn halt(&self) -> bool {
         matches!(
             self,
-            Self::Stop | Self::Transport | Self::Http(401 | 402 | 403 | 429 | 500 | 502..=504)
+            Self::Stop
+                | Self::Transport
+                | Self::Limited(_)
+                | Self::Deferred
+                | Self::Http(401 | 402 | 403 | 429 | 500 | 502..=504)
         )
     }
 }
@@ -137,6 +176,7 @@ impl From<launchers::Error> for Problem {
     fn from(error: launchers::Error) -> Self {
         match error {
             launchers::Error::Http(n) => Self::Http(n),
+            launchers::Error::Limited(r) => Self::Limited(r),
             launchers::Error::Invalid(message) => Self::Invalid(message),
             launchers::Error::Transport => Self::Transport,
             launchers::Error::Unavailable(message) => Self::Unsupported(message),
@@ -150,28 +190,10 @@ pub(super) async fn run(
     r: &mut Record,
     plan: AuditPlan,
     stop: &watch::Receiver<u64>,
+    control: &throttle::Control,
 ) {
     use Check::*;
     let entry = &cfg.providers[&r.pid];
-    let mut session = Session {
-        state,
-        cfg,
-        stop,
-        auto: r.auto,
-        agent: plan.agent,
-        plan,
-        references: HashMap::new(),
-        requests: 0,
-        target: Target {
-            pid: r.pid.clone(),
-            model: r.model.clone(),
-        },
-        api: match plan.execution {
-            plan::Execution::Codex => Api::Responses,
-            plan::Execution::Claude => Api::Messages,
-            _ => styles(&r.pid, entry, &r.model)[0],
-        },
-    };
     let checks = [
         (Tools, plan.tools),
         (Tokenizer, plan.tokenizer),
@@ -184,66 +206,80 @@ pub(super) async fn run(
         (Shape, plan.extended),
         (Knowledge, plan.knowledge),
         (Pelican, plan.pelican),
+        (Wrapper, plan.wrapper),
+        (Behavior, plan.behavior),
     ];
-    'suite: for (kind, count) in checks {
-        for pass in 1..=count {
-            if session.stale() {
-                return;
-            }
-            r.checking = format!("{} · {pass}/{count}", kind.label());
-            hub().run = Some(r.clone());
-            tell(state);
-            let mut row = Observation {
-                name: kind.label().into(),
-                pass,
-                protocol: session.api.label().into(),
-                execution: plan.execution.label().into(),
-                ..Default::default()
+    let references = References::default();
+    let target = Target {
+        pid: r.pid.clone(),
+        model: r.model.clone(),
+    };
+    let auto = r.auto;
+    let tasks = checks
+        .into_iter()
+        .flat_map(|(kind, count)| (1..=count).map(move |pass| (kind, pass)))
+        .enumerate()
+        .map(|(index, (kind, pass))| {
+            let session = Session {
+                state,
+                cfg,
+                stop,
+                control,
+                auto,
+                agent: plan.agent,
+                plan,
+                references: references.clone(),
+                requests: 0,
+                hints: Default::default(),
+                target: target.clone(),
+                api: match plan.execution {
+                    plan::Execution::Codex => Api::Responses,
+                    plan::Execution::Claude => Api::Messages,
+                    _ => styles(&target.pid, entry, &target.model)[0],
+                },
             };
-            let began = Instant::now();
-            let before = session.requests;
-            let native = !plan.execution.harness()
-                || !matches!(kind, Tools | Tokenizer | Thinking | Classify);
-            let compatible = styles(&r.pid, entry, &r.model).contains(&session.api);
-            let outcome = if !compatible {
-                Err(Problem::Unsupported(
-                    "Selected harness requires a compatible native provider API.",
-                ))
-            } else if !native {
-                Err(Problem::Unsupported("This check requires native protocol controls and counters unavailable through the selected harness."))
-            } else {
-                match kind {
-                    Tools => session.tools(&mut row).await,
-                    Tokenizer => session.tokenizer(&mut row).await,
-                    Thinking => session.thinking(&mut row).await,
-                    Pelican => session.drawing(&mut row).await,
-                    Classify => session.classify(&mut row).await,
-                    Knowledge => session.knowledge(&mut row).await,
-                    _ => session.extended(kind, &mut row).await,
-                }
-            };
-            let halt = outcome.as_ref().is_err_and(Problem::halt);
-            if let Err(e) = outcome {
-                let (state, note) = e.describe();
-                row.state = state.into();
-                row.note.push_str(&note);
+            async move {
+                let (row, halt) = session.observe(kind, pass).await;
+                (index, row, halt)
             }
-            row.ms = began.elapsed().as_millis() as u64;
-            row.requests = session.requests - before;
-            r.checks.push(row);
-            if halt {
-                r.note
-                    .push_str(" Stopped further diagnostics after a provider or connection error.");
-                break 'suite;
-            }
+        });
+    // Independent checks overlap; dependent tool turns and controls stay ordered.
+    let mut pending = futures_util::stream::iter(tasks).buffer_unordered(throttle::MAX);
+    let mut rows = std::collections::BTreeMap::new();
+    r.checking = "Running independent checks within the provider budget".into();
+    hub().run = Some(r.clone());
+    tell(state);
+    while let Some((index, row, halt)) = pending.next().await {
+        if stop.has_changed().unwrap_or(true) || !current(state, cfg, &r.pid, auto) {
+            break;
+        }
+        let Some(row) = row else {
+            break;
+        };
+        rows.insert(index, row);
+        r.checks = rows.values().cloned().collect();
+        r.pacing = Some(control.report());
+        r.weighted = weighted::summarize(plan, &r.checks);
+        hub().run = Some(r.clone());
+        tell(state);
+        if halt {
+            r.note.push_str(" Stopped further diagnostics after a provider or connection error. Unfinished checks were canceled, not passed.");
+            break;
         }
     }
+    drop(pending);
     r.checking.clear();
-    if plan.pelican > 0 || plan.tokenizer > 0 || plan.extended > 0 {
+    if plan.pelican > 0
+        || plan.tokenizer > 0
+        || plan.extended > 0
+        || plan.wrapper > 0
+        || plan.behavior > 0
+    {
         let mut h = hub();
         h.read();
         compare_history(r, &h.history);
     }
+    r.weighted = weighted::summarize(plan, &r.checks);
 }
 
 fn compare_history(r: &mut Record, history: &[Record]) {
@@ -262,6 +298,7 @@ fn compare_history(r: &mut Record, history: &[Record]) {
             other.agent == plan.agent && other.execution == plan.execution
         })
         .flat_map(|old| &old.checks);
+    profile::compare(r, comparable.clone().collect());
     let freq = choice_counts(r, comparable.clone());
     let mut freq = freq.into_iter().collect::<Vec<_>>();
     freq.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
@@ -320,6 +357,17 @@ fn compare_history(r: &mut Record, history: &[Record]) {
     }
 }
 
+fn stable_model(known: &mut String, reported: &str) -> bool {
+    // Missing metadata must not erase an ID already seen in this observation.
+    if reported.is_empty() {
+        return true;
+    }
+    if known.is_empty() {
+        known.push_str(reported);
+    }
+    known.as_str() == reported
+}
+
 fn choice_counts<'a>(
     r: &Record,
     earlier: impl Iterator<Item = &'a Observation>,
@@ -338,6 +386,60 @@ fn choice_counts<'a>(
 }
 
 impl Session<'_> {
+    async fn observe(mut self, kind: Check, pass: u8) -> (Option<Observation>, bool) {
+        use Check::*;
+        if self.stale() {
+            return (None, true);
+        }
+        let mut row = Observation {
+            group: kind.key().into(),
+            name: kind.label().into(),
+            pass,
+            protocol: self.api.label().into(),
+            execution: self.plan.execution.label().into(),
+            ..Default::default()
+        };
+        let began = Instant::now();
+        let before = self.requests;
+        let native = !self.plan.execution.harness()
+            || !matches!(kind, Tools | Tokenizer | Thinking | Classify | Wrapper);
+        let compatible = styles(
+            &self.target.pid,
+            &self.cfg.providers[&self.target.pid],
+            &self.target.model,
+        )
+        .contains(&self.api);
+        let outcome = if !compatible {
+            Err(Problem::Unsupported(
+                "Selected harness requires a compatible native provider API.",
+            ))
+        } else if !native {
+            Err(Problem::Unsupported("This check requires native protocol controls and counters unavailable through the selected harness."))
+        } else {
+            match kind {
+                Tools => self.tools(&mut row).await,
+                Tokenizer => self.tokenizer(&mut row).await,
+                Thinking => self.thinking(&mut row).await,
+                Pelican => self.drawing(&mut row).await,
+                Classify => self.classify(&mut row).await,
+                Knowledge => self.knowledge(&mut row).await,
+                Wrapper => self.wrapper(&mut row).await,
+                Behavior => self.behavior(&mut row).await,
+                _ => self.extended(kind, &mut row).await,
+            }
+        };
+        let halt = outcome.as_ref().is_err_and(Problem::halt);
+        if let Err(e) = outcome {
+            let (state, note) = e.describe();
+            row.state = state.into();
+            row.note.push_str(&note);
+        }
+        row.ms = began.elapsed().as_millis() as u64;
+        row.requests = self.requests - before;
+        row.transport_hints = self.hints.into_iter().collect();
+        (Some(row), halt)
+    }
+
     fn stale(&self) -> bool {
         self.stop.has_changed().unwrap_or(true)
             || !current(self.state, self.cfg, &self.target.pid, self.auto)
@@ -359,6 +461,24 @@ impl Session<'_> {
     }
 
     async fn send(&mut self, body: &Value, count: bool) -> Result<(Value, Reply)> {
+        for attempt in 0..=throttle::RETRIES {
+            let result = self.send_once(body, count).await;
+            match result {
+                Err(Problem::Limited(rejection)) if self.control.retry(rejection, attempt) => {}
+                other => return other,
+            }
+        }
+        unreachable!("last rejection exhausts retries")
+    }
+
+    async fn send_once(&mut self, body: &Value, count: bool) -> Result<(Value, Reply)> {
+        if self.stale() {
+            return Err(Problem::Stop);
+        }
+        let _permit = self.control.acquire(self.stop).await.map_err(|e| match e {
+            throttle::Waiting::Stopped => Problem::Stop,
+            throttle::Waiting::Deferred => Problem::Deferred,
+        })?;
         if self.stale() {
             return Err(Problem::Stop);
         }
@@ -387,12 +507,17 @@ impl Session<'_> {
                 .unwrap_or("");
             let mut stop = self.stop.clone();
             self.requests += 1;
-            let result = tokio::select! { biased; _ = stop.changed() => return Err(Problem::Stop), result = launchers::send(launchers::Request { execution: self.plan.execution, client: &self.state.client, url, headers, api: self.api, body: body.clone(), prompt, count }) => result.map_err(Problem::from) }?;
+            let result = tokio::select! { biased; _ = stop.changed() => return Err(Problem::Stop), result = launchers::send(launchers::Request { execution: self.plan.execution, client: &self.state.client, url, headers, api: self.api, body: body.clone(), prompt, count, control: Some(self.control.clone()) }) => result.map_err(Problem::from) }?;
+            self.hints.extend(profile::hints(
+                &reqwest::header::HeaderMap::new(),
+                &result.0,
+            ));
             if looks_sensitive(&result.1.reported, entry)
                 || looks_sensitive(&result.1.finish, entry)
             {
                 return Err(Problem::Invalid("Unexpected sensitive metadata omitted."));
             }
+            _permit.success();
             return Ok(result);
         }
         self.requests += 1;
@@ -408,9 +533,17 @@ impl Session<'_> {
                 .send()
                 .await
                 .map_err(|_| Problem::Transport)?;
+            self.hints
+                .extend(profile::hints(res.headers(), &Value::Null));
             if !res.status().is_success() {
-                return Err(Problem::Http(res.status().as_u16()));
+                let code = res.status().as_u16();
+                let headers = res.headers().clone();
+                let body = crate::reply::text(res, 64 * 1024).await.unwrap_or_default();
+                return Err(throttle::rejection(code, &headers, &body)
+                    .map(Problem::Limited)
+                    .unwrap_or(Problem::Http(code)));
             }
+            self.control.headers(res.headers());
             let mut reply = Reply::default();
             reply.observe_headers(res.headers());
             let v = crate::reply::json(res, 1 << 20)
@@ -421,6 +554,8 @@ impl Session<'_> {
             if !v.is_object() || !v["error"].is_null() {
                 return Err(Problem::Invalid("Invalid provider envelope."));
             }
+            self.hints
+                .extend(profile::hints(&reqwest::header::HeaderMap::new(), &v));
             if !count {
                 parse_whole(self.api, &v, &mut reply)
                     .map_err(|_| Problem::Invalid("Provider did not complete the answer."))?;
@@ -431,6 +566,7 @@ impl Session<'_> {
             if looks_sensitive(&reply.reported, entry) || looks_sensitive(&reply.finish, entry) {
                 return Err(Problem::Invalid("Unexpected sensitive metadata omitted."));
             }
+            _permit.success();
             Ok((v, reply))
         };
         tokio::select! { biased; _ = stop.changed() => Err(Problem::Stop), result = work => result }
@@ -559,12 +695,14 @@ impl Session<'_> {
         );
         if self.plan.references > 0 {
             let html = art.profile().html();
-            if !self.references.contains_key(&html) {
+            let mut stop = self.stop.clone();
+            let mut references = tokio::select! { biased; _ = stop.changed() => return Err(Problem::Stop), guard = self.references.lock() => guard };
+            if let std::collections::hash_map::Entry::Vacant(slot) = references.entry(html) {
                 let mut stop = self.stop.clone();
                 let fetched = tokio::select! { biased; _ = stop.changed() => return Err(Problem::Stop), result = tokio::time::timeout(Duration::from_secs(60), pelican::references::fetch(&self.target.model, art.profile(), self.plan.references)) => result.unwrap_or(Err("Gallery retrieval timed out")) };
-                self.references.insert(html, fetched);
+                slot.insert(fetched);
             }
-            match &self.references[&html] {
+            match &references[&html] {
                 Ok(refs) => {
                     row.references = refs.iter().map(|r| r.compare(&art)).collect();
                     let similar = row

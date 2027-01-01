@@ -7,6 +7,10 @@ or establish which weights generated a particular answer.
 
 ## Choose a check
 
+See [wrapper/behavior profiles and review weighting](DUBIAS_PROFILES.md) for
+count-only system-field controls and descriptive political/historical probes.
+All are independently opt-in and never contribute an identity vote.
+
 | Check | What it measures | What to inspect |
 | --- | --- | --- |
 | Catalog | Models advertised by the provider. GET only. | Native Gemini and Anthropic listings follow up to 16 pages and 4 MiB total. Repeated or missing cursors stop the scan. Gemini entries explicitly lacking `generateContent` are excluded. |
@@ -25,12 +29,15 @@ service may still cache, reroute or transform a request.
 
 1. Choose **Dubias → Verify a model** and select a provider and one or more models.
 2. Keep **3 prompts per round** for a calibrated ranking. One or two prompts
-   give a preliminary ranking only. Use **One by one** for a rate-limited
-   provider. Otherwise, the prompts in each round can run together.
+   give a preliminary ranking only. Concurrency defaults to **Dynamic**. Under
+   **Audit options**, choose a fixed concurrency cap and optional RPM limit if
+   known. A cap of **1** is strictly sequential. Either mode backs off on
+   provider throttles; old **One by one** preferences migrate to a cap of 1.
 3. Choose **1**, **3** or **5** rounds, or open **Audit options** for any
    integer from 1 to 10. Three rounds means nine challenges per model.
    The dashboard remembers the manual selection per provider. A permitted
-   protocol retry can add a request. Extra checks and extensions start off.
+   protocol retry or bounded provider-throttle retries can add requests. Extra
+   checks and extensions start off.
 4. Expand **Round details**. Each row shows the reported ID, wire format,
    finish status, number count, available token counters and elapsed time
    when supplied. A foreign protocol field can be a harmless translation
@@ -68,8 +75,9 @@ probabilities or treats individual prompts as separate votes.
   or a repeated sequence. **Failed** means the check could not complete.
 
 Across multiple rounds a decision normally needs a strict majority of the planned
-rounds, subject to the conflict rules above. A fully failed round stops
-further requests. A stopped run or a changed provider destination discards
+rounds, subject to the conflict rules above. A fully failed round prevents
+another wave or optional diagnostics; requests already sent in the current
+wave cannot be recalled. A stopped run or a changed provider destination discards
 the unfinished report. The API retains the older `real` and `fake` codes
 for consistent and differing rankings. Older history retains its original
 scores and has no new round details.
@@ -121,7 +129,9 @@ classification, factual knowledge tests and real local clients, see
 [Optional evidence and local execution](DUBIAS_EXECUTION.md). The original five
 sections below retain their defaults; the linked guide documents new costs.
 
-Each section accepts **Off** or 1–5 passes. Requests are sequential. The
+Each section accepts **Off** or 1–5 passes. Independent checks/passes can overlap
+within the shared provider budget. Dependent tool turns and tokenizer controls
+remain ordered. See [concurrency and provider limits](DUBIAS_CONCURRENCY.md). The
 dashboard shows an upper estimate before starting. Each pass makes at most:
 
 | Section | Requests | Evidence |
@@ -134,18 +144,20 @@ dashboard shows an upper estimate before starting. Each pass makes at most:
 
 One complete pass of every extra check adds up to **12** requests per model,
 or 11 for Chat. With one fingerprint round this is 15 (14 for Chat) before
-protocol retries. The original five sections can add up to 60 diagnostic
-requests per model; the maximum including new opt-ins is in the linked guide.
+protocol or throttle retries. The original five sections can add up to 60
+diagnostic requests per model; the maximum including new opt-ins is in the linked guide.
 This is a request estimate, not a spending limit. A long drawing or reasoning
 answer can cost much more than a short reply. Check the total for all targets,
 including scheduled checks.
 
-The diagnostics request native JSON, without protocol retries or stripping
-unsupported settings. Streaming-only services may therefore be inconclusive.
+The diagnostics request native JSON, without switching protocols or stripping
+unsupported settings. Recognized provider throttles have bounded retries
+under the shared budget. Streaming-only services may be inconclusive.
 Replies are limited to 1 MiB. Missing finish states, incomplete answers,
 refusals and malformed data do not pass. HTTP 404, 405 and 501 indicate an
-unavailable endpoint. Connection failures, authentication, billing, rate limits
-and common server errors stop further diagnostics for that target. **Observed**
+unavailable endpoint. Connection failures, authentication, billing, exhausted
+throttle retries and common server errors stop further diagnostics for that
+target. See [the retry policy](DUBIAS_CONCURRENCY.md). **Observed**
 is descriptive, **Attention** means review a discrepancy, and **Inconclusive**
 is not evidence of substitution. Expand the rows for the protocol, reported
 ID, finish state, request count and elapsed time when available.
@@ -188,7 +200,8 @@ not substitution. Gallery access remains independently off by default. See
 ### Automatic audit
 
 Automatic audit is off on new installations. Existing Auto Verify schedules
-keep their interval and one sequential fingerprint round by default. Open
+keep their interval and one fingerprint round, now with dynamic concurrency,
+by default. No optional checks or extension are enabled automatically. Open
 **Scheduled plan** to set separate thresholds, passes, UA and checks. Click
 **Save plan** to apply them, then enable **Automatic audit**. This does not
 copy your manual choices. **Auto-extend to** is independently off unless

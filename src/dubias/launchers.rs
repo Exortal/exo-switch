@@ -505,6 +505,7 @@ async fn browser(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Error {
     Http(u16),
+    Limited(super::throttle::Rejection),
     Invalid(&'static str),
     Transport,
     Unavailable(&'static str),
@@ -520,6 +521,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(n) => write!(f, "HTTP {n} from the provider."),
+            Self::Limited(r) => write!(f, "HTTP {}: provider throttled the audit request.", r.code),
             Self::Invalid(message) | Self::Unavailable(message) => f.write_str(message),
             Self::Transport => f.write_str("Headless request timed out or could not complete."),
         }
@@ -538,6 +540,7 @@ struct Bridge {
     used: AtomicBool,
     captured: Mutex<Option<Result<(Value, Reply), Error>>>,
     cancel: watch::Receiver<bool>,
+    control: Option<super::throttle::Control>,
 }
 
 struct Server(tokio::task::JoinHandle<()>, Option<watch::Sender<bool>>);
@@ -696,7 +699,17 @@ async fn request(
             .await
             .map_err(|_| Error::Transport)?;
         if !response.status().is_success() {
-            return Err(Error::Http(response.status().as_u16()));
+            let code = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = crate::reply::text(response, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            return Err(super::throttle::rejection(code, &headers, &body)
+                .map(Error::Limited)
+                .unwrap_or(Error::Http(code)));
+        }
+        if let Some(control) = &bridge.control {
+            control.headers(response.headers());
         }
         let mut reply = Reply::default();
         reply.observe_headers(response.headers());
@@ -725,7 +738,7 @@ async fn request(
         )
             .into_response(),
         Ok((value, _)) => Json(value.clone()).into_response(),
-        Err(Error::Http(n)) => (
+        Err(Error::Http(n) | Error::Limited(super::throttle::Rejection { code: n, .. })) => (
             StatusCode::from_u16(*n).unwrap_or(StatusCode::BAD_GATEWAY),
             "Provider rejected the audit request",
         )
@@ -745,6 +758,7 @@ async fn page(State(bridge): State<Arc<Bridge>>, uri: Uri) -> Response {
 }
 
 pub(super) struct Request<'a> {
+    pub control: Option<super::throttle::Control>,
     pub execution: Execution,
     pub client: &'a reqwest::Client,
     pub url: String,
@@ -791,6 +805,7 @@ pub(super) async fn send(req: Request<'_>) -> Result<(Value, Reply), Error> {
         used: AtomicBool::new(false),
         captured: Mutex::new(None),
         cancel: cancelled,
+        control: req.control,
     });
     let app = Router::new()
         .fallback(get(page).post(request))

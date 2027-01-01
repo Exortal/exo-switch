@@ -1,6 +1,8 @@
 # Optional model-check evidence and local execution
 
-Open **Model checks → Audit options**. All additions here are off by default.
+Open **Model checks → Audit options**. Optional evidence and local execution
+are off by default. Scheduling uses dynamic provider concurrency by default;
+see [concurrency and provider limits](DUBIAS_CONCURRENCY.md).
 Old schedules remain direct HTTP and do not inherit manual options. Extra
 checks are descriptive evidence; none independently votes on model identity.
 
@@ -163,9 +165,12 @@ instructions. Those instructions can change answer choices: confirm apparent
 identity differences with Direct HTTP rather than treating a CLI mismatch as
 evidence of substitution.
 
-Authentication, billing and rate-limit statuses survive the bridge and halt
-diagnostics instead of masquerading as unavailable features. Provider error
-bodies and child diagnostics are not saved. Prompt comparisons have a separate
+Authentication, billing and rate-limit statuses survive the bridge instead of
+masquerading as unavailable features. Recognized request-limit rejections use
+the shared provider budget's bounded retries and backoff; authentication,
+billing and exhausted retry budgets halt further diagnostics. See
+[concurrency and provider limits](DUBIAS_CONCURRENCY.md). Provider error bodies
+and child diagnostics are not saved. Prompt comparisons have a separate
 Execution selector, retained with the report. Headless timings cover the
 whole invocation, not just provider first-token latency. Use Direct HTTP for
 native protocol details or controlled tokenization. Schedules retain their
@@ -175,13 +180,20 @@ own execution choice; old schedules incur no new optional costs.
 
 The original five extra sections use up to twelve requests per complete pass
 (eleven on Chat). Dated knowledge adds one per pass; the tokenizer bank adds
-up to the selected cap plus two controls. With five passes of each section,
-twenty classifier probes and ten fingerprint rounds, the maximum plan is
-30 fingerprint prompts plus 87 diagnostic requests per model (82 on Chat),
-before fingerprint protocol retries. Public reference GETs are counted
-separately. This is a request estimate, not a spending limit: long drawings
-and reasoning can cost much more than short text. Native checks do not retry
-on another protocol or silently remove unsupported settings.
+up to the selected cap plus two controls. Wrapper counts add four count-only
+requests per pass on supported protocols, and the behavioral profile adds six
+inference requests per pass. With five passes of each section, twenty
+classifier probes and ten fingerprint rounds, the maximum selected plan is
+30 fingerprint prompts plus 137 diagnostic requests per model (112 on Chat,
+where wrapper counts are unsupported). Codex/Claude headless execution skips
+the unsupported native diagnostics described above.
+
+These totals exclude fingerprint protocol retries and bounded throttle
+retries, which can add up to three rejected-attempt retries per request.
+Public reference GETs are counted separately. This is a request estimate,
+not a spending limit: long drawings and reasoning can cost much more than
+short text. Native checks never switch protocols or silently remove
+unsupported settings after a rejection.
 
 Normal tests use synthetic counters and disposable loopback providers. The
 optional installed-client test requires **EXO_DUBIAS_TEST_CLIENTS=1** and runs

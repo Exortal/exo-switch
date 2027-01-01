@@ -53,6 +53,7 @@ impl Session<'_> {
         let control = bank.wrap("");
         let (baseline, first) = self.classification_count(&control).await?;
         row.record(&first);
+        let mut reported = first.reported.clone();
         let mut classifier = Some(
             tokenizer::Classifier::new(bank, baseline, self.plan.classify)
                 .map_err(|_| Problem::Invalid("Invalid tokenizer baseline or budget."))?,
@@ -72,7 +73,7 @@ impl Session<'_> {
                 classifier = Some(returned);
                 let Some((index, prompt)) = next else { break; };
                 let (tokens, reply) = self.classification_count(&prompt).await?;
-                if !first.reported.is_empty() && !reply.reported.is_empty() && first.reported != reply.reported {
+                if !stable_model(&mut reported, &reply.reported) {
                     return Err(Problem::Invalid("Model ID changed during tokenizer sampling."));
                 }
                 let delta = i64::try_from(i128::from(tokens) - i128::from(baseline))
@@ -80,7 +81,7 @@ impl Session<'_> {
                 classifier.as_mut().unwrap().observe(index, delta).map_err(|_| Problem::Invalid("Invalid tokenizer observation."))?;
             }
             let (tokens, reply) = self.classification_count(&control).await?;
-            if !first.reported.is_empty() && !reply.reported.is_empty() && first.reported != reply.reported {
+            if !stable_model(&mut reported, &reply.reported) {
                 return Err(Problem::Invalid("Model ID changed on the repeated tokenizer baseline."));
             }
             classifier.as_mut().unwrap().baseline_again(tokens).map_err(|_| Problem::Invalid("Invalid repeated tokenizer baseline."))?;
@@ -213,7 +214,9 @@ mod tests {
                     classify: 8,
                     ..Default::default()
                 },
-                references: HashMap::new(),
+                references: References::default(),
+                control: &throttle::Control::new("p", &cfg.providers["p"], AuditPlan::default()),
+                hints: Default::default(),
                 requests: 0,
             };
             let mut row = Observation::default();

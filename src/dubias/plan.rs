@@ -1,4 +1,4 @@
-//! Settings for a single audit. Legacy schedules and requests have no extra cost.
+//! Settings for a single audit. Legacy schedules enable no optional checks.
 use super::pelican::Profile;
 use super::*;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
@@ -60,6 +60,16 @@ impl Agent {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(super) struct AuditPlan {
+    /// Zero is dynamic; a positive cap is still lowered on provider throttles.
+    pub(super) concurrency: u8,
+    /// Zero learns from rejection/reset headers; otherwise space request starts.
+    pub(super) rpm: u16,
+    pub(super) wrapper: u8,
+    pub(super) behavior: u8,
+    pub(super) wrapper_expected: u64,
+    pub(super) wrapper_tolerance: u16,
+    pub(super) weighted: bool,
+    pub(super) weights: weighted::Weights,
     /// Percentages, compared without rounding. Agreement is over planned rounds.
     pub(super) threshold: u8,
     pub(super) agreement: u8,
@@ -83,6 +93,14 @@ pub(super) struct AuditPlan {
 impl Default for AuditPlan {
     fn default() -> Self {
         Self {
+            concurrency: 0,
+            rpm: 0,
+            wrapper: 0,
+            behavior: 0,
+            wrapper_expected: 0,
+            wrapper_tolerance: 16,
+            weighted: false,
+            weights: weighted::Weights::default(),
             threshold: 90,
             agreement: 51,
             extend_to: 0,
@@ -106,6 +124,8 @@ impl Default for AuditPlan {
 impl AuditPlan {
     pub(super) fn valid(self, prompts: usize, rounds: usize) -> bool {
         let passes = [
+            self.wrapper,
+            self.behavior,
             self.tools,
             self.tokenizer,
             self.thinking,
@@ -114,6 +134,11 @@ impl AuditPlan {
             self.knowledge,
         ];
         (1..=PROMPTS).contains(&prompts)
+            && usize::from(self.concurrency) <= throttle::MAX
+            && self.rpm <= 6000
+            && self.wrapper_expected <= 100_000_000
+            && self.wrapper_tolerance <= 1000
+            && self.weights.valid()
             && (1..=10).contains(&rounds)
             && (prompts == PROMPTS || rounds == 1)
             && (50..=100).contains(&self.threshold)
@@ -154,7 +179,7 @@ impl AutoVerify {
         (self.enabled && self.valid()).then_some(Pace {
             rounds: self.rounds,
             audit: self.audit,
-            ..Pace::unhurried()
+            ..Pace::default()
         })
     }
 }

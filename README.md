@@ -85,6 +85,10 @@ estimates are not invoices. Balance and quota reports depend on the provider.
   Scheduled audits and automatic extensions are separate opt-ins. See the
   [model check guide and offline benchmark](docs/MODEL_CHECKS.md) for costs,
   interpretation and known limitations.
+  [Provider concurrency](docs/DUBIAS_CONCURRENCY.md) is dynamic by default;
+  optional fixed/RPM caps still back off on explicit throttles.
+  Optional [wrapper/behavior profiles and review weights](docs/DUBIAS_PROFILES.md)
+  flag changes without claiming to recover hidden prompts or identify origin.
 - Location lookup can share public IPs with geolocation services. Balance refresh,
   skill discovery, marketplace actions and release checks contact their respective
   services. Review **Show what is left** before enabling periodic balance requests.

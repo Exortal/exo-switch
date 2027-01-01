@@ -70,6 +70,7 @@ fn sends_as_many_prompts_as_chosen() {
                 (1, false, 1),
                 (2, false, 2),
                 (3, false, 3),
+                (9, false, 9),
                 (3, true, 1),
                 (2, true, 1),
             ] {
@@ -92,7 +93,15 @@ fn sends_as_many_prompts_as_chosen() {
                         one_by_one,
                         ..Default::default()
                     },
-                    &stop
+                    &stop,
+                    &throttle::Control::new(
+                        "a",
+                        &entry,
+                        AuditPlan {
+                            concurrency: if one_by_one { 1 } else { prompts as u8 },
+                            ..Default::default()
+                        }
+                    )
                 )
                 .await
                 .is_some());
@@ -132,6 +141,8 @@ fn invalid_round_plans_never_queue_prompts() {
                 json!({"only":true}),
                 json!({"tools":6}),
                 json!({"trigger":0}),
+                json!({"concurrency":33}),
+                json!({"rpm":6001}),
             ] {
                 let req = serde_json::from_value(
                     json!({"targets":[{"pid":"a","model":"m"}],"audit":audit}),
@@ -194,7 +205,10 @@ fn three_rounds_against_a_loopback_replay() {
                         rounds: 3,
                         ..Default::default()
                     },
-                    stopper(false).subscribe()
+                    (
+                        &stopper(false).subscribe(),
+                        &throttle::Control::new("a", &cfg.providers["a"], AuditPlan::default())
+                    )
                 )
                 .await
             );
@@ -280,7 +294,8 @@ fn one_extension_then_replay_exclusion() {
                     extend_to: 3,
                     ..Default::default()
                 },
-                ..Pace::unhurried()
+                one_by_one: true,
+                ..Default::default()
             };
             assert!(
                 verify(
@@ -289,7 +304,10 @@ fn one_extension_then_replay_exclusion() {
                     &cfg,
                     &mut record,
                     pace,
-                    stopper(false).subscribe()
+                    (
+                        &stopper(false).subscribe(),
+                        &throttle::Control::new("a", &cfg.providers["a"], pace.plan())
+                    )
                 )
                 .await
             );
@@ -320,6 +338,14 @@ fn stopping_sends_no_more_prompts() {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 stopper(false).send_modify(|n| *n += 1);
             };
+            let control = throttle::Control::new(
+                "a",
+                &entry,
+                AuditPlan {
+                    concurrency: 1,
+                    ..Default::default()
+                },
+            );
             let (finished, _) = tokio::join!(
                 gather(
                     &state,
@@ -331,7 +357,8 @@ fn stopping_sends_no_more_prompts() {
                         one_by_one: true,
                         ..Default::default()
                     },
-                    &stop
+                    &stop,
+                    &control
                 ),
                 halt
             );
@@ -343,6 +370,158 @@ fn stopping_sends_no_more_prompts() {
             );
         });
     });
+}
+
+#[test]
+fn provider_budgets_parallelize_checks_and_recover_from_lower_caps() {
+    run(
+        "provider_budgets_parallelize_checks_and_recover_from_lower_caps",
+        || {
+            wait(async {
+                use axum::response::IntoResponse;
+                for (cap, provider_cap) in [(1, 8), (8, 2), (0, 3)] {
+                    let seen = Arc::new(Seen::default());
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let throttles = Arc::new(AtomicUsize::new(0));
+                    let (s, n, rejects) = (seen.clone(), calls.clone(), throttles.clone());
+                    let handler = move || {
+                        let (s, n, rejects) = (s.clone(), n.clone(), rejects.clone());
+                        async move {
+                            n.fetch_add(1, SeqCst);
+                            let active = s.now.fetch_add(1, SeqCst) + 1;
+                            s.most.fetch_max(active, SeqCst);
+                            if active > provider_cap {
+                                s.now.fetch_sub(1, SeqCst);
+                                rejects.fetch_add(1, SeqCst);
+                                return (
+                                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                    [("retry-after", "0")],
+                                    "fixture-only secret",
+                                )
+                                    .into_response();
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            s.now.fetch_sub(1, SeqCst);
+                            Json(json!({"model":"m","choices":[{"finish_reason":"stop","message":{"content":"hawk"}}]})).into_response()
+                        }
+                    };
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let state = exo(&format!("http://{}/v1", listener.local_addr().unwrap()));
+                    let server = tokio::spawn(async move {
+                        axum::serve(listener, Router::new().fallback(post(handler))).await
+                    });
+                    let cfg = state.config_snapshot();
+                    let plan = AuditPlan {
+                        only: true,
+                        extended: 3,
+                        concurrency: cap,
+                        ..Default::default()
+                    };
+                    let control = throttle::Control::new("a", &cfg.providers["a"], plan);
+                    let mut record = Record {
+                        pid: "a".into(),
+                        model: "m".into(),
+                        audit: Some(plan),
+                        ..Default::default()
+                    };
+                    audit::run(
+                        &state,
+                        &cfg,
+                        &mut record,
+                        plan,
+                        &stopper(false).subscribe(),
+                        &control,
+                    )
+                    .await;
+                    let report = control.report();
+                    assert_eq!(record.checks.len(), 15, "cap {cap}: {}", record.note);
+                    assert_eq!(report.requests, calls.load(SeqCst));
+                    assert_eq!(
+                        serde_json::to_value(&record.checks)
+                            .unwrap()
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|r| r["requests"].as_u64().unwrap())
+                            .sum::<u64>(),
+                        report.requests as u64
+                    );
+                    assert_eq!(report.throttles, throttles.load(SeqCst));
+                    assert_eq!(report.requests - report.throttles, 15);
+                    assert!(!serde_json::to_string(&record)
+                        .unwrap()
+                        .contains("fixture-only"));
+                    if cap == 1 {
+                        assert_eq!(seen.most.load(SeqCst), 1);
+                    } else {
+                        assert!(seen.most.load(SeqCst) > 1);
+                    }
+                    if cap == 8 {
+                        assert!(report.throttles > 0);
+                    }
+                    if cap > 0 {
+                        assert!(report.peak <= usize::from(cap));
+                    }
+                    assert!(
+                        report.effective
+                            <= if cap == 0 {
+                                throttle::MAX
+                            } else {
+                                usize::from(cap)
+                            }
+                    );
+                    server.abort();
+                    hub().run = None;
+                }
+            });
+        },
+    );
+}
+
+#[test]
+fn disabling_a_schedule_while_it_waits_does_not_send_a_prompt() {
+    run(
+        "disabling_a_schedule_while_it_waits_does_not_send_a_prompt",
+        || {
+            wait(async {
+                let seen = Arc::new(Seen::default());
+                let state = exo(&provider(seen.clone()).await);
+                state.update_config(|c| c.dubias.enabled = true);
+                let cfg = state.config_snapshot();
+                let entry = &cfg.providers["a"];
+                let control = throttle::Control::new(
+                    "a",
+                    entry,
+                    AuditPlan {
+                        concurrency: 1,
+                        ..Default::default()
+                    },
+                );
+                let stop = stopper(false).subscribe();
+                let held = control.acquire(&stop).await.unwrap();
+                let question = Question {
+                    entry,
+                    model: "m",
+                    prompt: "OK",
+                    max: 16,
+                };
+                let extra = Extra {
+                    control: Some(control.clone()),
+                    schedule: Some(cfg.dubias.clone()),
+                    ..Default::default()
+                };
+                let request = ask(&state, "a", question, extra, stop.clone(), |_| {});
+                let disable = async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    state.update_config(|c| c.dubias.enabled = false);
+                    drop(held);
+                };
+                let (result, _) = tokio::join!(request, disable);
+                assert!(result.is_err());
+                assert_eq!(seen.most.load(SeqCst), 0);
+            });
+        },
+    );
 }
 
 async fn compare(state: &Arc<AppState>, against: Value) -> Value {

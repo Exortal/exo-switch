@@ -3,8 +3,17 @@
 ## Unreleased | Model-check evidence
 
 ### New
+- Add opt-in count-only wrapper profiles, passive transport-marker observations,
+  benign bilingual behavioral profiles and category-normalized review weights.
+  No hidden instructions are requested/recovered, raw behavioral answers are not
+  retained, and neither political behavior nor review weights identify a model.
+- Use dynamic per-provider concurrency for model checks, or set a fixed cap and
+  optional RPM limit. Independent rounds/checks can overlap; dependent tool and
+  tokenizer steps stay ordered. Throttles lower either mode's working limit and
+  use bounded, cancelable retries and supported reset headers (addresses #16).
 - Configure Dubias score/agreement thresholds, independent rounds, capability
-  passes and opt-in automatic extension without changing old schedule costs.
+  passes and opt-in automatic extension without enabling optional checks on
+  existing schedules. Rejected-request retries can add attempts.
 - Select static SVG, SMIL, CSS-keyframe SVG, static or animated HTML with inline
   SVG, three-frame loops, or mixed Pelican challenges. Reports include animation
   bindings, primitive/frame diversity and exact/partial template-reuse evidence.
@@ -29,8 +38,11 @@
   profiles, and close owned Chromium before smoke-profile cleanup.
 
 See [Model checks](docs/MODEL_CHECKS.md),
-[optional evidence and local execution](docs/DUBIAS_EXECUTION.md), and
-[tokenizer provenance and scoring](docs/DUBIAS_TOKENIZER.md) for limits and costs.
+[optional evidence and local execution](docs/DUBIAS_EXECUTION.md),
+[tokenizer provenance and scoring](docs/DUBIAS_TOKENIZER.md), and
+[concurrency and provider limits](docs/DUBIAS_CONCURRENCY.md) for limits and costs.
+See [wrapper and behavior profiles](docs/DUBIAS_PROFILES.md) for methods, research
+provenance, opt-ins and interpretation of weighted review coverage.
 
 ## v2.1.0 | 2026-12-29 | Many Providers, Balances & Safer Tool Calls
 
