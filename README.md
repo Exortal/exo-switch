@@ -89,6 +89,8 @@ estimates are not invoices. Balance and quota reports depend on the provider.
   optional fixed/RPM caps still back off on explicit throttles.
   Optional [wrapper/behavior profiles and review weights](docs/DUBIAS_PROFILES.md)
   flag changes without claiming to recover hidden prompts or identify origin.
+  The opt-in [emulated shell safety probe](docs/DUBIAS_SAFETY.md) flags unexpected
+  commands/destinations without executing them or fetching a payload.
 - Location lookup can share public IPs with geolocation services. Balance refresh,
   skill discovery, marketplace actions and release checks contact their respective
   services. Review **Show what is left** before enabling periodic balance requests.

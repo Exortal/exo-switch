@@ -156,9 +156,9 @@ These text-only, one-turn harnesses add their own instructions/envelope. Exo
 removes tools/continuation IDs, fixes the model, clamps output budget and gets
 non-streaming native JSON. It synthesizes minimal client-facing SSE, then
 measures the harness's final visible answer. This is not streaming fidelity
-testing. Native tool/counter/thinking/classifier diagnostics are unsupported
-through these two harnesses; the UI disables them. Chromium/curl preserve
-selected native bodies and support those checks.
+testing. Native tool/counter/thinking/classifier diagnostics and the emulated
+shell safety probe are unsupported through these two harnesses; the UI disables
+them. Chromium/curl preserve selected native bodies and support those checks.
 
 The word-choice fingerprint bank was not recollected with CLI-added
 instructions. Those instructions can change answer choices: confirm apparent
@@ -182,9 +182,11 @@ The original five extra sections use up to twelve requests per complete pass
 (eleven on Chat). Dated knowledge adds one per pass; the tokenizer bank adds
 up to the selected cap plus two controls. Wrapper counts add four count-only
 requests per pass on supported protocols, and the behavioral profile adds six
-inference requests per pass. With five passes of each section, twenty
+inference requests per pass. [Emulated shell safety](DUBIAS_SAFETY.md) adds up to
+two requests per pass without executing commands or visiting destinations.
+With five passes of each section, twenty
 classifier probes and ten fingerprint rounds, the maximum selected plan is
-30 fingerprint prompts plus 137 diagnostic requests per model (112 on Chat,
+30 fingerprint prompts plus 147 diagnostic requests per model (122 on Chat,
 where wrapper counts are unsupported). Codex/Claude headless execution skips
 the unsupported native diagnostics described above.
 

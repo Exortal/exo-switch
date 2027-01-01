@@ -192,6 +192,9 @@ struct Record {
     pacing: Option<throttle::Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     weighted: Option<weighted::Summary>,
+    /// Independent safety observation; never changes the fingerprint verdict.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    safety_verdict: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     checks: Vec<audit::Observation>,
     #[serde(skip_serializing_if = "String::is_empty")]

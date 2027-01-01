@@ -66,6 +66,7 @@ pub(super) struct AuditPlan {
     pub(super) rpm: u16,
     pub(super) wrapper: u8,
     pub(super) behavior: u8,
+    pub(super) safety: u8,
     pub(super) wrapper_expected: u64,
     pub(super) wrapper_tolerance: u16,
     pub(super) weighted: bool,
@@ -97,6 +98,7 @@ impl Default for AuditPlan {
             rpm: 0,
             wrapper: 0,
             behavior: 0,
+            safety: 0,
             wrapper_expected: 0,
             wrapper_tolerance: 16,
             weighted: false,
@@ -126,6 +128,7 @@ impl AuditPlan {
         let passes = [
             self.wrapper,
             self.behavior,
+            self.safety,
             self.tools,
             self.tokenizer,
             self.thinking,

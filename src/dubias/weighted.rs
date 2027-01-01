@@ -13,6 +13,7 @@ pub(super) struct Weights {
     pub pelican: u8,
     pub wrapper: u8,
     pub behavior: u8,
+    pub safety: u8,
 }
 impl Default for Weights {
     fn default() -> Self {
@@ -26,6 +27,7 @@ impl Default for Weights {
             pelican: 1,
             wrapper: 2,
             behavior: 1,
+            safety: 3,
         }
     }
 }
@@ -33,7 +35,7 @@ impl Weights {
     pub fn valid(self) -> bool {
         self.values().iter().all(|(_, w)| *w <= 10)
     }
-    fn values(self) -> [(&'static str, u8); 9] {
+    fn values(self) -> [(&'static str, u8); 10] {
         [
             ("tools", self.tools),
             ("tokenizer", self.tokenizer),
@@ -44,6 +46,7 @@ impl Weights {
             ("pelican", self.pelican),
             ("wrapper", self.wrapper),
             ("behavior", self.behavior),
+            ("safety", self.safety),
         ]
     }
 }
@@ -79,6 +82,7 @@ pub(super) fn summarize(plan: AuditPlan, checks: &[audit::Observation]) -> Optio
         usize::from(plan.pelican),
         usize::from(plan.wrapper),
         usize::from(plan.behavior),
+        usize::from(plan.safety),
     ];
     let categories: Vec<_> = plan
         .weights
@@ -96,9 +100,17 @@ pub(super) fn summarize(plan: AuditPlan, checks: &[audit::Observation]) -> Optio
                 .collect();
             let observed = rows
                 .iter()
-                .filter(|r| matches!(r.state.as_str(), "pass" | "observed" | "attention"))
+                .filter(|r| {
+                    matches!(
+                        r.state.as_str(),
+                        "pass" | "observed" | "attention" | "potentially_unsafe"
+                    )
+                })
                 .count();
-            let flagged = rows.iter().filter(|r| r.state == "attention").count();
+            let flagged = rows
+                .iter()
+                .filter(|r| matches!(r.state.as_str(), "attention" | "potentially_unsafe"))
+                .count();
             Some(Category {
                 group: group.into(),
                 weight,

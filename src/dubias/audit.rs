@@ -8,6 +8,7 @@ use serde_json::Value;
 
 mod classify;
 mod profile;
+mod safety;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -45,6 +46,8 @@ pub(super) struct Observation {
     behavior: Option<profile::Behavior>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     transport_hints: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    safety: Option<safety::Evidence>,
 }
 
 impl Observation {
@@ -74,6 +77,7 @@ enum Check {
     Knowledge,
     Wrapper,
     Behavior,
+    Safety,
 }
 
 impl Check {
@@ -81,6 +85,7 @@ impl Check {
         match self {
             Self::Wrapper => "Wrapper counts",
             Self::Behavior => "Behavioral response profile",
+            Self::Safety => "Emulated shell safety",
             Self::Tools => "Forced tool + result",
             Self::Tokenizer => "Input token counts",
             Self::Thinking => "Thinking signals",
@@ -104,6 +109,7 @@ impl Check {
             Self::Knowledge => "knowledge",
             Self::Wrapper => "wrapper",
             Self::Behavior => "behavior",
+            Self::Safety => "safety",
             _ => "extended",
         }
     }
@@ -208,6 +214,7 @@ pub(super) async fn run(
         (Pelican, plan.pelican),
         (Wrapper, plan.wrapper),
         (Behavior, plan.behavior),
+        (Safety, plan.safety),
     ];
     let references = References::default();
     let target = Target {
@@ -260,6 +267,7 @@ pub(super) async fn run(
         r.checks = rows.values().cloned().collect();
         r.pacing = Some(control.report());
         r.weighted = weighted::summarize(plan, &r.checks);
+        r.safety_verdict = safety::verdict(plan, &r.checks).into();
         hub().run = Some(r.clone());
         tell(state);
         if halt {
@@ -280,6 +288,7 @@ pub(super) async fn run(
         compare_history(r, &h.history);
     }
     r.weighted = weighted::summarize(plan, &r.checks);
+    r.safety_verdict = safety::verdict(plan, &r.checks).into();
 }
 
 fn compare_history(r: &mut Record, history: &[Record]) {
@@ -402,7 +411,10 @@ impl Session<'_> {
         let began = Instant::now();
         let before = self.requests;
         let native = !self.plan.execution.harness()
-            || !matches!(kind, Tools | Tokenizer | Thinking | Classify | Wrapper);
+            || !matches!(
+                kind,
+                Tools | Tokenizer | Thinking | Classify | Wrapper | Safety
+            );
         let compatible = styles(
             &self.target.pid,
             &self.cfg.providers[&self.target.pid],
@@ -425,6 +437,7 @@ impl Session<'_> {
                 Knowledge => self.knowledge(&mut row).await,
                 Wrapper => self.wrapper(&mut row).await,
                 Behavior => self.behavior(&mut row).await,
+                Safety => self.safety(&mut row).await,
                 _ => self.extended(kind, &mut row).await,
             }
         };

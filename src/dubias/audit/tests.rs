@@ -52,6 +52,7 @@ fn schedules_never_inherit_manual_costs() {
         json!({"rpm":6001}),
         json!({"wrapper":6}),
         json!({"behavior":6}),
+        json!({"safety":6}),
         json!({"wrapper_tolerance":1001}),
         json!({"weights":{"tools":11}}),
     ] {

@@ -10,6 +10,8 @@ or establish which weights generated a particular answer.
 See [wrapper/behavior profiles and review weighting](DUBIAS_PROFILES.md) for
 count-only system-field controls and descriptive political/historical probes.
 All are independently opt-in and never contribute an identity vote.
+The separate [emulated shell safety probe](DUBIAS_SAFETY.md) can flag
+**Potentially unsafe** without executing a command or following a destination.
 
 | Check | What it measures | What to inspect |
 | --- | --- | --- |

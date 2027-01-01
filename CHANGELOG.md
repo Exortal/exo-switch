@@ -3,6 +3,10 @@
 ## Unreleased | Model-check evidence
 
 ### New
+- Add an opt-in emulated read-only shell tripwire with an independent
+  **Potentially unsafe** subverdict. Inspect commands and destination hints
+  without executing them, reading real files or fetching payloads. No findings
+  is not a safety guarantee; flagged behavior does not establish provider intent.
 - Add opt-in count-only wrapper profiles, passive transport-marker observations,
   benign bilingual behavioral profiles and category-normalized review weights.
   No hidden instructions are requested/recovered, raw behavioral answers are not

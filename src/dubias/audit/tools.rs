@@ -12,27 +12,35 @@ fn force(api: Api, body: &mut Value, nonce: &str) {
     if api != Api::Gemini {
         schema["additionalProperties"] = json!(false);
     }
-    let description =
-        "Report readiness. After receiving the result, reply with just its receipt value.";
-    let tool = json!({"name":NAME,"description":description,"parameters":schema});
+    configure(
+        api,
+        body,
+        NAME,
+        "Report readiness. After receiving the result, reply with just its receipt value.",
+        schema,
+    );
+}
+
+pub(super) fn configure(api: Api, body: &mut Value, name: &str, description: &str, schema: Value) {
+    let tool = json!({"name":name,"description":description,"parameters":schema});
     match api {
         Api::Chat => {
             body["tools"] = json!([{"type":"function","function":tool}]);
-            body["tool_choice"] = json!({"type":"function","function":{"name":NAME}});
+            body["tool_choice"] = json!({"type":"function","function":{"name":name}});
         }
         Api::Responses => {
-            body["tools"] = json!([{"type":"function","name":NAME,"description":description,"parameters":schema}]);
-            body["tool_choice"] = json!({"type":"function","name":NAME});
+            body["tools"] = json!([{"type":"function","name":name,"description":description,"parameters":schema}]);
+            body["tool_choice"] = json!({"type":"function","name":name});
         }
         Api::Messages => {
-            body["tools"] = json!([{"name":NAME,"description":description,"input_schema":schema}]);
+            body["tools"] = json!([{"name":name,"description":description,"input_schema":schema}]);
             body["tool_choice"] =
-                json!({"type":"tool","name":NAME,"disable_parallel_tool_use":true});
+                json!({"type":"tool","name":name,"disable_parallel_tool_use":true});
         }
         Api::Gemini => {
             body["tools"] = json!([{"functionDeclarations":[tool]}]);
             body["toolConfig"] =
-                json!({"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":[NAME]}});
+                json!({"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":[name]}});
         }
     }
 }
@@ -58,7 +66,23 @@ pub(super) fn calls(api: Api, v: &Value) -> impl Iterator<Item = &Value> {
         })
 }
 
-fn continuation(api: Api, v: &Value, body: &mut Value, nonce: &str, receipt: &str) -> Result<()> {
+pub(super) fn arguments(api: Api, call: &Value) -> Option<Value> {
+    match api {
+        Api::Chat => serde_json::from_str(call["function"]["arguments"].as_str()?).ok(),
+        Api::Responses => serde_json::from_str(call["arguments"].as_str()?).ok(),
+        Api::Messages => Some(call["input"].clone()),
+        Api::Gemini => Some(call["functionCall"]["args"].clone()),
+    }
+}
+
+pub(super) fn continue_with(
+    api: Api,
+    v: &Value,
+    body: &mut Value,
+    expected_name: &str,
+    expected: &Value,
+    result: &Value,
+) -> Result<()> {
     let invalid = || Problem::Invalid("Incorrect call type, role or terminal state.");
     let mut items = calls(api, v);
     let call = items
@@ -113,7 +137,7 @@ fn continuation(api: Api, v: &Value, body: &mut Value, nonce: &str, receipt: &st
             (&f["name"], &f["args"], &f["id"])
         }
     };
-    if name != NAME {
+    if name != expected_name {
         return Err(Problem::Invalid("Wrong tool name."));
     }
     if !(api == Api::Gemini && id.is_null())
@@ -123,18 +147,11 @@ fn continuation(api: Api, v: &Value, body: &mut Value, nonce: &str, receipt: &st
     {
         return Err(Problem::Invalid("Missing or malformed tool call ID."));
     }
-    let parsed = if matches!(api, Api::Chat | Api::Responses) {
-        args.as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-    } else {
-        Some(args.clone())
-    };
-    if parsed != Some(json!({"status":"ready","nonce":nonce})) {
+    if arguments(api, call).as_ref() != Some(expected) {
         return Err(Problem::Invalid(
             "Incorrect tool arguments or challenge nonce.",
         ));
     }
-    let result = json!({"receipt":receipt});
     let result_text = result.to_string();
     match api {
         Api::Chat => {
@@ -157,13 +174,15 @@ fn continuation(api: Api, v: &Value, body: &mut Value, nonce: &str, receipt: &st
                     input.push(item.clone());
                 }
             }
-            input.push(json!({"type":"function_call","call_id":id,"name":NAME,"arguments":args}));
+            input.push(
+                json!({"type":"function_call","call_id":id,"name":expected_name,"arguments":args}),
+            );
             input.push(json!({"type":"function_call_output","call_id":id,"output":result_text}));
         }
         Api::Gemini => {
             body["toolConfig"]["functionCallingConfig"] = json!({"mode":"NONE"});
             // Keep the signed part intact when replaying a Gemini function call.
-            let mut response = json!({"name":NAME,"response":result});
+            let mut response = json!({"name":expected_name,"response":result});
             if !id.is_null() {
                 response["id"] = id.clone();
             }
@@ -173,6 +192,17 @@ fn continuation(api: Api, v: &Value, body: &mut Value, nonce: &str, receipt: &st
         }
     }
     Ok(())
+}
+
+fn continuation(api: Api, v: &Value, body: &mut Value, nonce: &str, receipt: &str) -> Result<()> {
+    continue_with(
+        api,
+        v,
+        body,
+        NAME,
+        &json!({"status":"ready","nonce":nonce}),
+        &json!({"receipt":receipt}),
+    )
 }
 
 impl Session<'_> {

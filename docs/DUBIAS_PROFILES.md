@@ -89,14 +89,16 @@ Changes flag manual review, never automatic origin or identity attribution.
 
 Enable **Weighted review summary** to set importance from 0–10 for tools,
 count comparison, tokenizer bank, thinking, extended tasks, dated knowledge,
-artwork, wrapper counts and behavior. Zero ignores that category. The
+artwork, wrapper counts, behavior and [emulated shell safety](DUBIAS_SAFETY.md).
+Zero ignores that category. The
 editable defaults are review priorities, **not learned identification weights**.
 Enabling weights sends no additional requests and does not change fingerprint
 thresholds, round agreement or identity decisions.
 
 For each enabled nonzero-weight category, observed coverage is the number
-of completed `pass`, `observed` or `attention` rows divided by planned rows.
-Flagged coverage counts only `attention` rows over that same denominator.
+of completed `pass`, `observed`, `attention` or `potentially_unsafe` rows divided
+by planned rows. Flagged coverage counts `attention` and `potentially_unsafe`
+rows over that same denominator.
 The report averages these fractions by category weight and separately shows
 unobserved importance. Expand **Weighted review coverage** for each category's
 importance, planned/observed rows and flagged rows. Failed, unsupported,

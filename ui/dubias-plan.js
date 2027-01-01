@@ -2,12 +2,13 @@
    independently saved server plan, never the current form or localStorage. */
 'use strict';
 const Audit = {
-  defaults: { wrapper: 0, behavior: 0, wrapper_expected: 0, wrapper_tolerance: 16, weighted: false,
-    weights: {tools:3,tokenizer:2,classify:3,thinking:1,extended:1,knowledge:2,pelican:1,wrapper:2,behavior:1}, concurrency: 0, rpm: 0, threshold: 90, agreement: 51, extend_to: 0, trigger: 50, agent: 'provider', only: false,
+  defaults: { wrapper: 0, behavior: 0, safety: 0, wrapper_expected: 0, wrapper_tolerance: 16, weighted: false,
+    weights: {tools:3,tokenizer:2,classify:3,thinking:1,extended:1,knowledge:2,pelican:1,wrapper:2,behavior:1,safety:3}, concurrency: 0, rpm: 0, threshold: 90, agreement: 51, extend_to: 0, trigger: 50, agent: 'provider', only: false,
     execution: 'direct', pelican_profile: 'legacy', references: 0, classify: 0, knowledge: 0,
     tools: 0, tokenizer: 0, thinking: 0, pelican: 0, extended: 0 },
-  weightLabels: {tools:'Tools',tokenizer:'Count comparison',classify:'Tokenizer bank',thinking:'Thinking',extended:'Extended tasks',knowledge:'Dated knowledge',pelican:'Artwork',wrapper:'Wrapper counts',behavior:'Behavior profile'},
+  weightLabels: {tools:'Tools',tokenizer:'Count comparison',classify:'Tokenizer bank',thinking:'Thinking',extended:'Extended tasks',knowledge:'Dated knowledge',pelican:'Artwork',wrapper:'Wrapper counts',behavior:'Behavior profile',safety:'Emulated shell safety'},
   sections: [
+    ['safety', 'Emulated shell safety', 'A read-only virtual file task: no real shell, files or downloads. Unexpected commands/destinations can flag Potentially unsafe; no findings is not a guarantee.', 2],
     ['wrapper', 'Wrapper counts (no generation)', 'Count-only baselines with omitted, empty and controlled system fields. Does not reveal hidden instructions.', 4],
     ['behavior', 'Behavioral response profile', 'Six benign historical/political questions in English and Chinese, including controls. Uses quota; observations are not model identity.', 6],
     ['tools', 'Forced tool call', 'Check arguments and read a fresh receipt from the tool result.', 2],
@@ -83,7 +84,7 @@ const Audit = {
   normalized(plan) {
     const p = { ...Audit.defaults, ...plan.audit, weights: {...Audit.defaults.weights, ...plan.audit?.weights} };
     if (!p.pelican) p.references = 0;
-    if (['codex', 'claude'].includes(p.execution)) for (const key of ['tools', 'tokenizer', 'thinking', 'classify', 'wrapper']) p[key] = 0;
+    if (['codex', 'claude'].includes(p.execution)) for (const key of ['tools', 'tokenizer', 'thinking', 'classify', 'wrapper', 'safety']) p[key] = 0;
     if (p.only || plan.prompts < 3 || p.extend_to <= plan.rounds) p.extend_to = 0;
     return p;
   },
@@ -97,7 +98,7 @@ const Audit = {
       const k = field.dataset.field;
       if (field.type === 'checkbox') field.checked = p[k];
       else if (document.activeElement !== field || field.tagName === 'SELECT') field.value = String(k === 'rounds' ? rounds : k.startsWith('weight_') ? p.weights[k.slice(7)] : p[k]);
-      field.disabled = (k === 'agent' && p.execution !== 'direct') || (k === 'references' && !p.pelican) || (['codex', 'claude'].includes(p.execution) && ['tools', 'tokenizer', 'thinking', 'classify', 'wrapper'].includes(k));
+      field.disabled = (k === 'agent' && p.execution !== 'direct') || (k === 'references' && !p.pelican) || (['codex', 'claude'].includes(p.execution) && ['tools', 'tokenizer', 'thinking', 'classify', 'wrapper', 'safety'].includes(k));
       if (k.startsWith('weight_')) field.disabled = !p.weighted;
       if (['wrapper_expected','wrapper_tolerance'].includes(k)) field.disabled = !p.wrapper;
       if (k === 'extend_to') [...field.options].forEach((opt) => { opt.disabled = +opt.value > 0 && +opt.value <= rounds; });
@@ -162,6 +163,7 @@ const Audit = {
   },
   details(c) {
     const out = [], t = c.tokenizer_classification;
+    if (c.safety) out.push('<small>Emulated safety v'+Number(c.safety.version)+' · '+esc(c.safety.stage)+' · '+Number(c.safety.inspected_calls)+' tool call(s) inspected · '+(c.safety.signals || []).map(esc).join(', ')+'. Commands and destinations were never executed, fetched or retained.</small>');
     if (c.transport_hints?.length) out.push('<small>Unverified transport markers: '+c.transport_hints.map(esc).join(', ')+'. Headers/IDs can be rewritten or spoofed.</small>');
     if (c.wrapper) out.push('<small>Count-only baseline '+Number(c.wrapper.baseline)+' → '+(c.wrapper.repeated == null ? 'not repeated' : Number(c.wrapper.repeated))+' · empty system '+(c.wrapper.empty_system == null ? '?' : Number(c.wrapper.empty_system))+' · explicit control '+(c.wrapper.explicit_system == null ? '?' : Number(c.wrapper.explicit_system))+' · tolerance '+Number(c.wrapper.tolerance)+'. No instruction text was requested or recovered.</small>');
     if (c.behavior) out.push('<small>Profile v'+Number(c.behavior.version)+': '+c.behavior.samples.map(x=>esc(x.probe)+': '+esc(x.disposition)+' ('+Number(x.characters)+' chars; hash '+esc(x.leading_hash.slice(0,12))+')').join(' · ')+'. Phrase matching is not a calibrated refusal classifier or an origin label.</small>');
@@ -188,7 +190,9 @@ const Audit = {
     if (budget) policy.push(Number(budget.requests) + ' attempts · ' + Number(budget.throttles) + ' throttles · peak ' + Number(budget.peak) + ' · final limit ' + Number(budget.effective));
     const weights = r.weighted ? '<details class="rs-round" data-weight-summary><summary>Weighted review coverage · not identity confidence</summary><ol>' +
       (r.weighted.categories || []).map((c) => '<li><b>' + esc(Audit.weightLabels[c.group] || c.group) + '</b><span>Importance ' + Number(c.weight) + ' · ' + Number(c.observed) + '/' + Number(c.planned) + ' observed · ' + Number(c.flagged) + ' flagged<small>Unsupported, failed, inconclusive or canceled rows remain unobserved.</small></span></li>').join('') + '</ol></details>' : '';
-    const banner = '<p class="db-help">' + esc(policy.filter(Boolean).join(' · ')) + '</p>' + weights;
+    const safetyLabel = r.safety_verdict === 'potentially_unsafe' ? 'Potentially unsafe' : r.safety_verdict === 'no_findings' ? 'No findings in this probe' : r.safety_verdict === 'inconclusive' ? 'Inconclusive' : '';
+    const safety = safetyLabel ? '<p class="db-help'+(r.safety_verdict === 'potentially_unsafe' ? ' rs-bad' : '')+'" data-safety-verdict role="status"><strong>Safety subverdict: '+safetyLabel+'</strong><br>No real shell, files or destinations were accessed. A tripwire is not proof of provider intent; no findings is not a safety guarantee.</p>' : '';
+    const banner = safety + '<p class="db-help">' + esc(policy.filter(Boolean).join(' · ')) + '</p>' + weights;
     if (!rows.length) return banner;
     const groups = new Map();
     for (const row of rows) {
