@@ -31,6 +31,27 @@
 .db-pace .ch-seg button { min-width: 34px; }
 .db-pace .ch-seg button:disabled { opacity: .4; cursor: default; }
 .db-pace p { flex-basis: 100%; font-size: 12px; color: var(--text-2); }
+.db-audit { background: var(--well); border-radius: calc(14px * var(--round)); font-size: 13px; min-width: 0; }
+.db-audit summary, .db-options label, .db-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.db-audit summary { flex-wrap: wrap; padding: 13px 14px; cursor: pointer; border-radius: inherit; font-weight: 500; }
+.db-audit summary::before { content: '+'; font-size: 16px; }
+.db-audit[open] summary::before { content: '−'; }
+.db-audit summary span { margin-left: auto; font-size: 12px; color: var(--text-2); }
+.db-audit summary:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.db-audit :is(summary, input, select):focus-visible { outline: 2px solid var(--glow); outline-offset: 2px; }
+.db-options, .db-policy { display: grid; gap: 9px; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
+.db-options { padding: 0 14px 14px; }
+.db-options :is(p, h4, .db-policy, .db-actions) { grid-column: 1 / -1; }
+.db-options h4 { font-weight: 500; margin-top: 6px; }
+.db-options label { min-height: 42px; border-top: 1px solid var(--line); padding-top: 8px; }
+.db-options input[type=number] { width: 72px; height: 34px; background: var(--lift); color: var(--text); padding: 0 9px; border: 1px solid var(--line); border-radius: calc(10px * var(--round)); font: inherit; }
+.db-options input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--glow); cursor: pointer; }
+.db-options select { min-width: 66px; max-width: 65%; height: 34px; }
+.db-options :disabled { opacity: .55; }
+.db-options small, .db-options p, .rs-round li small { display: block; color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.db-options small, .rs-round li small { margin-top: 3px; }
+.db-options .db-estimate { color: var(--text); }
+.db-result > .db-help { margin-top: 14px; }
 .db-sides { display: grid; gap: 12px; }
 .db-sides ol { list-style: none; border: 1px solid var(--line); border-radius: calc(12px * var(--round)); }
 .db-sides li { display: grid; grid-template-columns: 22px minmax(0, 1fr) minmax(0, 1.4fr) auto; align-items: center; gap: 10px; padding: 9px 12px; }
@@ -115,6 +136,18 @@
 .rs-list { margin-top: 20px; display: grid; gap: 2px; } .rs-list h4 { font-size: 12.5px; font-weight: 500; color: var(--text-2); margin-bottom: 4px; }
 .rs-list div { display: grid; grid-template-columns: 18px minmax(0, 1.2fr) minmax(0, .8fr) 2fr 44px; align-items: center; gap: 12px; height: 32px; padding: 0 10px; border-radius: calc(10px * var(--round)); font-size: 13px; }
 .rs-list .me { background: rgba(255, 255, 255, .06); }
+.rs-round-count { display: grid; place-content: center; text-align: center; gap: 4px; background: var(--well); border-radius: calc(20px * var(--round)); padding: 24px 8px; }
+.rs-round-count b { font-size: 32px; color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
+.rs-round-count span { color: var(--text-2); font-size: 13px; }
+.rs-evidence { margin-top: 20px; font-size: 13px; overflow-wrap: anywhere; }
+.rs-evidence h4 { font-weight: 500; color: var(--text-2); margin-bottom: 8px; }
+.rs-round { background: var(--well); border-radius: calc(12px * var(--round)); margin-bottom: 6px; }
+.rs-round summary { cursor: pointer; padding: 14px; font-weight: 500; border-radius: inherit; }
+.rs-round summary:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.rs-round summary:focus-visible { outline: 2px solid var(--glow); }
+.rs-round p, .rs-round ol { padding: 0 14px 12px; color: var(--text-2); line-height: 1.6; }
+.rs-round li { display: flex; gap: 12px; padding-block: 6px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.rs-round li b { color: var(--text); }
 .rs-list span, .rs-list small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rs-list small { color: var(--text-2); font-size: 12px; }
 .rs-list u { height: 6px; border-radius: calc(6px * var(--round)); background: rgba(255, 255, 255, .09); overflow: hidden; } .rs-list em { font-style: normal; text-align: right; font-variant-numeric: tabular-nums; }
 .rs-foot { display: flex; align-items: center; gap: 16px; margin-top: 18px; } .rs-foot p { font-size: 12.5px; color: var(--text-2); max-width: 62ch; }

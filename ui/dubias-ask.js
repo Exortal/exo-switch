@@ -51,10 +51,11 @@ const Contest = {
         <select class="limit-select" data-side="${i}" data-set="pid" aria-label="Provider ${i + 1}">${Contest.usable().map((p) => option(p.id, p.name + (Dubias.official(p) ? ' (official)' : ''), p.id === s.pid)).join('')}</select>
         <select class="limit-select" data-side="${i}" data-set="model" aria-label="Model ${i + 1}">${models.map((m) => option(m, m, m === s.model)).join('') || '<option value="">No models listed yet</option>'}</select>
         <button type="button" class="btn btn-sm" data-drop="${i}" aria-label="Remove provider ${i + 1}"${n > 1 ? '' : ' disabled'}>Remove</button></li>`; }).join('')}</ol>
-      <div class="ds-foot"><button type="button" class="btn btn-sm" data-add="1"${n < Contest.MOST ? '' : ' disabled'}>Add a provider</button><p>${n > 1 ? `All ${n} get the same prompt at the same moment.` : 'Add more providers to compare them side by side.'}</p></div>`
+      <div class="ds-foot"><button type="button" class="btn btn-sm" data-add="1"${n < Contest.MOST ? '' : ' disabled'}>Add a provider</button><p>${n > 1 ? `All ${n} get the same prompt, within each provider request budget.` : 'Add more providers to compare them side by side.'}</p></div>`
       : '<p class="db-help">Choose a local provider or add a provider with a key on the Providers page first.</p>');
   },
   attach() {
+    byId('dbAskExecution').onchange = () => { byId('dbAskAgent').disabled = byId('dbAskExecution').value !== 'direct'; };
     const box = byId('dbSides');
     box.addEventListener('change', (e) => {
       const { side, set } = e.target.dataset, { value } = e.target;
@@ -88,7 +89,7 @@ const Contest = {
     }
     const [first, ...against] = Contest.sides;
     if (!first?.model || against.some((s) => !s.model)) { toast('Pick a model for every provider first'); return; }
-    const d = await post('/_api/dubias/ask', { ...first, prompt, effort: byId('dbEffort').value, against });
+    const d = await post('/_api/dubias/ask', { ...first, prompt, effort: byId('dbEffort').value, agent: byId('dbAskAgent').value, execution: byId('dbAskExecution').value, against });
     if (!d.ok) { toast(d.message); return; }
     // A very quick failure can arrive before this answer does.
     if (Dubias.data.history.some((r) => r.id === d.record.id)) return;
@@ -136,7 +137,15 @@ const Contest = {
 const Pace = {
   all: null,
   read() { if (!Pace.all) { try { Pace.all = JSON.parse(localStorage.getItem('exo.pace')) || {}; } catch { Pace.all = {}; } } return Pace.all; },
-  of(pid) { const p = Pace.read()[pid]; return { prompts: [1, 2, 3].includes(p?.prompts) ? p.prompts : 3, one_by_one: p?.one_by_one === true }; },
+  of(pid) {
+    const p = Pace.read()[pid], prompts = [1, 2, 3].includes(p?.prompts) ? p.prompts : 3;
+    const rounds = prompts === 3 && Number.isInteger(p?.rounds) && p.rounds >= 1 && p.rounds <= 10 ? p.rounds : 1;
+    const plan = { prompts, rounds, one_by_one: false };
+    // Migrate the old per-provider 'one by one' preference without changing schedules.
+    const audit = p?.one_by_one && p?.audit?.concurrency == null ? { ...p.audit, concurrency: 1 } : p?.audit;
+    if (audit) plan.audit = Audit.normalized({ ...plan, audit });
+    return plan;
+  },
   set(change) {
     Pace.all = { ...Pace.read(), [Dubias.pid]: { ...Pace.of(Dubias.pid), ...change } };
     try { localStorage.setItem('exo.pace', JSON.stringify(Pace.all)); } catch { /* until closed */ }
@@ -144,21 +153,29 @@ const Pace = {
     Dubias.button();
   },
   draw() {
-    const { prompts, one_by_one: turns } = Pace.of(Dubias.pid);
+    const { prompts, rounds } = Pace.of(Dubias.pid);
+    Audit.draw(false, Pace.of(Dubias.pid));
     byId('dbPace').querySelectorAll('[data-n]').forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.n) === prompts)));
-    byId('dbPace').querySelectorAll('[data-turns]').forEach((b) => { b.setAttribute('aria-pressed', String((b.dataset.turns === '1') === turns)); b.disabled = prompts === 1; });
-    setText(byId('dbPaceNote'), prompts < 3 ? 'With fewer than 3 answers you see the closest match, but no percentage and no clear verdict.'
-      : turns ? 'Waits for each answer before asking again. Slower, for providers that allow one request at a time.' : 'If the provider refuses several requests at once, choose One by one.');
+    byId('dbPace').querySelectorAll('[data-rounds]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(Number(b.dataset.rounds) === rounds));
+      b.disabled = prompts < 3;
+    });
+    setText(byId('dbPaceNote'), prompts < 3 ? 'Short checks show a ranking with no percentage. Choose 3 prompts to compare rounds.'
+      : rounds > 1 ? 'Each round uses three new prompts. Conflicting results stay mixed. Scheduled checks have a separate plan.'
+      : 'Concurrency and RPM are set in Audit options. Use a fixed cap of 1 for a strictly sequential provider.');
   },
   attach() {
     byId('dbPace').addEventListener('click', (e) => {
-      const { n, turns } = e.target.closest('button')?.dataset || {};
-      if (n) Pace.set({ prompts: Number(n) });
-      else if (turns) Pace.set({ one_by_one: turns === '1' });
+      const { n, rounds } = e.target.closest('button')?.dataset || {};
+      if (n) Pace.set({ prompts: Number(n), ...(n === '3' ? {} : { rounds: 1 }) });
+      else if (rounds) Pace.set({ rounds: Number(rounds) });
     });
   },
   cost(models) {
-    const { prompts } = Pace.of(Dubias.pid), n = prompts * models, one = prompts === 1 ? '1 short prompt' : `${prompts} short prompts`;
+    const plan = Pace.of(Dubias.pid);
+    if (plan.audit) return Audit.estimate(plan, models);
+    const { prompts, rounds } = Pace.of(Dubias.pid), total = prompts * rounds, n = total * models;
+    const one = total === 1 ? '1 short prompt' : `${total} short prompts`;
     return `Sends ${one}${models > 1 ? ' to each model' : ''}, about ${n.toLocaleString('en')},000 tokens. Models that think first use more.`;
   },
 };

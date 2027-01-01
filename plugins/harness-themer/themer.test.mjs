@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import { testProcess } from '../../scripts/test-process.mjs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import * as codex from './adapters/codex.mjs';
@@ -242,7 +243,7 @@ test('OpenCode adapter applies and restores cli.json and custom theme file', () 
 
 function runThemer(stateDir, payload) {
   const result = spawnSync(process.execPath, [THEMER, '--state-dir', stateDir], {
-    input: JSON.stringify(payload), encoding: 'utf8', timeout: 14000
+    ...testProcess(), input: JSON.stringify(payload), encoding: 'utf8', timeout: 14000
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return JSON.parse(result.stdout);

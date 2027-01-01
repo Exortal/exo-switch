@@ -4,6 +4,7 @@
 //! in Codex or Pi, which have no command for it, and that can be undone.
 
 mod cli;
+pub(crate) use cli::CommandScope;
 mod pi;
 mod read;
 #[cfg(test)]

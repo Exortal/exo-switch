@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased | Model-check evidence
+
+### New
+- Add an opt-in emulated read-only shell tripwire with an independent
+  **Potentially unsafe** subverdict. Inspect commands and destination hints
+  without executing them, reading real files or fetching payloads. No findings
+  is not a safety guarantee; flagged behavior does not establish provider intent.
+- Add opt-in count-only wrapper profiles, passive transport-marker observations,
+  benign bilingual behavioral profiles and category-normalized review weights.
+  No hidden instructions are requested/recovered, raw behavioral answers are not
+  retained, and neither political behavior nor review weights identify a model.
+- Use dynamic per-provider concurrency for model checks, or set a fixed cap and
+  optional RPM limit. Independent rounds/checks can overlap; dependent tool and
+  tokenizer steps stay ordered. Throttles lower either mode's working limit and
+  use bounded, cancelable retries and supported reset headers (addresses #16).
+- Configure Dubias score/agreement thresholds, independent rounds, capability
+  passes and opt-in automatic extension without enabling optional checks on
+  existing schedules. Rejected-request retries can add attempts.
+- Select static SVG, SMIL, CSS-keyframe SVG, static or animated HTML with inline
+  SVG, three-frame loops, or mixed Pelican challenges. Reports include animation
+  bindings, primitive/frame diversity and exact/partial template-reuse evidence.
+- Optionally compare artwork fingerprints with bounded, fixed-origin public
+  PelicanBenchmark references. Save provenance, not source artwork; contributor
+  labels and similarity never establish model identity.
+- Run actual isolated Chromium, curl, Codex or Claude Code clients through a
+  one-request loopback bridge. Provider credentials stay in Exo. Missing clients
+  never silently fall back to HTTP, and original User-Agent presets remain
+  clearly labeled as header-only options.
+- Optionally classify differential input counts against Dubias's complete,
+  pinned tokenizer bank with adaptive probes, repeated controls and conservative
+  unknown-family handling. Tokenizer lineage does not identify model weights.
+- Add independently scored dated knowledge questions with older controls and
+  authoritative source links, separate from the reported training-cutoff probe.
+
+### Reliability
+- Exclude repeated fingerprint samples and keep protocol metadata separate from
+  identity votes. Preserve provider authentication/rate-limit errors through
+  headless clients and cancel owned processes and bridge work on Stop.
+- Keep the Windows test rig noninteractive, use disposable harness/browser
+  profiles, and close owned Chromium before smoke-profile cleanup.
+
+See [Model checks](docs/MODEL_CHECKS.md),
+[optional evidence and local execution](docs/DUBIAS_EXECUTION.md),
+[tokenizer provenance and scoring](docs/DUBIAS_TOKENIZER.md), and
+[concurrency and provider limits](docs/DUBIAS_CONCURRENCY.md) for limits and costs.
+See [wrapper and behavior profiles](docs/DUBIAS_PROFILES.md) for methods, research
+provenance, opt-ins and interpretation of weighted review coverage.
+
 ## v2.1.0 | 2026-12-29 | Many Providers, Balances & Safer Tool Calls
 
 This proposed release combines BrokenDecoder’s Alpha (A1), PR #15 and the changes on main since v2.0.4. Choose models from several providers for one app; apps with a single model slot keep a separate list in Exo. Cross-provider tool calls use the selected wire format.

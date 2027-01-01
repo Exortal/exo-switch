@@ -245,28 +245,37 @@ const PROMPTS = [
 ];
 const Dubias = {
   WORDS: {
-    real: { face: 'yes', color: '#4ade80', chip: 'Real', head: () => 'This is the real one' },
-    fake: { face: 'no', color: '#fb923c', chip: 'Fake', head: (r) => `This is not ${r.model}` },
+    real: { face: 'yes', color: '#4ade80', chip: 'Consistent', head: () => 'Consistent with the claim' },
+    fake: { face: 'no', color: '#fb923c', chip: 'Differs', head: () => 'Fingerprint differs' },
+    shared: { face: 'hmm', color: '#93c5fd', chip: 'Shared', head: () => 'Exact variant unresolved' },
+    mixed: { face: 'hmm', color: '#fde047', chip: 'Mixed', head: () => 'Mixed evidence' },
     unsure: { face: 'hmm', color: '#fde047', chip: 'Not sure', head: () => 'Not sure yet' },
     unlisted: { face: 'hmm', color: '#93c5fd', chip: 'No fingerprint', head: () => 'No fingerprint for this model' },
     failed: { face: 'bad', color: '#fb923c', chip: 'Failed', head: () => 'The test did not finish' },
     done: { face: 'news', color: '#a78bfa', chip: 'Prompt', head: (r) => (r.good == null ? 'How did it do?' : r.good ? 'You liked this one' : 'You did not like this one') },
+    audit: { face: 'news', color: '#93c5fd', chip: 'Audit', head: () => 'Capability audit' },
   },
   data: null, mode: 'verify', pid: '', picked: new Set(), show: null, blobs: new Map(),
 
   word: (r) => { const w = Dubias.WORDS[r.verdict] || Dubias.WORDS.failed; return r.good == null ? w : { ...w, ...(r.good ? { face: 'yes', color: '#4ade80', chip: 'Good' } : { face: 'no', color: '#fb923c', chip: 'Bad' }) }; },
   provider: () => S.providers.find((p) => p.id === Dubias.pid),
   day: (iso) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : ''),
-  /* The same rule as the engine: which fingerprint belongs to this name. */
-  known(model) {
-    const plain = (n) => n.toLowerCase().split('/').pop().split(/[:[(]/)[0].trim().replace(/[._ ]/g, '-');
-    if (!Dubias.data) return true;
-    const list = Dubias.data.engine.models || (Dubias.data.engine.models = []);
-    if (!list.length) return true;
-    let want = plain(model);
-    if (want === 'gpt-6-1-sol') want = 'gpt-6-astra';
+  referenceLabel(model) {
+    const plain = (id) => id.trim().split('/').pop().toLowerCase().replace(/(:free|\[1m\])+$/, '').trim().replace(/[._ ]/g, '-');
+    const list = Dubias.data?.engine.models;
+    if (!list?.length) return '';
+    const ids = list.map((m) => plain(m.id)), want = plain(model);
     const extra = /^(-(\d{4,}|latest|preview|thinking|reasoning|none|minimal|low|medium|high|xhigh|free|beta|exp))+$/;
-    return list.some((m) => { const have = plain(m.id); const [l, s] = want.length > have.length ? [want, have] : [have, want]; return l === s || (l.startsWith(s) && extra.test(l.slice(s.length))); });
+    const related = (id) => {
+      const [l, s] = want.length > id.length ? [want, id] : [id, want];
+      return l === s || (l.startsWith(s) && extra.test(l.slice(s.length)));
+    };
+    if (ids.includes('gpt-6-astra') && !ids.includes('gpt-6-1-sol') && ['gpt-6-astra', 'gpt-6-1-sol'].some(related)) return 'shared';
+    if (ids.includes(want)) return '';
+    const matches = ids.filter(related);
+    if (!matches.length) return 'no fingerprint';
+    const best = Math.max(...matches.map((id) => Math.min(id.length, want.length)));
+    return matches.filter((id) => Math.min(id.length, want.length) === best).length > 1 ? 'ambiguous' : '';
   },
 
   async open() {
@@ -289,7 +298,7 @@ const Dubias = {
   build() {
     Dubias.built = true;
     byId('view-dubias').innerHTML = `<div class="db scroll">
-      <header class="db-top"><div><h2>Dubias</h2><p>Finds out whether a model is really the one its provider says it is.</p></div>
+      <header class="db-top"><div><h2>Dubias</h2><p>Compare a model’s answers with known fingerprints and inspect the IDs its provider reports.</p></div>
         <div class="db-data"><span id="dbData"></span><button type="button" class="btn btn-sm" id="dbFresh">Update</button></div></header>
       <div class="db-main">
         <div class="panel db-card" id="dbCard"><i class="aura" aria-hidden="true"><i></i></i>
@@ -297,14 +306,17 @@ const Dubias = {
           <div data-mode="verify">
             <div class="db-pick"><label for="dbProv">Provider</label><select class="limit-select" id="dbProv"></select><input id="dbFind" type="text" placeholder="Search, or type a model name and press Enter" autocomplete="off" spellcheck="false" aria-label="Search models"></div>
             <div class="db-models scroll" id="dbModels" role="group" aria-label="Models to test"></div>
-            <div class="db-pace" id="dbPace"><div><span id="dbPaceN">Prompts to send</span><div class="ch-seg" role="group" aria-labelledby="dbPaceN">${[1, 2, 3].map((n) => `<button type="button" data-n="${n}">${n}</button>`).join('')}</div></div>
-              <div><span id="dbPaceT">Send them</span><div class="ch-seg" role="group" aria-labelledby="dbPaceT"><button type="button" data-turns="0">Together</button><button type="button" data-turns="1">One by one</button></div></div><p id="dbPaceNote"></p></div>
-            <div class="db-go"><p id="dbCost"></p><button type="button" class="btn btn-accent" id="dbRun"></button></div>
+            <div class="db-pace" id="dbPace"><div><span id="dbPaceN">Prompts per round</span><div class="ch-seg" role="group" aria-labelledby="dbPaceN">${[1, 2, 3].map((n) => `<button type="button" data-n="${n}">${n}</button>`).join('')}</div></div>
+              <div><span id="dbRounds">Rounds</span><div class="ch-seg" role="group" aria-labelledby="dbRounds">${[1, 3, 5].map((n) => `<button type="button" data-rounds="${n}">${n}</button>`).join('')}</div></div>
+              <p id="dbPaceNote"></p></div>
+            ${Audit.form(false)}
+            <div class="db-go"><p id="dbCost" aria-live="polite"></p><button type="button" class="btn btn-accent" id="dbRun"></button></div>
           </div>
           <div data-mode="paste" hidden>
             <p class="db-help">For a website or app Exo cannot reach. Send each prompt in its own new chat, then paste the three answers here.</p>
             <div class="db-pick"><label for="dbName">Model</label><input id="dbName" type="text" list="dbNames" placeholder="The model it says it is" autocomplete="off" spellcheck="false"><datalist id="dbNames"></datalist><input id="dbFrom" type="text" placeholder="Where from (optional)" autocomplete="off" aria-label="Where the answers are from"></div>
             <div class="db-paste" id="dbPaste"></div>
+            <div class="db-pick"><label for="dbCutoff">Minimum score (%)</label><input id="dbCutoff" type="number" min="50" max="100" value="90" required></div>
             <div class="db-go"><button type="button" class="btn btn-ghost" id="dbNew">New prompts</button><button type="button" class="btn btn-accent" id="dbScore">Check the answers</button></div>
           </div>
           <div data-mode="ask" hidden>
@@ -316,6 +328,8 @@ const Dubias = {
                 <label class="pb-effort">Effort<select id="dbEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Max</option></select></label><span class="pb-keys"><kbd>Tab</kbd> finish <kbd>&rarr;</kbd> one word</span>
                 <button type="button" class="pb-send" id="dbSend" aria-label="Send"></button></div></div>
             <div class="db-sides" id="dbSides"></div>
+            <div class="db-pick"><label for="dbAskAgent">User-Agent</label><select class="limit-select" id="dbAskAgent">${Audit.agentOptions()}</select><span class="db-help">Header only</span></div>
+            <div class="db-pick"><label for="dbAskExecution">Execution</label><select class="limit-select" id="dbAskExecution">${Audit.entries(Audit.executions)}</select><span class="db-help">Temporary local clients; Codex requires Responses, Claude Code requires Messages.</span></div>
           </div>
           <div class="thl" id="dbLine" hidden></div>
         </div>
@@ -324,10 +338,11 @@ const Dubias = {
       <aside class="db-side">
         <div class="panel db-hist" id="dbHist"><div class="db-h"><h3>History</h3><span id="dbCount"></span></div>
           <div class="sh-list scroll" id="dbList"></div><div class="sh-slit" aria-hidden="true"></div><canvas aria-hidden="true"></canvas><p>Drag a result into the slit to shred it.</p></div>
-        <div class="panel db-auto"><button type="button" class="look-row" id="auOn"><b>Auto verify</b><i class="switch"></i></button>
+        <div class="panel db-auto"><button type="button" class="look-row" id="auOn"><b>Automatic audit</b><i class="switch"></i></button>
           <p id="auText"></p>
           <div class="look-row"><label for="auEvery">Every</label><select class="limit-select" id="auEvery"><option value="6">6 hours</option><option value="12">12 hours</option><option value="24">day</option><option value="72">3 days</option><option value="168">week</option></select></div>
           <button type="button" class="look-row" id="auSwitch"><span>Also when I switch provider or model</span><i class="switch"></i></button>
+          ${Audit.form(true)}
           <div class="fams" id="auWatch"></div><button type="button" class="btn btn-sm" id="auAdd"></button></div>
       </aside></div><dialog class="db-pic" id="dbPic"><img alt="Test result picture"></dialog>`;
     const on = (id, type, fn) => byId(id).addEventListener(type, fn);
@@ -339,6 +354,7 @@ const Dubias = {
     on('dbModels', 'click', (e) => { const m = e.target.closest('button')?.dataset.m; if (!m) return; Dubias.picked.has(m) ? Dubias.picked.delete(m) : Dubias.picked.add(m); Dubias.paint(); });
     on('dbRun', 'click', async () => {
       if (Dubias.data?.run) { post('/_api/dubias/stop'); return; }
+      if (!Audit.valid(byId('dbPlan'))) return;
       const d = await post('/_api/dubias/run', { targets: [...Dubias.picked].map((model) => ({ pid: Dubias.pid, model })), ...Pace.of(Dubias.pid) });
       if (!d.ok) toast(d.message);
     });
@@ -382,7 +398,21 @@ const Dubias = {
       Dubias.history();
       await post('/_api/dubias/delete', { ids: [id] });
     });
-    const plan = (change) => { S.settings.dubias = { ...Dubias.plan(), ...change }; Dubias.auto(); post('/_api/settings', { dubias: S.settings.dubias }); };
+    const plan = async (change) => {
+      if (Audit.saving) return;
+      const next = { ...Dubias.plan(), ...change };
+      Audit.saving = true;
+      Dubias.auto();
+      const result = await post('/_api/settings', { dubias: next });
+      Audit.saving = false;
+      if (result.ok) {
+        S.settings.dubias = next;
+        if (change === Audit.draft) { Audit.draft = null; toast('Scheduled plan saved'); }
+      } else toast(result.message || 'Could not save the audit plan.');
+      Dubias.auto();
+    };
+    Audit.attach(false);
+    Audit.attach(true, plan);
     on('auOn', 'click', () => plan({ enabled: !Dubias.plan().enabled }));
     on('auSwitch', 'click', () => plan({ on_switch: !Dubias.plan().on_switch }));
     on('auEvery', 'change', (e) => plan({ hours: Number(e.target.value) }));
@@ -414,14 +444,19 @@ const Dubias = {
   },
   models() {
     const q = byId('dbFind').value.trim().toLowerCase(), all = Dubias.listed(), list = all.filter((m) => m.toLowerCase().includes(q));
-    setHtml(byId('dbModels'), list.slice(0, 300).map((m) => `<button type="button" data-m="${esc(m)}" aria-pressed="${Dubias.picked.has(m)}">${brandIcon(modelFamily(m).id, 15)}<span>${esc(m)}</span>${Dubias.known(m) ? '' : '<small>no fingerprint</small>'}</button>`).join('')
+    setHtml(byId('dbModels'), list.slice(0, 300).map((m) => {
+      const label = Dubias.referenceLabel(m);
+      return `<button type="button" data-m="${esc(m)}" aria-pressed="${Dubias.picked.has(m)}">${brandIcon(modelFamily(m).id, 15)}<span>${esc(m)}</span>${label ? `<small>${label}</small>` : ''}</button>`;
+    }).join('')
       || `<p>${!Dubias.pid ? 'Add a provider and its key on the Providers page first.' : all.length ? 'No model matches. Press Enter to test this name anyway.' : 'No model list yet. Type a model name above and press Enter.'}</p>`);
     Dubias.button();
   },
   button() {
     const n = Dubias.picked.size, run = Dubias.data?.run, b = byId('dbRun');
-    setText(b, run ? 'Stop' : n > 1 ? `Verify ${n} models` : 'Verify');
-    b.disabled = !run && !n;
+    const p = Pace.of(Dubias.pid).audit;
+    const verb = p?.only ? 'Audit' : 'Verify';
+    setText(b, run ? 'Stop' : n > 1 ? `${verb} ${n} models` : verb);
+    b.disabled = !run && (!n || !!(p?.only && !Audit.count(p)));
     setText(byId('dbCost'), Pace.cost(Math.max(1, n)));
     const asking = !!Dubias.asking, s = byId('dbSend');
     setHtml(s, asking ? '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>' : '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>');
@@ -438,11 +473,17 @@ const Dubias = {
     byId('auOn').querySelector('i').classList.toggle('on', p.enabled);
     byId('auSwitch').querySelector('i').classList.toggle('on', p.on_switch);
     if (document.activeElement !== byId('auEvery')) byId('auEvery').value = String(p.hours);
-    setText(byId('auText'), p.watch.length ? 'Tests the models below and tells you when one is fake.' : used ? `Tests the model you are using, now ${used.model}, and tells you when it is fake.` : 'Tests the model you are using and tells you when it is fake.');
+    const target = p.watch.length ? `${p.watch.length} watched model(s)` : used ? `Current model: ${used.model}` : 'Current model';
+    setText(byId('auText'), `${target}. ${Audit.estimate(p, p.watch.length || 1)} Runs while Exo is open.${p.on_switch ? ' Switching can add a check of the active model.' : ''}`);
+    byId('auOn').setAttribute('aria-pressed', !!p.enabled);
+    byId('auSwitch').setAttribute('aria-pressed', !!p.on_switch);
+    Audit.draw(true, p);
     setHtml(byId('auWatch'), p.watch.map((w, i) => `<button type="button" data-i="${i}" title="Stop watching">${brandIcon(modelFamily(w.model).id, 14)}${esc(w.model)}<span>${esc(S.providers.find((x) => x.id === w.pid)?.name || w.pid)}</span>${icon('x', 11)}</button>`).join(''));
     const fresh = [...Dubias.picked].filter((m) => !p.watch.some((w) => w.pid === Dubias.pid && w.model === m)).length;
     byId('auAdd').hidden = !fresh;
     setText(byId('auAdd'), fresh > 1 ? `Watch the ${fresh} picked models` : 'Watch the picked model');
+    document.querySelectorAll('.db-auto button:not([data-reset]):not(#auSave), #auEvery').forEach((b) => { b.disabled = !!Audit.saving; });
+    if (Audit.draft && !p.enabled) byId('auOn').disabled = true;
   },
 
   /* ----- progress ----- */
@@ -471,8 +512,10 @@ const Dubias = {
     }
     const d = Dubias.data, run = d.run, ms = Date.now() - Dubias.t0, loading = d.engine.state === 'loading';
     if (on === 'ask') { const n = Dubias.asking.output?.length || 0, th = Dubias.asking.thinking?.length || 0; return { label: n ? `${Dubias.asking.model} is drawing` : `${Dubias.asking.model} is thinking`, busy: true, ms, steps: [{ text: 'Sent your prompt', state: 'done' }, ...(th && n ? [{ text: 'Finished thinking', state: 'done' }] : []), { text: n ? `${n.toLocaleString()} characters so far` : th ? 'Thinking it through' : 'Waiting for the first words', state: 'now' }] }; }
+    if (run?.checking) return { label: `Auditing ${run.model}`, busy: true, ms, steps: [{ text: run.checking, state: 'now' }] };
     const steps = [{ text: loading ? `Getting the fingerprints${d.engine.count ? '' : ', about 4 MB the first time'}` : `Fingerprints ready, ${d.engine.count} models`, state: loading ? 'now' : 'done' }];
     if (on === 'run' && run && !loading) {
+      if (run.planned_rounds > 1) steps.push({ text: `Round ${(run.rounds?.length || 0) + 1} of ${run.planned_rounds}`, state: 'now' });
       (run.samples || []).forEach((s, i) => steps.push({
         text: s.state === 'failed' ? `Answer ${i + 1} failed: ${s.error}` : s.state === 'waiting' ? `Answer ${i + 1}: waiting for the first number` : `Answer ${i + 1}: ${s.count} of ${s.expected} numbers`,
         state: s.state === 'done' ? 'done' : s.state === 'failed' ? 'bad' : 'now', bar: s.state === 'writing' ? Math.min(1, s.count / s.expected) : null,
@@ -520,7 +563,7 @@ const Dubias = {
         clearInterval(Dubias.clock);
         const ok = m.verdict !== 'failed';
         ThoughtLine.draw(line, { label: ok ? 'Done in' : 'Stopped after', busy: false, ms: m.ms || 0, steps: m.rivals?.length ? Contest.all(m).map((x) => ({ text: x.verdict === 'done' ? `${x.provider}: done in ${ThoughtLine.clock(x.ms)}` : `${x.provider}: ${x.note}`, state: x.verdict === 'done' ? 'done' : 'bad' })) : m.kind === 'ask' ? [{ text: 'Sent your prompt', state: 'done' }, { text: ok ? `${m.output.length.toLocaleString()} characters` : m.note, state: ok ? 'done' : 'bad' }]
-          : [...(m.samples || []).map((s, i) => ({ text: s.state === 'failed' ? `Answer ${i + 1} failed: ${s.error}` : `Answer ${i + 1}: ${s.count} of ${s.expected} numbers`, state: s.state === 'failed' ? 'bad' : 'done' })), ...(ok ? [{ text: `Compared with ${Dubias.data.engine.count} models`, state: 'done' }] : [])] });
+          : [...(m.samples || []).map((s, i) => ({ text: s.state === 'failed' ? `Answer ${i + 1} failed: ${s.error}` : `Answer ${i + 1}: ${s.count} of ${s.expected} numbers`, state: s.state === 'failed' ? 'bad' : 'done' })), ...(ok && !m.audit?.only ? [{ text: `Compared with ${Dubias.data.engine.count} models`, state: 'done' }] : []), ...(m.checks || []).map((c) => ({ text: `${c.name} · ${c.state}`, state: 'done' }))] });
         line.classList.add('shut');
         Dubias.lineDone = true; Dubias.lineFor = 0;
       }
@@ -539,6 +582,31 @@ const Dubias = {
     Dubias.result();
     byId('dbResult').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
   },
+  evidence(r) {
+    if (!r.rounds?.length) return '';
+    const rows = r.rounds.map((round, i) => {
+      const samples = r.samples.slice(3 * i, 3 * i + 3);
+      const top = round.top?.[0];
+      const score = top?.p == null ? '' : ` (${shown(top.p * 100)}%)`;
+      const closest = top ? ` · ${esc(top.name)}${score}` : '';
+      const lines = samples.map((s, j) => {
+        const usage = s.usage || {};
+        const tokens = [['input', 'in'], ['output', 'out'], ['thinking', 'thinking']]
+          .filter(([k]) => usage[k] > 0).map(([k, label]) => `${usage[k]} ${label}`).join(', ');
+        const numbers = `${s.count} / ${s.expected} numbers`;
+        const parts = [s.protocol, s.reported || (r.kind === 'paste' ? 'Pasted answer' : 'ID unavailable'), s.finish,
+          s.error || numbers, !s.error && s.accepted === false && `Too few (minimum ${s.minimum})`,
+          s.out_of_range > 0 && `${s.out_of_range} out of range`, s.repeated && 'Repeated sequence',
+          s.foreign_fields?.length && `Other protocol fields: ${s.foreign_fields.join(', ')}`,
+          tokens && `Tokens ${tokens}`, s.ms > 0 && `${s.ms} ms`];
+        return `<li><b>${j + 1}</b><span>${esc(parts.filter(Boolean).join(' · '))}</span></li>`;
+      }).join('');
+      return `<details class="rs-round"${r.rounds.length === 1 || round.verdict === 'failed' ? ' open' : ''}>
+        <summary>Round ${i + 1} · ${esc(Dubias.word(round).chip)}${closest}</summary>
+        ${round.note && r.rounds.length > 1 ? `<p>${esc(round.note)}</p>` : ''}<ol>${lines}</ol></details>`;
+    });
+    return `<section class="rs-evidence"><h4>Round details · Bank ${esc(Dubias.day(r.data) || 'unknown')}</h4>${rows.join('')}</section>`;
+  },
   result() {
     const box = byId('dbResult');
     if (!box || !onTab('dubias')) return;
@@ -546,7 +614,8 @@ const Dubias = {
     box.hidden = !r;
     if (!r) { box._id = 0; return; }
     const w = Dubias.word(r), live = r === Dubias.asking, ask = r.kind === 'ask';
-    const buttons = live ? '' : `<div class="rs-do">${Contest.dead(r) ? '' : '<button type="button" class="btn btn-accent" data-do="copy">Copy picture</button><button type="button" class="btn" data-do="save">Save picture</button>'}${r.kind === 'paste' ? '' : '<button type="button" class="btn btn-ghost" data-do="again">Run again</button>'}${Contest.dead(r) ? '' : `<button type="button" class="rs-hide" data-do="hide" aria-pressed="${Dubias.secret()}"><i class="switch${Dubias.secret() ? ' on' : ''}"></i>Hide my provider in pictures</button>`}</div>`;
+    const again = r.kind === 'verify' ? 'Review plan' : 'Run again';
+    const buttons = live ? '' : `<div class="rs-do">${Contest.dead(r) ? '' : '<button type="button" class="btn btn-accent" data-do="copy">Copy picture</button><button type="button" class="btn" data-do="save">Save picture</button>'}${r.kind === 'paste' ? '' : `<button type="button" class="btn btn-ghost" data-do="again">${again}</button>`}${Contest.dead(r) ? '' : `<button type="button" class="rs-hide" data-do="hide" aria-pressed="${Dubias.secret()}"><i class="switch${Dubias.secret() ? ' on' : ''}"></i>Hide my provider in pictures</button>`}</div>`;
     if (ask) {
       const rate = live ? '' : `<div class="rs-rate"><button type="button" data-do="good" aria-pressed="${r.good === true}" aria-label="Good">${exaArt('yes', 64)}<span>Good</span></button><button type="button" data-do="bad" aria-pressed="${r.good === false}" aria-label="Bad">${exaArt('no', 64)}<span>Bad</span></button></div>`;
       const failed = (x) => (x.verdict === 'failed' ? `<p class="rs-bad">${esc(x.note)}</p>` : x.note ? `<p>${esc(x.note)}</p>` : '');
@@ -562,15 +631,27 @@ const Dubias = {
         Dubias.stage(x, n, busy);
       });
     } else {
-      const named = (r.top || []).find((c) => c.p != null && r.percent != null && c.p === r.percent && r.verdict !== 'unlisted');
+      const named = (r.top || []).find((c) => c.id === r.reference);
       box.innerHTML = `<div class="rs"><div class="rs-dial" style="--c:${w.color}"></div>
         <div class="rs-info"><small>${esc(r.provider)}${r.auto ? ', auto' : ''}, ${esc(new Date(r.id).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}</small><h3>${esc(r.model)}</h3><strong style="color:${w.color}">${esc(w.head(r))}</strong><p>${esc(r.note)}</p>${r.reported && r.reported !== r.model ? `<p>The provider's own answers call it <b>${esc(r.reported)}</b>.</p>` : ''}${buttons}</div>
         <div class="rs-exa${Dubias.duo(r) ? ' two' : ''}">${Dubias.duo(r) ? `<img src="${Dubias.duo(r)}" alt="">` : exaArt(w.face, 132)}</div></div>
         ${r.top?.length ? `<div class="rs-list"><h4>Closest matches</h4>${r.top.map((c) => `<div${c === named ? ' class="me"' : ''}>${brandIcon(modelFamily(c.id).id, 16)}<span>${esc(c.name)}</span><small>${esc(c.family)}</small><u><b style="transform:scaleX(${c.p || 0})"></b></u><em>${c.p == null ? '-' : shown(c.p * 100) + '%'}</em></div>`).join('')}</div>` : ''}
-        ${r.verdict === 'failed' ? '' : '<div class="rs-foot"><button type="button" class="rs-thumb" data-do="open" aria-label="Open the picture"><img alt=""></button><p>Your picture is ready to share. The percentage says how well the answers fit, among the models Dubias knows. It is strong evidence, not proof: run it twice before you accuse anyone.</p></div>'}`;
-      CometDial.run(box.querySelector('.rs-dial'), r.percent == null ? null : r.percent * 100);
+        ${Audit.report(r)}
+        ${Dubias.evidence(r)}
+        ${r.verdict === 'failed' || r.audit?.only ? '' : '<div class="rs-foot"><button type="button" class="rs-thumb" data-do="open" aria-label="Open the picture"><img alt=""></button><p>Percentages compare models in this reference bank. A high score cannot prove which model served the request. The picture summarizes the fingerprint only.</p></div>'}`;
+      const dial = box.querySelector('.rs-dial');
+      if (r.audit?.only) {
+        dial.classList.add('rs-round-count');
+        dial.innerHTML = `<b>${r.checks?.length || 0}</b><span>Observations</span>`;
+        box.querySelectorAll('[data-do]:not([data-do=again])').forEach((b) => b.remove());
+      } else if (r.planned_rounds > 1) {
+        dial.classList.add('rs-round-count');
+        dial.innerHTML = `<b>${r.rounds.length} / ${Number(r.planned_rounds)}</b><span>Rounds run</span>`;
+      } else {
+        CometDial.run(dial, r.percent == null ? null : r.percent * 100);
+      }
     }
-    if (!live && r.verdict !== 'failed' && !ask) Dubias.picture(r).then((b) => { const img = box.querySelector('.rs-thumb img'); if (img && Dubias.show?.id === r.id) img.src = b.url; }).catch(() => {});
+    if (!live && r.verdict !== 'failed' && !ask && !r.audit?.only) Dubias.picture(r).then((b) => { const img = box.querySelector('.rs-thumb img'); if (img && Dubias.show?.id === r.id) img.src = b.url; }).catch(() => {});
   },
   thoughts(x, n, busy) {
     const box = byId('rsThink' + n);
@@ -671,8 +752,12 @@ const Dubias = {
       byId('dbPic').showModal();
     } else if (a === 'again') {
       if (r.kind === 'ask') { Dubias.mode = 'ask'; byId('dbPrompt').value = r.prompt; byId('dbEffort').value = r.effort || ''; Contest.set(Contest.all(r).map(({ pid, model }) => ({ pid, model }))); Dubias.paint(); Dubias.ghost(); Contest.send(); return; }
-      const d = await post('/_api/dubias/run', { targets: [{ pid: r.pid, model: r.model }], ...Pace.of(r.pid) });
-      if (!d.ok) toast(d.message);
+      Dubias.mode = 'verify';
+      Dubias.pid = r.pid;
+      Dubias.picked = new Set([r.model]);
+      byId('dbFind').value = '';
+      Dubias.paint();
+      byId('dbPlan').open = true;
       byId('view-dubias').firstChild.scrollTo({ top: 0, behavior: calm.matches ? 'auto' : 'smooth' });
     }
   },
@@ -688,20 +773,22 @@ const Dubias = {
   count() {
     let good = 0;
     byId('dbPaste').querySelectorAll('textarea').forEach((t, i) => {
-      const n = (t.value.match(/\d+/g) || []).filter((x) => x >= 1 && x <= 355).length, want = Dubias.asks[i].expected_count;
-      if (n >= 80) good++;
-      setText(t.nextElementSibling, !t.value.trim() ? `Should hold ${want} numbers` : n < 80 ? `${n} numbers found, needs at least 80` : `${n} of ${want} numbers`);
-      t.nextElementSibling.className = t.value.trim() && n < 80 ? 'low' : '';
+      const want = Dubias.asks[i].expected_count, minimum = Math.max(80, Math.ceil(want * 0.55));
+      const n = t.value.split(/\p{L}+/u).reduce((best, run) => Math.max(best, (run.match(/\d+/g) || []).filter((x) => x >= 1 && x <= 355).length), 0);
+      if (n >= minimum) good++;
+      setText(t.nextElementSibling, !t.value.trim() ? `Should hold ${want} numbers` : n < minimum ? `${n} numbers found, needs at least ${minimum}` : `${n} of ${want} numbers`);
+      t.nextElementSibling.className = t.value.trim() && n < minimum ? 'low' : '';
     });
     byId('dbScore').disabled = !good;
   },
   async score() {
+    if (!byId('dbCutoff').reportValidity()) return;
     const model = byId('dbName').value.trim();
     if (!model) { toast('Type which model it says it is'); byId('dbName').focus(); return; }
     const b = byId('dbScore');
     b.disabled = true;
     const replies = [...byId('dbPaste').querySelectorAll('textarea')].map((t, i) => ({ text: t.value, expected_count: Dubias.asks[i].expected_count })).filter((x) => x.text.trim());
-    const d = await post('/_api/dubias/score', { model, source: byId('dbFrom').value, replies });
+    const d = await post('/_api/dubias/score', { model, source: byId('dbFrom').value, replies, threshold: Number(byId('dbCutoff').value) });
     b.disabled = false;
     if (!d.ok) toast(d.message);
   },
@@ -803,8 +890,8 @@ const Dubias = {
         c.lineWidth = 9; c.strokeStyle = w.color; c.beginPath(); c.arc(cx, cy, R, a0, Math.max(a0 + 0.001, a1)); c.stroke();
         c.fillStyle = w.color; c.beginPath(); c.arc(cx + Math.cos(a1) * R, cy + Math.sin(a1) * R, 13, 0, 7); c.fill();
       }
-      text(p == null ? '?' : shown(p * 100) + '%', cx, cy + 19, 54, '#fafafa', { weight: 600, align: 'center' });
-      text(p == null ? 'not measured' : r.verdict === 'unlisted' ? 'fits the closest' : 'fits this model', cx, cy + 46, 16, '#a3a3a3', { align: 'center' });
+      text(r.planned_rounds > 1 ? String(r.rounds.length) : p == null ? '?' : shown(p * 100) + '%', cx, cy + 19, 54, '#fafafa', { weight: 600, align: 'center' });
+      text(r.planned_rounds > 1 ? 'rounds' : p == null ? 'not measured' : r.verdict === 'unlisted' ? 'fits the closest' : 'fits this model', cx, cy + 46, 16, '#a3a3a3', { align: 'center' });
       // Verdict
       text(Dubias.who(r), 350, 166, 19, '#a3a3a3', { max: 540 });
       const two = !!Dubias.duo(r), room = two ? 470 : 540;
@@ -814,8 +901,10 @@ const Dubias = {
       // Closest matches
       const top = (r.top || []).slice(0, 5), y0 = 408;
       box(56, y0, 640, 52 + 5 * 34, 18, '#171717', 'rgba(255,255,255,.08)');
-      text('Closest matches', 80, y0 + 32, 17, '#a3a3a3');
-      top.forEach((m, i) => {
+      const multi = r.planned_rounds > 1;
+      text(multi ? r.rounds.length > 5 ? 'Closest match · first 5 rounds' : 'Closest match per round' : 'Closest matches', 80, y0 + 32, 17, '#a3a3a3');
+      const entries = multi ? r.rounds.map((round, i) => ({ name: `${i + 1}. ${round.top?.[0]?.name || Dubias.word(round).chip}`, p: round.top?.[0]?.p })) : top;
+      entries.slice(0, 5).forEach((m, i) => {
         const y = y0 + 64 + i * 34;
         text(m.name, 80, y + 4, 18, i ? '#d4d4d4' : '#fafafa', { weight: i ? 400 : 600, max: 280 });
         box(376, y - 5, 230, 7, 4, 'rgba(255,255,255,.1)');

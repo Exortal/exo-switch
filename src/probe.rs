@@ -1,6 +1,9 @@
+pub(crate) mod answer;
+mod catalog;
 use crate::config::{normalize_base_url, ProviderEntry};
 use crate::proxy::{apply_provider_headers, AppState};
 use crate::wiring::read_codex_root_value;
+use answer::{matches_id, Api, Reply};
 use chrono::Local;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -71,43 +74,6 @@ fn diagnostic(code: u16) -> &'static str {
         500..=599 => "The provider is unavailable.",
         _ => "The provider rejected the request.",
     }
-}
-
-fn parse_sorted_models(body: &str) -> Vec<String> {
-    let mut raw_list = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if crate::proxy::streams::failed(&val) {
-            return raw_list;
-        }
-        let items = val
-            .get("data")
-            .and_then(|v| v.as_array())
-            .or_else(|| val.get("models").and_then(|v| v.as_array()))
-            .or_else(|| val.as_array());
-        if let Some(arr) = items {
-            for it in arr {
-                let mid = it
-                    .as_str()
-                    .or_else(|| it.get("id").and_then(|v| v.as_str()))
-                    .or_else(|| it.get("name").and_then(|v| v.as_str()));
-                if let Some(m) = mid {
-                    let clean = m.trim().strip_prefix("models/").unwrap_or(m.trim());
-                    if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
-                        raw_list.push(clean.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    raw_list.sort_by(|a, b| {
-        model_rank(a)
-            .cmp(&model_rank(b))
-            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
-    });
-    raw_list
 }
 
 fn model_rank(m: &str) -> u8 {
@@ -185,6 +151,8 @@ fn fallback_candidates(preferred: &str) -> Vec<String> {
 }
 
 struct RelayRes {
+    api: Api,
+    identity: Reply,
     ok: bool,
     unsupported_endpoint: bool,
     code: u16,
@@ -202,8 +170,9 @@ pub(crate) fn relay_headers(
 ) -> reqwest::header::HeaderMap {
     let mut hdrs = reqwest::header::HeaderMap::new();
     let bl = entry.base_url.to_ascii_lowercase();
-    let ul = url.to_ascii_lowercase();
+    let ul = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     let is_anth = ul.ends_with("/messages")
+        || ul.ends_with("/messages/count_tokens")
         || (ul.ends_with("/models") && crate::wire::native_path("messages", entry));
 
     hdrs.insert(
@@ -304,6 +273,10 @@ async fn invoke_relay_request(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let ok = resp.status().is_success();
+                let mut identity = Reply::default();
+                if ok && body_json.is_some() {
+                    identity.observe_headers(resp.headers());
+                }
                 let mut unsupported_endpoint = false;
                 let body = if !ok {
                     // Inspect the provider's explanation only for negotiation.
@@ -328,6 +301,8 @@ async fn invoke_relay_request(
                     crate::reply::text(resp, limit).await
                 };
                 RelayRes {
+                    api: Api::endpoint(url),
+                    identity,
                     unsupported_endpoint,
                     ok: ok && body.is_ok(),
                     code,
@@ -337,6 +312,8 @@ async fn invoke_relay_request(
                 }
             }
             Err(e) => RelayRes {
+                api: Api::endpoint(url),
+                identity: Reply::default(),
                 ok: false,
                 unsupported_endpoint: false,
                 code: 0,
@@ -354,56 +331,24 @@ async fn invoke_relay_request(
     }
 }
 
-/// A catalog or an HTTP 200 error is not a successful model probe. Model
-/// identity is optional, but there must be an actual inference result.
-fn probe_answer(body: &str) -> Result<Option<String>, &'static str> {
-    use crate::anti_luna::extract_model_from_value;
-    use crate::proxy::streams::{failed, Meter};
-    let is_answer = |v: &Value| {
-        ["choices", "candidates", "content", "output"]
-            .iter()
-            .any(|key| v[*key].as_array().is_some_and(|a| !a.is_empty()))
-            || v["output_text"].is_string()
-    };
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
-        if failed(&v) {
-            return Err("The provider returned an API error.");
+/// Liveness requires visible output in the selected format. The provider's
+/// model field and compliance with the short prompt are separate observations.
+pub(crate) fn probe_answer(api: Api, body: &str, mut reply: Reply) -> Result<Reply, String> {
+    if let Ok(value) = serde_json::from_str(body) {
+        answer::whole(api, &value, &mut reply)?;
+        reply.validate(false)?;
+    } else {
+        for line in body.lines() {
+            if crate::proxy::streams::failure_event(line) {
+                return Err("The provider reported a failure.".into());
+            }
+            if let Some(data) = crate::wire::data_of(line) {
+                answer::event(api, data, &mut reply)?;
+            }
         }
-        if !is_answer(&v) {
-            return Err("No inference result in the provider reply.");
-        }
-        return Ok(extract_model_from_value(&v));
+        reply.validate(true)?;
     }
-    let mut meter = Meter::default();
-    meter.push(body.as_bytes());
-    if meter.status(false) != 200 {
-        return Err("The provider stream failed or stopped before completion.");
-    }
-    let mut served = None;
-    let mut output = false;
-    for data in body
-        .lines()
-        .filter_map(crate::wire::data_of)
-        .filter(|s| *s != "[DONE]")
-    {
-        let value: Value = serde_json::from_str(data).map_err(|_| "Malformed provider event.")?;
-        if served.is_none() {
-            served = extract_model_from_value(&value);
-        }
-        output |= is_answer(&value)
-            || is_answer(&value["response"])
-            || matches!(
-                value["type"].as_str(),
-                Some(
-                    "response.output_text.delta"
-                        | "response.output_item.done"
-                        | "content_block_delta"
-                )
-            );
-    }
-    output
-        .then_some(served)
-        .ok_or("No inference result in the provider stream.")
+    Ok(reply)
 }
 
 pub async fn test_single_model_raw(
@@ -560,37 +505,35 @@ pub async fn test_single_model_raw(
             tag = "HTML".to_string();
             detail = "HTTP 200 returned an HTML page instead of API JSON/SSE.".to_string();
         } else {
-            match probe_answer(trimmed) {
+            match probe_answer(r.api, trimmed, r.identity) {
                 Err(reason) => {
                     tag = "ERR".to_string();
                     detail = reason.to_string();
                 }
-                Ok(model) => {
-                    served = model.unwrap_or_default();
-                    if !served.is_empty() {
-                        let req_low = m.to_lowercase();
-                        let srv_low = served.to_lowercase();
-                        let req_norm = req_low.trim_end_matches(":free").replace('.', "-");
-                        let srv_norm = srv_low.trim_end_matches(":free").replace('.', "-");
-                        if srv_norm != req_norm
-                            && !srv_norm.starts_with(&format!("{}-", req_norm))
-                            && !srv_norm.ends_with(&format!("/{}", req_norm))
-                        {
-                            mismatch = true;
-                        }
-                    }
-                    if mismatch {
-                        state = "mismatch".to_string();
-                        tag = "SWAP".to_string();
-                        detail = format!(
-                            "Responded in {}ms, but silently swapped '{}' -> '{}'.",
-                            r.ms, m, served
-                        );
+                Ok(reply) => {
+                    served = reply.reported;
+                    mismatch = !served.is_empty() && !matches_id(&m, &served);
+                    let name = if served.is_empty() {
+                        "No ID reported"
                     } else {
-                        state = "ok".to_string();
-                        tag = "OK".to_string();
-                        let srv_lbl = if served.is_empty() { &m } else { &served };
-                        detail = format!("LIVE OK in {}ms (serving: {}).", r.ms, srv_lbl);
+                        &served
+                    };
+                    let shape = if reply.text.trim() == "OK" {
+                        "Exact OK reply"
+                    } else {
+                        "Visible text differed from OK"
+                    };
+                    detail = format!(
+                        "{} in {}ms. {shape}. Requested {m}. Reported ID: {name}.",
+                        r.api.label(),
+                        r.ms
+                    );
+                    if mismatch {
+                        state = "mismatch".into();
+                        tag = "ID".into();
+                    } else {
+                        state = "ok".into();
+                        tag = "OK".into();
                     }
                 }
             }
@@ -675,9 +618,27 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         return;
     };
 
-    let base = normalize_base_url(&entry.base_url);
-    let url = format!("{}/models", base.trim_end_matches('/'));
-    let m_res = invoke_relay_request(&state.client, &entry, &url, api_key, None, false, 0).await;
+    let (m_res, mut models) = match catalog::fetch(&state.client, &entry, api_key, || {
+        state.current_probes(&pid, &cfg).is_none()
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(reason) => {
+            let Some(mut map) = state.current_probes(&pid, &cfg) else {
+                return;
+            };
+            let st = map.entry(pid.clone()).or_default();
+            st.state = "degraded".into();
+            st.status_label = "CATALOG".into();
+            st.models.clear();
+            st.detail = reason.into();
+            st.checked_at = now_str();
+            drop(map);
+            push_probe_state(&state, &pid);
+            return;
+        }
+    };
 
     let mut is_html = false;
     if m_res.ok {
@@ -685,7 +646,6 @@ pub async fn scan_provider_catalog(state: Arc<AppState>, pid: String) {
         if trim.starts_with("<!doctype") || trim.starts_with("<html") {
             is_html = true;
         } else {
-            let mut models = parse_sorted_models(&m_res.body);
             models.retain(|id| !crate::anti_luna::blocked(id, &cfg.blocked_models));
             if !models.is_empty() {
                 let count = models.len();
@@ -882,18 +842,23 @@ pub async fn test_provider_models_for_harness(
     push_probe_state(&state, &pid);
 
     if models_to_test.is_empty() {
-        let base = normalize_base_url(&entry.base_url);
-        let url = format!("{}/models", base.trim_end_matches('/'));
-        let m_res =
-            invoke_relay_request(&state.client, &entry, &url, api_key, None, false, 0).await;
+        let (m_res, models) = match catalog::fetch(&state.client, &entry, api_key, || {
+            is_cancelled(&state, &pid, run_id) || state.current_probes(&pid, &cfg).is_none()
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(reason) => {
+                mark_provider_done(&state, &cfg, &pid, reason);
+                return;
+            }
+        };
         if is_cancelled(&state, &pid, run_id) {
             mark_provider_done(&state, &cfg, &pid, "Cancelled");
 
             return;
         }
-        if m_res.ok && !m_res.body.trim_start().to_lowercase().starts_with("<html") {
-            models_to_test = parse_sorted_models(&m_res.body);
-        }
+        models_to_test = models;
         if models_to_test.is_empty() {
             if matches!(m_res.code, 401 | 402 | 429)
                 || (m_res.code == 403 && !m_res.unsupported_endpoint)
@@ -1056,7 +1021,29 @@ impl Drop for BatchMember<'_> {
 
 #[cfg(test)]
 mod diagnostic_tests {
+    use super::catalog::parse_sorted_models;
     use super::*;
+
+    fn probe_answer(api: Api, body: &str) -> Result<Reply, String> {
+        super::probe_answer(api, body, Reply::default())
+    }
+
+    #[test]
+    fn metadata_is_an_observation_and_conflicting_ids_are_unusable() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-model", "m".parse().unwrap());
+        let mut reply = Reply::default();
+        reply.observe_headers(&headers);
+        let body =
+            r#"{"choices":[{"message":{"content":"OK"}}],"usageMetadata":{"details":"private"}}"#;
+        let ok = super::probe_answer(Api::Chat, body, reply).unwrap();
+        assert_eq!(ok.reported, "m");
+        assert_eq!(ok.foreign_fields, ["usageMetadata"]);
+        headers.insert("openai-model", "m-mini".parse().unwrap());
+        let mut reply = Reply::default();
+        reply.observe_headers(&headers);
+        assert!(super::probe_answer(Api::Chat, body, reply).is_err());
+    }
 
     #[test]
     fn only_list_models_from_actual_catalog_entries() {
@@ -1074,25 +1061,140 @@ mod diagnostic_tests {
     }
 
     #[test]
+    fn exclude_embeddings_and_count_only_gemini_models() {
+        let catalog = json!({"models":[
+            {"name":"models/embed", "supportedGenerationMethods":["embedContent"]},
+            {"name":"models/count", "supportedGenerationMethods":["countTokens"]},
+            {"name":"models/chat", "supportedGenerationMethods":["countTokens", "generateContent"]},
+            {"name":"models/legacy"}
+        ]});
+        assert_eq!(
+            parse_sorted_models(&catalog.to_string()),
+            ["chat", "legacy"]
+        );
+    }
+
+    #[test]
+    fn reported_ids_allow_dates_but_preserve_releases_and_variants() {
+        assert!(matches_id(
+            "vendor/claude-opus-4.8",
+            "claude-opus-4-8-20261201"
+        ));
+        assert!(matches_id("GPT-5.4:free", "openai/gpt-5-4-2026-12-01"));
+        for variant in ["m-mini", "m:lite", "m-pro", "m-1", "m-0123"] {
+            assert!(!matches_id("m", variant));
+        }
+    }
+
+    #[test]
+    fn native_text_only_and_refusals_on_all_four_formats() {
+        for (api, valid, invalid) in [
+            (
+                Api::Chat,
+                json!({"choices":[{"message":{"content":"OK","reasoning_content":"private"}}]}),
+                json!({"choices":[{"message":{"content":"OK","refusal":"filtered"}}]}),
+            ),
+            (
+                Api::Responses,
+                json!({"output":[{"type":"reasoning","text":"private"},{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}),
+                json!({"output":[{"type":"message","content":[{"type":"output_text","text":"OK"},{"type":"refusal"}]}]}),
+            ),
+            (
+                Api::Messages,
+                json!({"content":[{"type":"thinking","text":"private"},{"type":"text","text":"OK"}]}),
+                json!({"content":[{"type":"text","text":"OK"}],"stop_reason":"refusal"}),
+            ),
+            (
+                Api::Gemini,
+                json!({"candidates":[{"content":{"parts":[{"thought":true,"text":"private"},{"text":"OK"}]}}]}),
+                json!({"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"SAFETY"}]}),
+            ),
+        ] {
+            let good = probe_answer(api, &valid.to_string()).unwrap();
+            assert_eq!(good.text, "OK");
+            assert!(good.reported.is_empty());
+            assert!(probe_answer(api, &invalid.to_string()).is_err());
+        }
+        for (api, body) in [
+            (Api::Chat, r#"{"choices":[{"message":{"content":"  "}}]}"#),
+            (Api::Chat, r#"{"choices":[{}]}"#),
+            (
+                Api::Messages,
+                r#"{"role":"user","content":[{"type":"text","text":"OK"}]}"#,
+            ),
+            (
+                Api::Responses,
+                r#"{"model":"m","output":[{"type":"reasoning"}]}"#,
+            ),
+            (
+                Api::Responses,
+                r#"{"status":"incomplete","output_text":"OK"}"#,
+            ),
+            (
+                Api::Gemini,
+                r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"OK"}]}}]}"#,
+            ),
+        ] {
+            assert!(probe_answer(api, body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn unusable_streams_cannot_vote_even_after_visible_text() {
+        for (api, first, last) in [
+            (
+                Api::Chat,
+                json!({"choices":[{"delta":{"content":"OK"}}]}),
+                json!({"choices":[{"finish_reason":"length"}]}),
+            ),
+            (
+                Api::Responses,
+                json!({"type":"response.output_text.delta","delta":"OK"}),
+                json!({"type":"response.incomplete"}),
+            ),
+            (
+                Api::Messages,
+                json!({"type":"content_block_delta","delta":{"text":"OK"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"refusal"}}),
+            ),
+            (
+                Api::Gemini,
+                json!({"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}),
+                json!({"candidates":[{"finishReason":"MAX_TOKENS"}]}),
+            ),
+        ] {
+            let body = format!("data: {first}\n\ndata: {last}\n\ndata: {{\"type\":\"message_stop\"}}\n\ndata: [DONE]\n");
+            assert!(probe_answer(api, &body).is_err(), "{body}");
+        }
+        let first = "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n";
+        for bad in ["bad-json", r#"{"model":"m-mini"}"#] {
+            assert!(probe_answer(Api::Chat, &format!("{first}data: {bad}\ndata: [DONE]")).is_err());
+        }
+    }
+
+    #[test]
     fn distinguish_real_replies_from_empty_or_interrupted_http_200() {
         let prefix =
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.failed\"}\n";
-        assert!(probe_answer(prefix).is_err());
-        assert!(probe_answer(&format!(
-            "{prefix}data: {{\"type\":\"response.cancelled\"}}\n"
-        ))
+        assert!(probe_answer(Api::Responses, prefix).is_err());
+        assert!(probe_answer(
+            Api::Responses,
+            &format!("{prefix}data: {{\"type\":\"response.cancelled\"}}\n")
+        )
         .is_err());
-        assert!(
-            probe_answer(&format!("{prefix}event: error\ndata: {{}}\ndata: [DONE]\n")).is_err()
-        );
-        assert_eq!(probe_answer(&format!("{prefix}data: {{\"type\":\"response.completed\",\"response\":{{\"model\":\"m\"}}}}")).unwrap().as_deref(), Some("m"));
+        assert!(probe_answer(
+            Api::Responses,
+            &format!("{prefix}event: error\ndata: {{}}\ndata: [DONE]\n")
+        )
+        .is_err());
+        assert_eq!(probe_answer(Api::Responses, &format!("{prefix}data: {{\"type\":\"response.completed\",\"response\":{{\"model\":\"m\"}}}}")).unwrap().reported, "m");
         for invalid in [
             "data: [DONE]",
             "not-json",
             r#"{"data":[]}"#,
             r#"{"error":{},"model":"m"}"#,
         ] {
-            assert!(probe_answer(invalid).is_err(), "{invalid}");
+            assert!(probe_answer(Api::Responses, invalid).is_err(), "{invalid}");
         }
     }
 }

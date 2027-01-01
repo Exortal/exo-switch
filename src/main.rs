@@ -101,6 +101,7 @@ const TOOLS_JS: &str = include_str!("../ui/tools.js");
 const WIRE_MAP_JS: &str = include_str!("../ui/wire-map.js");
 const WIRE_BOARD_JS: &str = include_str!("../ui/wire-board.js");
 const DUBIAS_ASK_JS: &str = include_str!("../ui/dubias-ask.js");
+const DUBIAS_PLAN_JS: &str = include_str!("../ui/dubias-plan.js");
 const EDGE_LIGHT_JS: &str = include_str!("../ui/edge-light.js");
 const TOOL_SCAN_JS: &str = include_str!("../ui/tool-scan.js");
 const SKILL_USE_JS: &str = include_str!("../ui/skill-use.js");
@@ -363,6 +364,16 @@ async fn serve_edge_light_js() -> impl IntoResponse {
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
         ],
         EDGE_LIGHT_JS,
+    )
+}
+
+async fn serve_dubias_plan_js() -> impl IntoResponse {
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        ],
+        DUBIAS_PLAN_JS,
     )
 }
 
@@ -887,6 +898,11 @@ async fn api_settings(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SettingsReq>,
 ) -> Json<Value> {
+    if req.dubias.as_ref().is_some_and(|plan| !plan.valid()) {
+        return Json(
+            json!({"ok":false,"message":"Check the automatic audit plan and select at most 20 watched models."}),
+        );
+    }
     if req.blocked_models.as_ref().is_some_and(|ids| {
         ids.len() > 128
             || ids.iter().any(|id| {
@@ -3175,6 +3191,7 @@ fn app_router(state: Arc<AppState>) -> Router {
         .route("/_ui/wire-map.js", get(serve_wire_map_js))
         .route("/_ui/wire-board.js", get(serve_wire_board_js))
         .route("/_ui/dubias-ask.js", get(serve_dubias_ask_js))
+        .route("/_ui/dubias-plan.js", get(serve_dubias_plan_js))
         .route("/_ui/edge-light.js", get(serve_edge_light_js))
         .route("/_ui/tool-scan.js", get(serve_tool_scan_js))
         .route("/_ui/skill-use.js", get(serve_skill_use_js))

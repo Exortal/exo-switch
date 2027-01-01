@@ -41,7 +41,9 @@ pub(crate) fn isolated_at(test: &str, body: fn()) {
     fs::create_dir(&home).unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
-        .args(["--exact", test, "--nocapture"])
+        // The parent already selected the test. An ignored fixture explicitly
+        // requested by the operator must actually run in this child as well.
+        .args(["--exact", test, "--nocapture", "--include-ignored"])
         .env("EXO_APP_SETTINGS_CHILD", &home)
         .env("PATH", &home);
     for var in OVERRIDES {
